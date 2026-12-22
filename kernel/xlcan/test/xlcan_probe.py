@@ -279,7 +279,7 @@ def main():
     if args.bitrate:
         flags = 1 if args.listen_only else 0
         r = send_op(dev, 0x22, struct.pack("<IIB", args.bitrate, flags, 0))
-        ok = r is not None and r[2] == 0
+        ok = r is not None and len(r) >= 17 and r[16] == 0
         log("op 0x22 bitrate=%d listen=%d: %s" %
             (args.bitrate, flags, "GRUEN" if ok else "FEHLER"))
         urteil.append("0x22 %s" % ("GRUEN" if ok else "ROT"))
