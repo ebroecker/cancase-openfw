@@ -21,6 +21,16 @@
 extern uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
 extern unsigned host_sja_read_count;
 extern unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
+#define HOST_HAL_EVENT_LOG_MAX   256u
+#define HOST_HAL_EV_SJA_WRITE    1u
+#define HOST_HAL_EV_WAIT_MS      2u
+#define HOST_HAL_EV_XCVR_DISABLE 3u
+#define HOST_HAL_EV_AIC_CLEAR    4u
+extern unsigned host_hal_event_count;
+extern unsigned host_hal_event_types[HOST_HAL_EVENT_LOG_MAX];
+extern uint32_t host_hal_event_values[HOST_HAL_EVENT_LOG_MAX];
+#define HOST_ENGINE_WINDOW_WORDS 0x100u
+extern uint16_t host_engine_window[HOST_ENGINE_WINDOW_WORDS];
 /* Optionaler Host-Hook nach einem Mock-Write, z.B. um das SJA-Verhalten
  * nach CMR (TCS/TI/BEI und TEC) deterministisch zu simulieren. */
 extern void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
@@ -59,7 +69,11 @@ void host_sja_mock_reset(void);
 
 /* engine register access (16-bit, little-endian in dumps) */
 static inline volatile uint16_t *eng16(uint32_t addr) {
+#ifdef HOST_TESTS
+    return &host_engine_window[(addr - ENGINE_BASE) / 2u];
+#else
     return (volatile uint16_t *)(uintptr_t)addr;
+#endif
 }
 
 /* ---- API ---------------------------------------------------------------- */

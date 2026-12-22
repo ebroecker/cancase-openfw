@@ -6,8 +6,9 @@
 link is not present in the valid test setup. No firmware or engine-register
 change is justified by this investigation.**
 
-A separate op-0x22 re-initialization failure remains **OPEN** and must not be
-confused with physical RX reception.
+The separate op-0x22 re-initialization wedge was addressed in FW v0.11;
+its hardware acceptance remains pending and is independent of physical RX
+reception.
 
 ## Probe fix
 
@@ -16,7 +17,7 @@ confused with physical RX reception.
 are present. The previous check used `reply[2]`, which is a header field.
 
 A live success result for op 0x22 could not be obtained in this session because
-of the separate re-init failure below. The firmware handler confirms that its
+of the historical re-init failure below. The firmware handler confirms that its
 result is written to payload byte 0 (`reply[16]`): 0 = success, 1 = init error,
 2 = invalid channel.
 
@@ -30,7 +31,7 @@ result is written to payload byte 0 (`reply[16]`): 0 = success, 1 = init error,
 - The oracle preflight was green (C/S6/O/F), followed by 20 frames with ID
   `0x7A1`, DLC 8, at 0.05 s intervals.
 - The firmware had initialized CH0 automatically to 500 kbit/s with accept-all.
-  This run intentionally did **not** issue op 0x22; see the open issue below.
+  This run intentionally did **not** issue op 0x22; see the historical issue below.
 - Identity used up to four attempts, matching the documented post-start toggle
   drop rule. The first attempt can be lost without the device being dead.
 
@@ -76,7 +77,7 @@ the current factored "bare" sequence. Changing those writes now would be a new
 experiment, not an evidence-based fix: the current source family already has
 positive physical-RX evidence, and the valid run above receives every frame.
 
-## Separate OPEN issue: op-0x22 re-init
+## Former op-0x22 re-init wedge — FW v0.11 fix
 
 **PROVEN in the manual-loader setup:** after a successful RX run, one op-0x22
 request for 500 kbit/s/CH0 received no reply. Four subsequent op-0x33 retries
@@ -88,6 +89,24 @@ initialization in `main.c` is a separate suspect. The historical physical-RX
 runners did not issue op 0x22; they relied on the automatic 500 kbit/s init.
 This issue needs its own before/after register trace and must not be "fixed"
 by changing unrelated RX or USB-transport constants.
+
+### FW v0.11 sequence and error safety
+
+- Re-initialization from any state other than OFF/STOPPED now performs
+  `CMR.AT -> transceiver disable -> 50 ms` before `sja_full_init()`. First
+  initialization from OFF remains without this teardown.
+- Every `sja_full_init()` error sets `CAN_ST_STOPPED`. After the firmware's
+  own IER write, the common error exit first writes IER=0 and clears the SJA
+  AIC before returning, preventing an interrupt storm in the superloop.
+- Target init gates retain their previous direct, unpaced accesses. Only the
+  host mock routes them through fault-injection hooks.
+- Host tests verify teardown order, CDR and RM-leave cleanup, and no teardown
+  from OFF. All host suites and AddressSanitizer runs report `ALL PASS`.
+- Release image: 57420 B, MD5
+  `246e9f2866343b2ace0056dae50fc15a`, identity
+  `openfw cancase-openfw v0.11`. Repeated-0x22 and full hardware acceptance
+  remain pending; no hardware success is claimed here. The acceptance script
+  pins this image and requires an explicit v0.11 bind identity.
 
 ## Invalid evidence excluded
 
@@ -329,9 +348,10 @@ The BUS-OFF-via-cable-disconnect expectation below was disproved by the
 RXERR=129 can persist across driver reloads because the external SJA1000 and
 its counters survive while the firmware remains loaded. AN97076 section
 5.2.1 permits TEC/REC writes only in Reset Mode. Op 0x22 also clears the
-counters, but performs a full channel re-initialization and carries the
-parked re-init wedge risk. Op 0x24 is the smaller diagnostic tool for this
-specific case.
+counters, but performs a full channel re-initialization. Before FW v0.11 this
+carried the re-init wedge risk documented above; v0.11 adds the teardown and
+error-safe exits. Op 0x24 remains the smaller diagnostic tool for a counter-
+only reset without engine restart.
 
 `can_clear_error_counters()` rejects OFF or invalid channels without SJA
 access. Otherwise it enters RM with the proven 10 x 1 ms readback poll,

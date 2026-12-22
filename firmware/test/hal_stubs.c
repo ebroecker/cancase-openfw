@@ -7,12 +7,29 @@ uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
 unsigned host_sja_read_count;
 unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
 void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
+unsigned host_hal_event_count;
+unsigned host_hal_event_types[HOST_HAL_EVENT_LOG_MAX];
+uint32_t host_hal_event_values[HOST_HAL_EVENT_LOG_MAX];
+uint16_t host_engine_window[HOST_ENGINE_WINDOW_WORDS];
+
+static void host_hal_log(unsigned type, uint32_t value)
+{
+    if (host_hal_event_count < HOST_HAL_EVENT_LOG_MAX) {
+        host_hal_event_types[host_hal_event_count] = type;
+        host_hal_event_values[host_hal_event_count] = value;
+    }
+    host_hal_event_count++;
+}
 
 void host_sja_mock_reset(void)
 {
     memset(host_sja_regs, 0, sizeof host_sja_regs);
     memset(host_sja_read_log, 0, sizeof host_sja_read_log);
+    memset(host_hal_event_types, 0, sizeof host_hal_event_types);
+    memset(host_hal_event_values, 0, sizeof host_hal_event_values);
+    memset(host_engine_window, 0, sizeof host_engine_window);
     host_sja_read_count = 0;
+    host_hal_event_count = 0;
     host_sja_write_hook = NULL;
 }
 
@@ -31,23 +48,44 @@ uint8_t host_sja_read(unsigned ch, unsigned reg)
 void host_sja_write(unsigned ch, unsigned reg, uint8_t value)
 {
     host_sja_regs[ch][reg] = value;
+    host_hal_log(HOST_HAL_EV_SJA_WRITE,
+                 ((uint32_t)ch << 24) | ((uint32_t)reg << 8) | value);
     if (host_sja_write_hook)
         host_sja_write_hook(ch, reg, value);
 }
 #endif
 
-void hal_busy_wait_ms(uint32_t ms) { (void)ms; }
+void hal_busy_wait_ms(uint32_t ms) {
+#ifdef HOST_TESTS
+    host_hal_log(HOST_HAL_EV_WAIT_MS, ms);
+#else
+    (void)ms;
+#endif
+}
 uint32_t hal_ltick(void) { return 0; }
 hal_status_t hal_engine_channel_flow(unsigned c) { (void)c; return HAL_OK; }
 hal_status_t hal_engine_doorbell_dances(void) { return HAL_OK; }
 hal_status_t hal_engine_dir_masks(unsigned c, bool preserve) { (void)c; (void)preserve; return HAL_OK; }
 void hal_transceiver_enable(unsigned c) { (void)c; }
-void hal_transceiver_disable(unsigned c) { (void)c; }
+void hal_transceiver_disable(unsigned c) {
+#ifdef HOST_TESTS
+    host_hal_log(HOST_HAL_EV_XCVR_DISABLE, c);
+#else
+    (void)c;
+#endif
+}
 hal_status_t hal_e0_cleanup(void) { return HAL_OK; }
 hal_status_t hal_pio_can_pins(unsigned c) { (void)c; return HAL_OK; }
 hal_status_t hal_engine_warm_values(unsigned c, bool preserve) { (void)c; (void)preserve; return HAL_OK; }
 hal_status_t hal_doorbell_channel(unsigned c) { (void)c; return HAL_OK; }
-hal_status_t hal_aic_sja_clear(unsigned c) { (void)c; return HAL_OK; }
+hal_status_t hal_aic_sja_clear(unsigned c) {
+#ifdef HOST_TESTS
+    host_hal_log(HOST_HAL_EV_AIC_CLEAR, c);
+#else
+    (void)c;
+#endif
+    return HAL_OK;
+}
 
 /* usb_backend_slcan.c references the identity string from main.c; the
  * host tests never link main.c, so provide it here. */

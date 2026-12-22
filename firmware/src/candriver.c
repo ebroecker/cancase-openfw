@@ -107,6 +107,17 @@ static void hal_read_pace(void) {
                                    hal_read_pace(); } while (0)
 #endif
 
+/* Init-Gates bleiben im Ziel die bewährten direkten, ungepaceten Zugriffe.
+ * Nur der Host-Mock leitet sie fuer deterministische Fehlerinjektion um. */
+#ifdef HOST_TESTS
+#define SJA_INIT_READ(ch, reg)   SJA_READ((ch), (reg))
+#define SJA_INIT_WRITE(ch, reg, v) SJA_WRITE((ch), (reg), (v))
+#else
+#define SJA_INIT_READ(ch, reg)   (*(volatile uint8_t *)(SJA_BASE(ch) + (reg)))
+#define SJA_INIT_WRITE(ch, reg, v) do { \
+    *(volatile uint8_t *)(SJA_BASE(ch) + (reg)) = (v); } while (0)
+#endif
+
 typedef struct {
     can_state_t           state;
     can_error_state_t     err;
@@ -198,15 +209,18 @@ uint8_t can_btr_for_bitrate(uint32_t bitrate, uint8_t *btr0, uint8_t *btr1) {
 /* ---- SJA full init (recipe section 10.1 / stage-29 chain, proven) ------- */
 /* Runs with the window ALREADY opened by hal_init (detect/harvest/restore).
  * Enters reset mode WITH poll (0x61), applies the proven register set in
- * proven order, clears TXERR (mandatory for recovery), LEAVES RM WITH POLL
- * (0x62). Returns -1 on any gate failure. */
+ * proven order, clears TXERR/RXERR, LEAVES RM WITH POLL (0x62). Every error
+ * leaves STOPPED; nach eigenem IER-Write werden IER und AIC zuerst sicher
+ * abgeschaltet, damit kein IRQ-Sturm in den Superloop zurueckkehrt. */
 int sja_full_init(can_channel_t ch, const can_config_t *cfg)
 {
     volatile uint8_t *can = (volatile uint8_t *)(uintptr_t)SJA_BASE(ch);
     uint8_t btr0, btr1;
     unsigned k;
+    bool ier_written = false;
+
     if (cfg->use_raw_btr) { btr0 = cfg->btr0; btr1 = cfg->btr1; }
-    else if (can_btr_for_bitrate(cfg->bitrate, &btr0, &btr1)) return -1;
+    else if (can_btr_for_bitrate(cfg->bitrate, &btr0, &btr1)) goto fail;
     /* Triple-Sampling ist BTR1.SAM (Bit 7), nicht MOD. SAM ist nur
      * bis einschliesslich 500 kbit/s zulaessig. */
     if (cfg->triple_sampling && cfg->bitrate <= 500000u)
@@ -214,19 +228,21 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
 
     /* RM entry WITH poll (proven: write |1, read back, 10 x 1 ms) */
     for (k = 0; k < 10u; k++) {
-        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_RM);
+        SJA_INIT_WRITE(ch, SJA_MOD,
+                       (uint8_t)(SJA_INIT_READ(ch, SJA_MOD) | MOD_RM));
         hal_busy_wait_ms(1);
-        if (can[SJA_MOD] & MOD_RM) break;
+        if (SJA_INIT_READ(ch, SJA_MOD) & MOD_RM) break;
     }
-    if (!(can[SJA_MOD] & MOD_RM)) return -1;      /* 0x61: window dead  */
+    if (!(SJA_INIT_READ(ch, SJA_MOD) & MOD_RM)) goto fail; /* 0x61 */
 
     can[SJA_CMR] = 0x04;                          /* proven start seq   */
     can[SJA_CMR] = 0x08;
     can[SJA_CMR] = 0x02;
-    can[SJA_IER] = CANCASE_SJA_IER;                          /* proven IRQ mask    */
+    SJA_INIT_WRITE(ch, SJA_IER, CANCASE_SJA_IER); /* proven IRQ mask    */
+    ier_written = true;
     can[SJA_OCR] = 0xDB;                          /* OEM output control */
-    can[SJA_CDR] = 0xC8;                          /* CLKOff+CBP (OEM)   */
-    if (!(can[SJA_CDR] & 0x80u)) return -1;       /* 0x60: CDR check    */
+    SJA_INIT_WRITE(ch, SJA_CDR, 0xC8);            /* CLKOff+CBP (OEM)   */
+    if (!(SJA_INIT_READ(ch, SJA_CDR) & 0x80u)) goto fail; /* 0x60 */
     can[0x10] = 0; can[0x11] = 0; can[0x12] = 0; can[0x13] = 0;  /* ACR */
     can[0x14] = 0xFF; can[0x15] = 0xFF;           /* AMR: accept all    */
     can[0x16] = 0xFF; can[0x17] = 0xFF;
@@ -237,22 +253,34 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     can[SJA_RXERR] = 0x00;
     can[SJA_BTR0] = btr0;
     can[SJA_BTR1] = btr1;
-    can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_AFM);   /* single filter*/
+    SJA_INIT_WRITE(ch, SJA_MOD,
+                   (uint8_t)(SJA_INIT_READ(ch, SJA_MOD) | MOD_AFM));
     if (cfg->listen_only)
-        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_LOM);
+        SJA_INIT_WRITE(ch, SJA_MOD,
+                       (uint8_t)(SJA_INIT_READ(ch, SJA_MOD) | MOD_LOM));
     /* STM allein ist kein Loopback: zum Selbst-Empfang wird beim TX
      * zusaetzlich CMR.SRR (self reception request) benoetigt. */
     if (cfg->loopback)
-        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_STM);
+        SJA_INIT_WRITE(ch, SJA_MOD,
+                       (uint8_t)(SJA_INIT_READ(ch, SJA_MOD) | MOD_STM));
 
     /* RM leave WITH poll (0x62) */
-    can[SJA_MOD] = (uint8_t)(can[SJA_MOD] & (uint8_t)~MOD_RM);
+    SJA_INIT_WRITE(ch, SJA_MOD,
+                   (uint8_t)(SJA_INIT_READ(ch, SJA_MOD) & (uint8_t)~MOD_RM));
     for (k = 0; k < 10u; k++) {
         hal_busy_wait_ms(5);
-        if (!(can[SJA_MOD] & MOD_RM)) break;
+        if (!(SJA_INIT_READ(ch, SJA_MOD) & MOD_RM)) break;
     }
-    if (can[SJA_MOD] & MOD_RM) return -1;         /* 0x62               */
+    if (SJA_INIT_READ(ch, SJA_MOD) & MOD_RM) goto fail; /* 0x62 */
     return 0;
+
+fail:
+    if (ier_written) {
+        SJA_WRITE(ch, SJA_IER, 0x00);
+        hal_aic_sja_clear(ch);
+    }
+    ctx[ch].state = CAN_ST_STOPPED;
+    return -1;
 }
 
 int can_clear_error_counters(can_channel_t ch)
@@ -335,9 +363,19 @@ static int engine_channel_start(can_channel_t ch)
 }
 
 /* ---- public lifecycle --------------------------------------------------- */
+static void can_channel_teardown(can_channel_t ch)
+{
+    /* Gleiches Abriss-Muster wie can_busoff_recovery, ohne Statuswechsel. */
+    SJA_WRITE(ch, SJA_CMR, CMR_AT);
+    hal_transceiver_disable(ch);
+    hal_busy_wait_ms(50);
+}
+
 int can_init_channel(can_channel_t ch, const can_config_t *cfg)
 {
     if (ch != CAN_CH0 && ch != CAN_CH1) return -1;
+    if (ctx[ch].state != CAN_ST_OFF && ctx[ch].state != CAN_ST_STOPPED)
+        can_channel_teardown(ch);
     if (sja_full_init(ch, cfg)) return -1;
     if (engine_channel_start(ch)) return -1;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;

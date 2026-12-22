@@ -9,8 +9,9 @@ static int failures;
 
 #ifdef HOST_TESTS
 enum { TEST_SJA_MOD = 0x00, TEST_SJA_CMR = 0x01, TEST_SJA_SR = 0x02,
-       TEST_SJA_IR = 0x03, TEST_SJA_BTR1 = 0x07, TEST_SJA_ALC = 0x0B,
-       TEST_SJA_ECC = 0x0C, TEST_SJA_RXERR = 0x0E, TEST_SJA_TXERR = 0x0F };
+       TEST_SJA_IR = 0x03, TEST_SJA_IER = 0x04, TEST_SJA_BTR1 = 0x07,
+       TEST_SJA_ALC = 0x0B, TEST_SJA_ECC = 0x0C, TEST_SJA_RXERR = 0x0E,
+       TEST_SJA_TXERR = 0x0F, TEST_SJA_CDR = 0x1F };
 
 static void test_error_decode(void)
 {
@@ -204,6 +205,99 @@ static void test_clear_error_counters(void)
     CHECK(can_clear_error_counters(CAN_CH0) == -1);
     CHECK(host_sja_read_count == 0);
     CHECK(mock_write_count == 0);
+}
+
+static uint32_t sja_event_value(unsigned ch, unsigned reg, uint8_t value)
+{
+    return ((uint32_t)ch << 24) | ((uint32_t)reg << 8) | value;
+}
+
+static void host_fail_cdr(unsigned ch, unsigned reg, uint8_t value)
+{
+    if (reg == TEST_SJA_CDR)
+        host_sja_regs[ch][reg] = value & (uint8_t)~0x80u;
+}
+
+static void host_fail_rm_leave(unsigned ch, unsigned reg, uint8_t value)
+{
+    if (reg == TEST_SJA_MOD && !(value & 0x01u))
+        host_sja_regs[ch][reg] = value | 0x01u;
+}
+
+static void check_ier_aic_cleanup(void)
+{
+    int ier_index = -1, aic_index = -1;
+    unsigned count = host_hal_event_count;
+
+    if (count > HOST_HAL_EVENT_LOG_MAX) count = HOST_HAL_EVENT_LOG_MAX;
+    for (unsigned i = 0; i < count; i++) {
+        if (host_hal_event_types[i] == HOST_HAL_EV_SJA_WRITE &&
+            (host_hal_event_values[i] & 0xFFFFu) ==
+                ((TEST_SJA_IER << 8) | 0u))
+            ier_index = (int)i;
+        if (host_hal_event_types[i] == HOST_HAL_EV_AIC_CLEAR)
+            aic_index = (int)i;
+    }
+    CHECK(ier_index >= 0);
+    CHECK(aic_index > ier_index);
+    CHECK(host_sja_regs[0][TEST_SJA_IER] == 0);
+}
+
+static void test_reinit_wedge(void)
+{
+    can_config_t cfg = { .bitrate = 500000 };
+    can_status_t status;
+
+    /* Re-Init auf OPERATIONAL: erst CMR_AT, dann Disable, dann 50 ms. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    CHECK(can_init_channel(CAN_CH0, &cfg) == 0);
+    CHECK(host_hal_event_count >= 3u);
+    if (host_hal_event_count >= 3u) {
+        CHECK(host_hal_event_types[0] == HOST_HAL_EV_SJA_WRITE);
+        CHECK(host_hal_event_values[0] ==
+              sja_event_value(CAN_CH0, TEST_SJA_CMR, 0x02));
+        CHECK(host_hal_event_types[1] == HOST_HAL_EV_XCVR_DISABLE);
+        CHECK(host_hal_event_types[2] == HOST_HAL_EV_WAIT_MS);
+        CHECK(host_hal_event_values[2] == 50u);
+    }
+
+    /* CDR-Gate: IER=0 und AIC-Clear vor STOPPED. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_write_hook = host_fail_cdr;
+    CHECK(sja_full_init(CAN_CH0, &cfg) == -1);
+    check_ier_aic_cleanup();
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_STOPPED);
+
+    /* RM-Leave-Gate: gleicher sicherer Rueckweg. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_write_hook = host_fail_rm_leave;
+    CHECK(sja_full_init(CAN_CH0, &cfg) == -1);
+    check_ier_aic_cleanup();
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_STOPPED);
+
+    /* Erstinitialisierung OFF: kein Teardown-CMR_AT, Erfolg wie bisher. */
+    can_test_reset();
+    host_sja_mock_reset();
+    CHECK(can_init_channel(CAN_CH0, &cfg) == 0);
+    for (unsigned i = 0; i < host_hal_event_count &&
+                         i < HOST_HAL_EVENT_LOG_MAX; i++) {
+        CHECK(host_hal_event_types[i] != HOST_HAL_EV_XCVR_DISABLE);
+        CHECK(!(host_hal_event_types[i] == HOST_HAL_EV_WAIT_MS &&
+                host_hal_event_values[i] == 50u));
+        CHECK(!(host_hal_event_types[i] == HOST_HAL_EV_SJA_WRITE &&
+                host_hal_event_values[i] ==
+                    sja_event_value(CAN_CH0, TEST_SJA_CMR, 0x02)));
+    }
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_OPERATIONAL);
 }
 
 static void host_tx_bus_error(unsigned ch, unsigned reg, uint8_t value)
@@ -424,6 +518,7 @@ int main(void)
     test_error_decode_individual_bits();
     test_ctrlmode();
     test_clear_error_counters();
+    test_reinit_wedge();
     test_tx_completion();
     test_ch1_path();
 #endif
