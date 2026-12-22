@@ -11,7 +11,7 @@ software.
 cancase-openfw/
 ├── lib/       host library (Python): fwloader + examples
 ├── firmware/  openfw — free standard firmware (RAM-resident)
-├── kernel/    xlcan — SocketCAN kernel module (netdev can0)
+├── kernel/    xlcan — SocketCAN kernel module (netdevs can0/can1)
 └── docs/      protocol and architecture documentation
 ```
 
@@ -34,9 +34,9 @@ sudo python3 ../python/fwloader.py my_image.bin   # any image
 
 ### 2. firmware/ — openfw, the standard application
 
-A free CAN firmware based on the SJA1000 (slcan backend), built with
+A free CAN firmware based on the SJA1000 (binary bulk backend), built with
 arm-none-eabi-gcc. It implements a binary bulk command protocol
-(ops 0x20/0x21/0x22/0x33/0x46) and runs RAM-resident — details:
+(ops 0x21/0x22/0x23/0x33/0x46) and runs RAM-resident — details:
 `docs/PROTOCOL.md`.
 
 ```bash
@@ -45,8 +45,8 @@ cd firmware && make probe-build   # build/firmware.bin
 
 ### 3. kernel/xlcan — SocketCAN driver
 
-Linux kernel module that uses the openfw firmware and provides `can0`
-as a regular SocketCAN interface. It automatically loads the firmware
+Linux kernel module that uses openfw **v0.8 or newer** and provides `can0`
+and `can1` as regular SocketCAN interfaces. It automatically loads the firmware
 from `/lib/firmware/cancase-openfw.bin` when the device is plugged in.
 Manual: `kernel/xlcan/README.md`.
 

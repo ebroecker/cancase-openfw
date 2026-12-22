@@ -1,18 +1,16 @@
-/* slcan_example.c, Layer 3: slcan example app (ops 0x33/20/21/22/23/46/47/50) over usb_transport.
+/* slcan_example.c, Layer 3: binary example app (ops 0x33/21/22/23/46/47/50) over usb_transport.
  *
  * Der Bootcode-Transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx-Adressen,
  * Framing/Chunking/Drain-Gate) lebt in usb_transport.c/.h — diese Datei
  * enthaelt KEINE direkten Transport-Zugriffe mehr (Umbau, kein Fix: alle
- * Op-Semantiken identisch zum Stand 0177e0dc, Rohdaten
- * phase-D/transport/strict/).
+ * uebrigen Op-Semantiken bleiben wie zuvor; ASCII op 0x20 ist seit FW
+ * v0.8 vollstaendig entfernt, Rohdaten phase-D/transport/strict/).
  *
  * Host protocol (used by tools/cancased.py):
  *   packet  = {u16 op, u16 0, u32 plen, payload...}
  *   op 0x33 identity        -> payload = ASCII fw_ident
- *   op 0x20 slcan TX        -> payload = ASCII line ("t100855AA..."),
- *                              reply = 1 B (0 = ok, 1 = busy, 2 = reject)
  *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, channel,
- *                              u32 id LE, data[8]}, reply wie op 0x20
+ *                              u32 id LE, data[8]}, reply = 1 B Status
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
@@ -135,49 +133,8 @@ int slcan_diag_channel(const uint8_t *payload, uint32_t pl2)
 }
 
 /* ---- pure helpers (host-testable) ---------------------------------------- */
-static int hexval(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/* "t12381122334455667788" / "T000001238..." / "r123" / "R00000123"
- * -> can_frame_t. Returns consumed length incl. command char, or -1. */
-int slcan_parse_tx(const char *cmd, int len, can_frame_t *f) {
-    if (len < 1 || !cmd || !f) return -1;
-    int ext = (cmd[0] == 'T' || cmd[0] == 'R');
-    int rtr = (cmd[0] == 'r' || cmd[0] == 'R');
-    int nid  = ext ? 8 : 3;
-    int ndat = ext ? 1 + 8 + 1 : 1 + 3 + 1;   /* cmd + id + dlc */
-    if (cmd[0] != 't' && cmd[0] != 'T' && cmd[0] != 'r' && cmd[0] != 'R')
-        return -1;
-    if (len < ndat) return -1;
-    uint32_t id = 0;
-    for (int i = 0; i < nid; i++) {
-        int v = hexval(cmd[1 + i]);
-        if (v < 0) return -1;
-        id = (id << 4) | (uint32_t)v;
-    }
-    if (ext ? (id >> 29) : (id >> 11)) return -1;   /* range check */
-    int dlc = hexval(cmd[1 + nid]);
-    if (dlc < 0 || dlc > 8) return -1;
-    int total = ndat + (rtr ? 0 : 2 * dlc);
-    if (len < total) return -1;
-    for (int i = 0; i < (rtr ? 0 : dlc); i++) {
-        int hi = hexval(cmd[1 + nid + 1 + 2 * i]);
-        int lo = hexval(cmd[1 + nid + 2 + 2 * i]);
-        if (hi < 0 || lo < 0) return -1;
-        f->data[i] = (uint8_t)((hi << 4) | lo);
-    }
-    f->id = id; f->dlc = (uint8_t)dlc;
-    f->extended = (bool)ext; f->rtr = (bool)rtr;
-    f->ltick = hal_ltick();
-    return total;
-}
-
-/* op 0x23: kompaktes Binaerformat, unabhaengig vom ASCII-Parser.
- * Byte 3 ist seit v0.7 der Kanal (0/1); alte Treiber senden dort 0.
+/* op 0x23: kompaktes Binaerformat. Byte 3 ist seit v0.7 der Kanal (0/1);
+ * alte Treiber senden dort 0.
  * Die acht Datenbytes werden immer vollstaendig uebernommen; dlc begrenzt
  * spaeter im bewährten Sende-Pfad die tatsaechlich gueltigen Bytes. */
 int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
@@ -204,31 +161,6 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
         f->data[i] = payload[8 + i];
     f->ltick = hal_ltick();
     return (int)SLCAN_BIN_TX_PAYLOAD_LEN;
-}
-
-int slcan_format_rx(const can_frame_t *f, char *out, int cap) {
-    static const char hx[] = "0123456789ABCDEF";
-    if (!f || !out || cap < 3) return -1;
-    int n = 0;
-    if (!f->extended) {
-        if (cap < 5 + 1 + 2 * f->dlc + 1) return -1;
-        out[n++] = f->rtr ? 'r' : 't';
-        out[n++] = hx[(f->id >> 8) & 0xF];
-        out[n++] = hx[(f->id >> 4) & 0xF];
-        out[n++] = hx[f->id & 0xF];
-    } else {
-        if (cap < 1 + 8 + 1 + 2 * f->dlc + 1) return -1;
-        out[n++] = f->rtr ? 'R' : 'T';
-        for (int s = 28; s >= 0; s -= 4) out[n++] = hx[(f->id >> s) & 0xF];
-    }
-    out[n++] = hx[f->dlc & 0xF];
-    if (!f->rtr)
-        for (int i = 0; i < f->dlc; i++) {
-            out[n++] = hx[f->data[i] >> 4];
-            out[n++] = hx[f->data[i] & 0xF];
-        }
-    out[n++] = '\r';
-    return n;
 }
 
 /* ---- backend vtable ------------------------------------------------------ */
@@ -293,32 +225,12 @@ static void slc_poll(void) {
         usb_transport_send(r, 16u + n);
         return;
     }
-    if (op == 0x20u && pl2 >= 1u && pl2 <= 32u) {    /* slcan TX line */
-        /* REPLY-TIMING-TEST (eine Firmware-Variable, 2026-12-18):
-         * Reply ZUERST senden, can_send_frame erst DANACH ausfuehren.
-         * Hypothese: TXB/CMR-Writes waehrend des USB-Reply-Transfers
-         * gehen in der Engine-Bridge verloren. Status = Parse-/Queue-
-         * Abnahme; das echte can_send_frame-Result landet in g_last_tx_rc
-         * (via 0x46/0x47 last_tx auslesbar). */
-        uint8_t r[17];
-        can_frame_t f;
-        int used = slcan_parse_tx((const char *)(cmd + 8), (int)pl2, &f);
-        int rc = (used > 0) ? 0 : -3;
-        r[16] = (rc == 0) ? 0u : 2u;
-        g_last_tx_rc[CAN_CH0] = rc;
-        usb_transport_reply_hdr(r, op, 0u, 1u);
-        usb_transport_send(r, 17u);
-        if (used > 0) {
-            int trc = can_send_frame(CAN_CH0, &f);  /* deferred: nach Reply */
-            g_last_tx_rc[CAN_CH0] = trc;
-        }
-        return;
-    }
     if (op == 0x23u) {                       /* binary TX, 16 B payload */
-        /* Wie op 0x20: Reply zuerst, echtes TX-Result erst danach in
-         * g_last_tx_rc[ch]. Byte 3 der Payload (cmd[11]) ist seit v0.7
-         * der Kanal; alte Treiber senden 0. op 0x20 (ASCII) bleibt
-         * ausdruecklich CH0-only, beide TX-Ops duerfen gemischt werden. */
+        /* Reply ZUERST senden, can_send_frame erst DANACH ausfuehren:
+         * TXB/CMR-Writes waehrend des USB-Reply-Transfers koennen in der
+         * Engine-Bridge verloren gehen. Status = Parse-Abnahme; das echte
+         * TX-Result landet danach in g_last_tx_rc[ch] (via 0x46/0x47).
+         * Byte 3 der Payload (cmd[11]) waehlt den Kanal (0/1). */
         uint8_t r[17];
         can_frame_t f;
         int ch = (pl2 >= 4u && cmd[11] <= (uint8_t)CAN_CH1) ?

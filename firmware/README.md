@@ -1,7 +1,7 @@
 # firmware/ — openfw, the standard application
 
 Free CAN firmware (RAM-resident) for the CANcase XL: cooperative
-superloop, slcan-style bulk command protocol (ops 0x20/0x21/0x22/
+superloop, binary bulk command protocol (ops 0x21/0x22/
 0x23/0x33/0x46), SJA1000 @ 8 MHz, configurable bus-off recovery
 (AUTO or host-controlled NOTIFY).
 
@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 55164 B |
-| md5 | `490c73b4fbc1d824a3968d3b2cd61923` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.7` |
-| ELF | text 55080 / data 84 / bss 812 |
+| Size | 53776 B |
+| md5 | `22df64b376812bd401972e966746ccac` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.8` |
+| ELF | text 53692 / data 84 / bss 812 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -33,30 +33,32 @@ selftest identity branch — that is NOT the tested release image.
 The stale-object trap is documented in a Makefile comment
 (`probe-build` forces a clean build for exactly that reason).
 
-Firmware v0.3 added the op-0x22 flags bit-1 bus-off policy
-(`1` = AUTO, `0` = NOTIFY/host-controlled) and TXERR/RXERR in op-0x46
-bytes `[26]`/`[27]`. Firmware v0.4 extends that payload to 42 bytes:
-`[28]`/`[29]` contain the last ECC/ALC error snapshots, followed by
-little-endian bus-error, arbitration-lost, and overrun counters at
-`[30..33]`, `[34..37]`, and `[38..41]`. The complete 58-byte reply
-fits in one USB chunk. Firmware v0.5 adds op-0x22 flags bit 2 for
-loopback (MOD.STM plus CMR.SRR for transmission, with returned frames
-available through op 0x21) and bit 3 for triple-sampling (BTR1.SAM,
-only at bitrates up to 500 kbit/s). The existing command layout and
-bits 0/1 are unchanged. Firmware v0.6 adds op 0x23 binary TX with a
-fixed 16-byte payload (`ext`, `rtr`, `dlc`, channel/reserved, little-endian
-ID, and eight data bytes). It uses the same deferred reply/status discipline
-as op 0x20; the ASCII op 0x20 remains fully functional and both ops may
-be mixed. Firmware v0.7 adds dual-channel support: op 0x22 accepts an
-optional ninth payload byte, op 0x23 uses byte 3, and op 0x46 accepts an
-optional one-byte channel payload (0 = CH0, 1 = CH1). Missing channel bytes
-retain the CH0 behavior of older hosts. Op 0x21 polls both initialized
-channels and tags records with their source channel; its record layout and
-shared 16-slot ring are unchanged. Op 0x20 remains CH0-only. CH1 engine-init
-values derived by analogy to CH0 are marked `INTERPRETATION` in the source.
-The image above has passed the host tests and `probe-build`; hardware
-validation, especially for CH1, is intentionally not part of this
-software-only update.
+## Compatibility
+
+| Driver | Minimum firmware | CAN TX |
+|---|---|---|
+| xlcan v0.9 | openfw **v0.8 or newer** | op 0x23 binary only |
+
+**xlcan v0.9 requires FW >= v0.8.** Firmware v0.8 removes the ASCII
+op-0x20 handler, its parser/formatter, and the associated tests. Op 0x23
+keeps the deferred reply discipline: the parse status is returned first,
+then `can_send_frame()` runs and reports its real result through op 0x46.
+All other ops and the backend file names remain unchanged.
+
+## History
+
+Firmware v0.3 added the op-0x22 flags bit-1 bus-off policy and TXERR/RXERR
+in op-0x46 bytes `[26]`/`[27]`. Firmware v0.4 extended that payload to
+42 bytes with ECC/ALC snapshots and error counters. Firmware v0.5 added
+loopback and triple-sampling ctrlmode bits. Firmware v0.6 introduced
+op-0x23 binary TX; at that time op 0x20 remained as the ASCII alternative.
+Firmware v0.7 added dual-channel support and optional channel bytes for
+op 0x22/0x23/0x46, with missing bytes defaulting to CH0 for older hosts.
+Op 0x21 polls both initialized channels and tags records with their source
+channel; its record layout and shared 16-slot ring are unchanged. CH1
+engine-init values derived by analogy to CH0 are marked `INTERPRETATION`
+in the source. The image above has passed the host tests and `probe-build`;
+hardware validation, especially for CH1, remains a separate step.
 
 ## Deploying
 

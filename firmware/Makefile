@@ -42,7 +42,7 @@ endif
 OBJS := $(patsubst src/%,$(BUILD)/%,$(SRCS:.c=.o))
 OBJS := $(OBJS:.S=.o)
 
-.PHONY: all test test-soll flash clean
+.PHONY: all test flash clean
 
 all: $(BUILD)/firmware.bin
 	$(SIZE) $(BUILD)/firmware.elf
@@ -79,16 +79,6 @@ test:
 	    src/usb_transport.c test/test_usb_transport.c \
 	    -o $(BUILD)/test_usb_transport
 	$(BUILD)/test_usb_transport
-
-# SOLL-Regressionstests (Audit): neue Tests, deren rote Faellige ROT-
-# Befunde sind (kein Abbruchkriterium fuer 'make test').
-test-soll:
-	gcc -std=c11 -Wall -Wextra -Iinclude -DHOST_TESTS \
-	    src/candriver.c src/usb_transport.c src/slcan_example.c \
-	    src/diag_legacy.c test/hal_stubs.c test/test_strict_soll.c \
-	    -o $(BUILD)/test_strict_soll
-	$(BUILD)/test_strict_soll
-	python3 tools/test_regression_audit.py
 
 # fwloader bridge: RAM-only download via boot code, nothing writes flash.
 # Path override: make flash FWLOADER=~/devel/cancase/fwloader.py

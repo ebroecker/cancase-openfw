@@ -1,12 +1,12 @@
-# xlcan — wire protocol of the openfw firmware v0.7
+# xlcan — wire protocol of the openfw firmware v0.8
 
 This document describes the wire protocol implemented by the openfw
-sources (`slcan_example.c`, `usb_transport.c`, `main.c`). The USB
-transport facts are the proven v0.2 facts (end-to-end chain green
-2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4/v0.5/v0.6/v0.7
-op-0x22/op-0x23/op-0x46 extensions are documented from the firmware
-source; the host test suite and `probe-build` pass, while hardware
-validation is pending.
+v0.8 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.9
+requires firmware >= 0.8. The USB transport facts are the proven v0.2
+facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
+Current ops are documented below; superseded formats and compatibility
+gates are retained only in section 6 (History). The host test suite and
+`probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 
 ## 1. USB basics
@@ -67,22 +67,18 @@ reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.7`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.8`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
-  -> a natural bind gate for the driver.
+  -> a natural bind gate for the driver. xlcan v0.9 additionally requires
+  a parseable firmware version >= 0.8 after the identity-prefix check.
 
-### op 0x20 — slcan TX (CH0 only)
-- Command payload: ASCII slcan line, plen 1..32, NO line ending
-  (the firmware parses bounded by plen). Format exactly `slcan_parse_tx`:
-  - `t` + 3 hex id + 1 hex DLC + 2*DLC hex data (standard)
-  - `T` + 8 hex id + 1 hex DLC + 2*DLC hex data (extended)
-  - `r`/`R` variants without data (RTR)
-- Reply payload: 1 status byte: `0` = parsed (CAN transmission happens
-  AFTER the reply, deferred; result only visible in op 0x46
-  `last_tx_rc`), `2` = reject (invalid line). There is no busy status
-  in fw v0.2.
+### op 0x20 — REMOVED in FW v0.8
+- The ASCII slcan TX handler and its parser/formatter were removed in
+  firmware v0.8. New hosts must use op 0x23 binary TX.
+- The historical op-0x20 wire format is retained in section 6 for readers
+  of older captures and documentation.
 
-### op 0x23 — binary TX (firmware v0.6 and later; channel select in v0.7+)
+### op 0x23 — binary TX
 - Command payload: exactly 16 B; with the existing 8-byte command header
   the complete command is 8 + 16 = 24 B and therefore fits in one 64 B
   USB packet. (The separate reply header is 16 B.) All multi-byte fields
@@ -92,8 +88,7 @@ reply length <= 512 B.
 [0]     u8 ext       0 = standard 11-bit ID, 1 = extended 29-bit ID
 [1]     u8 rtr       0 = data frame, 1 = RTR frame
 [2]     u8 dlc       0..8; values above 8 are rejected with status 2
-[3]     u8 channel   0 = CH0, 1 = CH1 (v0.7+); older drivers send 0
-                     (the byte was reserved in v0.6); values above 1 reject
+[3]     u8 channel   0 = CH0, 1 = CH1; values above 1 reject
 [4..7]  u32 id       pure CAN ID, without EFF/RTR flag bits
 [8..15] u8 data[8]   all eight bytes are present; dlc limits valid bytes
 ```
@@ -111,22 +106,18 @@ The same frame on CH1 changes only byte 3:
 00 00 03 01  23 01 00 00  DE AD BE 00 00 00 00 00
 ```
 
-- Reply payload: 1 status byte at reply offset 16, exactly as for op
-  0x20: `0` = parsed/accepted, `2` = reject. The reply is sent before
-  `can_send_frame()`; the real transmission result is reported through
-  op 0x46 `last_tx_rc`.
-- op 0x20 remains unchanged, fully functional, and CH0-only. Hosts may mix
-  ASCII op 0x20 (CH0) and binary op 0x23 (either channel); xlcan v0.5 selects
-  op 0x23 automatically only for firmware v0.6 or newer and uses op 0x20 for
-  older firmware. xlcan v0.7 sets the op-0x23 channel byte for both netdevs.
+- Reply payload: 1 status byte at reply offset 16: `0` = parsed/accepted,
+  `2` = reject. The reply is sent before `can_send_frame()`; the real
+  transmission result is reported through op 0x46 `last_tx_rc` for the
+  selected channel. xlcan v0.9 uses this op for both netdevs.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.
 - Reply payload: `u8 n` (0..16), then n records of 20 B each:
 
 ```
-Offset  0: u32 ltick   LE (firmware timestamp, 1 ms tick — unused in v0.1)
-Offset  4: u8  ch      (CAN_CH0 = 0, CAN_CH1 = 1 with firmware v0.7+)
+Offset  0: u32 ltick   LE (firmware main-loop counter, about 1330 Hz)
+Offset  4: u8  ch      (CAN_CH0 = 0, CAN_CH1 = 1)
 Offset  5: u8  ext     (1 = 29-bit id)
 Offset  6: u8  rtr     (1 = RTR)
 Offset  7: u8  dlc     (0..8)
@@ -135,69 +126,59 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 ```
 
 - Firmware ring: 16 slots shared by both channels, overwrites the oldest on
-  overflow. With firmware v0.7+ the firmware polls both initialized channels
-  and tags every record with its source channel; uninitialized channels are
-  not polled. The record layout itself is unchanged.
+  overflow. The firmware polls both initialized channels and tags every
+  record with its source channel; uninitialized channels are not polled.
+  The record layout is unchanged by xlcan v0.9.
 
 ### op 0x22 — configuration
-- Command payload (8 B, or 9 B with firmware v0.7+):
+- Command payload: exactly 9 B for xlcan v0.9:
 
 ```
 [0..3] u32 bitrate LE  (0 selects the 500000 bit/s default)
 [4..7] u32 flags LE
-[8]    u8 channel      (v0.7+ only: 0 = CH0, 1 = CH1)
+[8]    u8 channel      0 = CH0, 1 = CH1
 ```
 
-  Flag bit 0 = listen-only; bit 1 = bus-off policy in firmware v0.3:
-  `1` = AUTO (firmware default), `0` = NOTIFY (host-controlled recovery
-  via `restart-ms`/`restart`). Firmware v0.2 ignores bit 1 and remains in
-  AUTO policy. In firmware v0.5, bit 2 = loopback (MOD.STM plus CMR.SRR)
-  and bit 3 = triple-sampling (BTR1.SAM, only at bitrates up to 500 kbit/s).
-  The original 8-byte layout and bits 0/1 are unchanged.
-- With an 8-byte payload, or any payload shorter than 9 B, the channel
-  defaults to CH0, so older hosts remain compatible. With firmware v0.7+,
-  only the selected channel is re-initialized (SJA1000 8 MHz, BTR0/BTR1
+  Flag bit 0 = listen-only; bit 1 = bus-off policy (`1` = AUTO firmware
+  default, `0` = NOTIFY/host-controlled recovery via `restart-ms` or
+  `restart`); bit 2 = loopback (MOD.STM plus CMR.SRR); bit 3 =
+  triple-sampling (BTR1.SAM, only at bitrates up to 500 kbit/s).
+- Only the selected channel is re-initialized (SJA1000 8 MHz, BTR0/BTR1
   derivation, acceptance mask 0xFFFFFFFF, and the selected bus-off policy).
   Re-initializing CH0 preserves the direction/warm-value registers of an
   active CH1; the original CH0-only sequence is unchanged when CH1 is off.
   A channel value above 1 is rejected without re-initializing either channel.
-  xlcan v0.7 requests NOTIFY by clearing bit 1 for both channels.
+  xlcan v0.9 requests NOTIFY by clearing bit 1 for both channels.
 - Reply payload: 1 result byte: `0` = ok, `1` = can_init_channel failed,
   `2` = invalid channel (header status stays 0).
 
 ### op 0x46 — diagnostics
-- Command: plen = 0 for CH0 (all older hosts), or plen = 1 with payload
-  `[0] = channel` (0 = CH0, 1 = CH1) for firmware v0.7+. A channel value
-  above 1 receives a 1-byte status-2 reject reply.
-- Reply payload: 42 B for firmware v0.4 and later, 28 B for v0.3, or
-  26 B for v0.2; offsets are relative to the payload start. With firmware
-  v0.7+, channel-dependent values come from the selected channel:
+- Command: plen = 1 with payload `[0] = channel` (0 = CH0, 1 = CH1).
+  A channel value above 1 receives a 1-byte status-2 reject reply.
+- Reply payload: fixed 42 B; offsets are relative to the payload start.
+  Channel-dependent values come from the selected channel:
 
 ```
 [0]  hal_rc          [1]  restore_err     [2]  can_init_rc (selected channel)
-[3]  state           (selected channel; end-to-end evidence: 4 = running chain;
-                      enum in candriver.h, outside the driver)
+[3]  state           (selected channel; enum in candriver.h)
 [4]  u32 tx_count    [8]  u32 rx_count    [12] u32 busoff_count (selected channel)
 [16] u8 ring h       [17] u8 ring t      [18] u8 ring used (shared RX ring)
 [19] s32 last_tx_rc  (result of the LAST can_send_frame on the selected channel)
 [23] u8 hal raw      [24] u8 state echo  [25] u8 selftest flag
-[26] u8 txerr        [27] u8 rxerr       (SJA1000, v0.3+)
-[28] u8 last_ecc     [29] u8 last_alc    (error snapshots, v0.4+)
-[30..33] u32 bus_error_count LE          (v0.4+)
-[34..37] u32 arb_lost_count LE           (v0.4+)
-[38..41] u32 overrun_count LE            (v0.4+)
+[26] u8 txerr        [27] u8 rxerr       (SJA1000)
+[28] u8 last_ecc     [29] u8 last_alc    (error snapshots)
+[30..33] u32 bus_error_count LE
+[34..37] u32 arb_lost_count LE
+[38..41] u32 overrun_count LE
 ```
 
-For v0.4 and later the payload length is 42 B, so the complete reply is
-58 B and fits in one 64 B USB chunk.
-The ECC/ALC values are snapshots taken when an error IR flag is
-decoded; the counters are cumulative and, with firmware v0.7+, are maintained
-per channel. Hosts must length-gate each extension so that 26-byte v0.2 and
-28-byte v0.3 replies remain readable. The 42-byte layout itself is unchanged
-by channel selection.
+The complete reply is 16 + 42 = 58 B and fits in one 64 B USB chunk.
+The ECC/ALC values are snapshots taken when an error IR flag is decoded;
+the counters are cumulative and maintained per channel. xlcan v0.9 checks
+this fixed 42-B layout and has no older reply-length variants.
 
 ### op 0x47 — RAM map / op 0x50 — dispatch map
-Unused by the driver v0.1. 0x50 replies with header status 3 (reject)
+Unused by the current driver. 0x50 replies with header status 3 (reject)
 to foreign ops — the basis of the BC_DISPATCH routing.
 
 ## 4. Not reachable through this interface (proven)
@@ -227,3 +208,22 @@ deaf after start (v0.1n/p evidence).
 | Toggle drop | after the firmware re-inits USB, 1 packet per direction can be lost | resend is idempotent; identity gate with retry + drain |
 
 Password-free, RAM-only (flash ops 0x15/0x13 unused). Flash risk: none.
+
+## 6. History (before FW v0.8)
+
+- **op 0x20 ASCII slcan TX (removed in v0.8):** payload was an ASCII line
+  of 1..32 bytes without a line ending: `t` + 3 hex ID digits + 1 hex DLC
+  + 2*DLC hex data digits for standard frames; `T` used 8 ID digits for
+  extended frames; `r`/`R` were the RTR variants without data. Reply
+  payload was 1 status byte (`0` = parsed, `2` = reject), sent before the
+  deferred CAN transmission. Op 0x23 is its binary successor.
+- **TX fallback:** op 0x23 was introduced in FW v0.6 and gained the channel
+  byte in v0.7. xlcan v0.5..v0.8 selected it by firmware version and used
+  op 0x20 for older firmware. xlcan v0.9 has no ASCII fallback.
+- **op 0x22:** the original payload was 8 B; a missing ninth byte defaulted
+  to CH0. The channel byte was added in v0.7. Bus-off policy bit 1 was
+  added in v0.3; loopback/triple-sampling bits 2/3 in v0.5.
+- **op 0x46:** payloads were 26 B in v0.2, 28 B in v0.3 (TXERR/RXERR), and
+  42 B from v0.4 (ECC/ALC and error counters). A channel request byte was
+  added in v0.7; older hosts used plen = 0 for CH0. xlcan v0.8 and earlier
+  used feature and reply-length gates for these variants.

@@ -14,19 +14,17 @@
  *              Nutzdaten, in <= 64-B-USB-Paketen (BC_SEND-Chunks mit
  *              Drain-Gate-Pacing ~0.3 ms).
  *
- *   op 0x33 Ident, 0x20 slcan-TX (ASCII-Zeile, Status im Payload),
- *   0x23 Binaer-TX (16-B-Payload, FW >= v0.6), 0x21 RX-Poll
- *   (20-B-Records), 0x22 Konfig (Bitrate/Listen-Only,
- *   voller Re-Init), 0x46 Diagnose (State + Zaehler + Ring +
- *   last_tx_rc).
+ *   op 0x33 Ident, 0x23 Binaer-TX (16-B-Payload), 0x21 RX-Poll
+ *   (20-B-Records), 0x22 Konfig (9 B inkl. Kanal), 0x46 Diagnose
+ *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.8.
  *
  * DESIGN-REGELN (Projekt-Akte):
  *   - KEIN set_configuration (wedged das Geraet; FW laeuft in Config 2,
  *     der Bootcode in Config 1 - beides ist GATE, nicht Einstellung).
  *   - KEIN op 0x66 / 0x10-0x66 (Soft-Reboot = WD-Reset = RAM-Image weg).
  *   - Bind NUR wenn aktive USB-Config == 2 UND op-0x33-Ident
- *     "openfw" enthaelt. Sonst -ENODEV (Bootcode gehoert dem
- *     fwloader; gleiche VID/PID fuer beide).
+ *     "openfw" enthaelt UND die Version >= 0.8 ist. Sonst -ENODEV
+ *     (Bootcode gehoert dem fwloader; gleiche VID/PID fuer beide).
  *   - Bulk-Wedge ist der bekannte Fehlermodus: Transport-Resync mit
  *     Drain-Phase, niemals blind weiterschreiben. Heilung: Replug
  *     (Bootcode) + Reflash, oder Kaltstart.
@@ -59,6 +57,15 @@
  * v0.6 (M5-URB): nur der 0x21-RX-Round-Trip verwendet zwei preallocated
  * URBs und Completion-Waits. Alle anderen Ops bleiben synchron; die FW
  * sendet weiterhin ausschließlich Antworten auf Kommandos, kein Push.
+ *
+ * v0.7 (M5-CH1): zwei Netdevs an einer USB-Instanz, Kanalbyte in
+ * 0x22/0x23/0x46 und kanalbezogene Diagnose (FW >= 0.7).
+ *
+ * v0.8 (M5-ltick): software RX-Timestamps aus dem gemeinsamen FW-ltick.
+ *
+ * v0.9 (M6): hartes Minimum FW >= 0.8; ASCII-op 0x20 und saemtliche
+ * Kompatibilitaetszweige entfernt. Immer zwei Kanaele, Binaer-TX und
+ * das feste 42-B-Diagnose-Layout.
  */
 
 #include <linux/module.h>
@@ -85,7 +92,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.8");
+MODULE_VERSION("0.9");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -120,24 +127,18 @@ MODULE_VERSION("0.8");
 
 /* Firmware-ops (slcan_example.c) */
 #define XLCAN_OP_IDENT			0x33
-#define XLCAN_OP_TX_SLCAN		0x20
 #define XLCAN_OP_RX_POLL		0x21
 #define XLCAN_OP_CONFIG			0x22
 #define XLCAN_OP_TX_BIN			0x23
 #define XLCAN_OP_DIAG			0x46
 
-#define XLCAN_TX_LINE_MAX		32	/* FW-Grenze: plen 1..32	*/
+#define XLCAN_CMD_PAYLOAD_MAX		16	/* groesster Op: 0x23 TX */
 #define XLCAN_TX_BIN_LEN		16	/* op 0x23: feste Payload	*/
 #define XLCAN_REC_LEN			20	/* RX-Record (FW rxq)		*/
 #define XLCAN_RXQ_SLOTS			16	/* FW-Ring (ueberschreibt alt)	*/
-#define XLCAN_DIAG_LEN			26	/* op-0x46-Nutzdaten		*/
-/* FW >= v0.3 haengt TXERR/RXERR an (Nutzdaten 28 B): [26]=txerr [27]=rxerr.
- * Der Treiber gated auf die Antwortlaenge, alte FW bleibt kompatibel. */
-#define XLCAN_DIAG_LEN_V3		28
+#define XLCAN_DIAG_LEN			42	/* op-0x46-Nutzdaten ab FW 0.8 */
 #define XLCAN_DIAG_TXERR		26
 #define XLCAN_DIAG_RXERR		27
-/* FW >= v0.4: ECC/ALC-Snapshots und drei Error-Zaehler (42 B). */
-#define XLCAN_DIAG_LEN_V4		42
 #define XLCAN_DIAG_LAST_ECC		28
 #define XLCAN_DIAG_LAST_ALC		29
 #define XLCAN_DIAG_BUS_ERROR_COUNT	30
@@ -209,7 +210,7 @@ struct xlcan_usb {
 	 * (Kernel 7.0: "transfer buffer is on stack" WARN + -EAGAIN). Die
 	 * usb-Struktur liegt im Heap (kzalloc), alle Nutzungen laufen unter
 	 * cmd_lock. */
-	u8			cmd_buf[XLCAN_CMD_HDR + XLCAN_TX_LINE_MAX];
+	u8			cmd_buf[XLCAN_CMD_HDR + XLCAN_CMD_PAYLOAD_MAX];
 	u8			reply_buf[XLCAN_REPLY_CAP];
 	u8			drain_buf[XLCAN_CHUNK];
 	struct task_struct	*worker;
@@ -235,9 +236,6 @@ struct xlcan_usb {
 
 	/* Transport-Resync (m-Wedge-Gedaechtnis: erst drainen, dann neu) */
 	bool			need_drain;
-	bool			fw_supports_v05;
-	bool			fw_supports_v06;
-	bool			fw_supports_v07;
 
 	struct xlcan_priv	*channels[2];
 	unsigned int		num_channels;
@@ -276,7 +274,7 @@ static int xlcan_cmd_send(struct xlcan_priv *priv, u16 op,
 {
 	int actual, ret;
 
-	if (plen > XLCAN_TX_LINE_MAX)
+	if (plen > XLCAN_CMD_PAYLOAD_MAX)
 		return -EMSGSIZE;
 	put_unaligned_le16(op, &priv->usb->cmd_buf[0]);
 	put_unaligned_le16(0, &priv->usb->cmd_buf[2]);
@@ -901,23 +899,52 @@ out:
 static int xlcan_fw_ident(struct xlcan_priv *priv, char *str, int cap)
 {
 	u8 *reply = priv->usb->reply_buf;
+	u32 payload_len;
 	int len, n;
 
 	len = xlcan_xfer(priv, XLCAN_OP_IDENT, NULL, 0, reply, XLCAN_REPLY_CAP);
-	if (len < XLCAN_REPLY_HDR)
-		return len < 0 ? len : -EIO;
-	n = min_t(int, (int)get_unaligned_le32(&reply[12]), cap - 1);
+	if (len < 0)
+		return len;
+	if (len < XLCAN_REPLY_HDR || reply[2] != 0)
+		return -EIO;
+	payload_len = get_unaligned_le32(&reply[12]);
+	/* Fail-closed: nur eine vollstaendig empfangene, nicht-leere Ident,
+	 * die genau in den Empfangs- und Zielpuffer passt. */
+	if (payload_len == 0 || payload_len >= (u32)cap ||
+	    payload_len != (u32)(len - XLCAN_REPLY_HDR))
+		return -EIO;
+	n = (int)payload_len;
 	memcpy(str, &reply[XLCAN_REPLY_HDR], n);
 	str[n] = '\0';
 	return 0;
 }
 
+/* Vollstaendiges Versions-Token nach dem bereits geprueften Prefix:
+ * " v<digits>.<digits>" und optional exakt "-selftest". Verhindert,
+ * dass sscanf Vorzeichen, Whitespace oder angehängten Muell akzeptiert. */
+static bool xlcan_fw_version_token_valid(const char *ident)
+{
+	const char *p = ident + XLCAN_IDENT_PREFIX_LEN;
+
+	if (p[0] != ' ' || p[1] != 'v')
+		return false;
+	p += 2;
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	if (*p != '.')
+		return false;
+	p++;
+	if (*p < '0' || *p > '9')
+		return false;
+	while (*p >= '0' && *p <= '9')
+		p++;
+	return *p == '\0' || strcmp(p, "-selftest") == 0;
+}
+
 static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 {
-	if ((priv->can.ctrlmode & (CAN_CTRLMODE_LOOPBACK |
-				   CAN_CTRLMODE_3_SAMPLES)) &&
-	    !priv->usb->fw_supports_v05)
-		return -EOPNOTSUPP;
 	if ((priv->can.ctrlmode & CAN_CTRLMODE_3_SAMPLES) &&
 	    bitrate > 500000)
 		return -EOPNOTSUPP;
@@ -925,8 +952,7 @@ static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 }
 
 /* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
- * Ab FW 0.7 wird das neunte Payload-Byte (cmd[16]) mit priv->ch gefuellt;
- * aeltere FW bekommen weiterhin exakt die acht Byte ohne Kanalbyte.
+ * FW >= 0.8: immer 9 B, das neunte Payload-Byte (cmd[16]) ist priv->ch.
  * Flags: Bit 0 = listen-only, Bit 1 = 0 (NOTIFY), Bit 2 = loopback,
  * Bit 3 = triple-sampling. Der Re-Init betrifft nur priv->ch. */
 static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
@@ -934,7 +960,6 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	u8 payload[9] = { 0 };
 	u8 *reply = priv->usb->reply_buf;
 	u32 flags = (priv->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) ? 1u : 0u;
-	int plen = priv->usb->fw_supports_v07 ? 9 : 8;
 	/* Bit 1 bleibt NOTIFY = 0, fuer beide Kanaele. */
 	int len, ret;
 
@@ -947,9 +972,8 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 		flags |= 8u;
 	put_unaligned_le32(bitrate, &payload[0]);
 	put_unaligned_le32(flags, &payload[4]);
-	if (priv->usb->fw_supports_v07)
-		payload[8] = priv->ch;
-	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, plen,
+	payload[8] = priv->ch;
+	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, 9,
 			 reply, XLCAN_REPLY_CAP);
 	if (len < 0)
 		return len;
@@ -965,83 +989,35 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	return 0;
 }
 
-/* slcan-ASCII-Zeile fuer op 0x20 - exakt zum FW-Parser slcan_parse_tx:
- * t/T/r/R + 3/8 Hex-Id + 1 Hex-DLC + 2*DLC Hex-Data, KEIN Zeilenende
- * (die FW parst mit plen-Begrenzung). */
-static int xlcan_fmt_slcan(const struct can_frame *cf, char *out, int cap)
-{
-	static const char hx[] = "0123456789abcdef";
-	canid_t id = cf->can_id & (cf->can_id & CAN_EFF_FLAG ?
-				  CAN_EFF_MASK : CAN_SFF_MASK);
-	bool rtr = (cf->can_id & CAN_RTR_FLAG) != 0;
-	bool ext = (cf->can_id & CAN_EFF_FLAG) != 0;
-	u8 dlc = cf->can_dlc;
-	int i, n = 0, nid = ext ? 8 : 3;
-
-	if (cap < 1 + nid + 1 + 2 * dlc + 1)
-		return -EINVAL;
-	out[n++] = (ext ? (rtr ? 'R' : 'T') : (rtr ? 'r' : 't'));
-	for (i = nid - 1; i >= 0; i--)
-		out[n++] = hx[(id >> (4 * i)) & 0xF];
-	out[n++] = hx[dlc & 0xF];
-	if (!rtr)
-		for (i = 0; i < dlc; i++) {
-			out[n++] = hx[cf->data[i] >> 4];
-			out[n++] = hx[cf->data[i] & 0xF];
-		}
-	return n;
-}
-
 static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 {
-	char line[XLCAN_TX_LINE_MAX + 1];
 	u8 bin[XLCAN_TX_BIN_LEN];
 	u8 *reply = priv->usb->reply_buf;
-	const void *payload;
 	canid_t id;
-	u16 op;
 	int ret, len;
 
-	if (priv->usb->fw_supports_v06) {
-		/* Reine CAN-ID ohne EFF/RTR-Flags; die Flags stehen in
-		 * eigenen Bytes. data wird immer mit CAN_MAX_DLEN gepuffert,
-		 * dlc begrenzt die gueltigen Bytes in der FW. */
-		id = cf->can_id & (cf->can_id & CAN_EFF_FLAG ?
-				  CAN_EFF_MASK : CAN_SFF_MASK);
-		memset(bin, 0, sizeof(bin));
-		bin[0] = (cf->can_id & CAN_EFF_FLAG) ? 1u : 0u;
-		bin[1] = (cf->can_id & CAN_RTR_FLAG) ? 1u : 0u;
-		bin[2] = cf->can_dlc;
-		/* Seit FW 0.7 ist das fruehere Reserved-Byte der Kanal.
-		 * Fuer alte FW ist priv->ch immer 0 und damit kompatibel. */
-		bin[3] = priv->ch;
-		put_unaligned_le32(id, &bin[4]);
-		memcpy(&bin[8], cf->data, CAN_MAX_DLEN);
-		payload = bin;
-		op = XLCAN_OP_TX_BIN;
-		ret = XLCAN_TX_BIN_LEN;
-	} else {
-		/* op 0x20 ist Legacy und ausdrücklich CH0-only. CH1 existiert
-		 * nur mit FW >= 0.7 und nimmt daher immer den Binary-Pfad. */
-		if (priv->ch != 0)
-			return -EOPNOTSUPP;
-		/* Aeltere FW: bewährter ASCII-Pfad unveraendert. */
-		ret = xlcan_fmt_slcan(cf, line, sizeof(line));
-		if (ret < 0)
-			return ret;
-		payload = line;
-		op = XLCAN_OP_TX_SLCAN;
-	}
+	/* Reine CAN-ID ohne EFF/RTR-Flags; die Flags stehen in eigenen
+	 * Bytes. data wird immer mit CAN_MAX_DLEN gepuffert, dlc begrenzt
+	 * die gueltigen Bytes in der FW. FW >= 0.8 kennt nur diesen TX-Pfad. */
+	id = cf->can_id & (cf->can_id & CAN_EFF_FLAG ?
+			  CAN_EFF_MASK : CAN_SFF_MASK);
+	memset(bin, 0, sizeof(bin));
+	bin[0] = (cf->can_id & CAN_EFF_FLAG) ? 1u : 0u;
+	bin[1] = (cf->can_id & CAN_RTR_FLAG) ? 1u : 0u;
+	bin[2] = cf->can_dlc;
+	bin[3] = priv->ch;
+	put_unaligned_le32(id, &bin[4]);
+	memcpy(&bin[8], cf->data, CAN_MAX_DLEN);
 
-	len = xlcan_xfer(priv, op, payload, ret, reply, XLCAN_REPLY_CAP);
+	len = xlcan_xfer(priv, XLCAN_OP_TX_BIN, bin, XLCAN_TX_BIN_LEN,
+			 reply, XLCAN_REPLY_CAP);
 	if (len < 0)
 		return len;
 	if (len < XLCAN_REPLY_HDR + 1)
 		return -EIO;
-	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op
-	 * 0x20/0x23): 0 = geparst (CAN-Senden erfolgt NACH der Reply,
-	 * deferred, Ergebnis nur in 0x46 last_tx_rc), 2 = reject.
-	 * Ein busy-Status existiert in der FW v0.2 nicht. */
+	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x23):
+	 * 0 = geparst (CAN-Senden erfolgt NACH der Reply, deferred, Ergebnis
+	 * nur in 0x46 last_tx_rc), 2 = reject. */
 	ret = reply[XLCAN_REPLY_HDR];
 	if (ret == 0)
 		return 0;
@@ -1252,88 +1228,82 @@ static void xlcan_emit_bus_error(struct xlcan_priv *priv, u8 ecc)
 	xlcan_emit_error(priv, error_class, 0, 0, type, location);
 }
 
-/* v4-Zaehler und berr-Uebergaenge haben eigene Initialisierungsmerkzettel:
- * die erste passende Antwort definiert nur die Baseline und erzeugt keine
- * historischen Error-Frames. Aeltere FW bleibt durch die Laengen-Gates nutzbar. */
-static void xlcan_diag_apply_v4(struct xlcan_priv *priv, u8 *reply, int len)
+/* FW >= 0.8 kennt genau ein Diagnoseformat: Status 0, deklarierte
+ * 42 B Nutzdaten und tatsaechlich 58 B gesamt empfangen. */
+static bool xlcan_diag_reply_valid(const u8 *reply, int len)
 {
-	const bool v3 = len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V3;
-	const bool v4 = len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V4;
-	u8 txerr = 0, rxerr = 0, ecc = 0, alc = 0;
-	u32 bus_error = 0, arb_lost = 0, overrun = 0;
+	return len == XLCAN_REPLY_HDR + XLCAN_DIAG_LEN &&
+	       get_unaligned_le32(&reply[12]) == XLCAN_DIAG_LEN &&
+	       reply[2] == 0;
+}
 
-	if (v3) {
-		txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
-		rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
+/* Error-Zaehler und berr-Uebergange: die erste gueltige 42-B-Antwort
+ * definiert nur die Baseline und erzeugt keine historischen Error-Frames. */
+static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
+{
+	u8 txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
+	u8 rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
+	u8 ecc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ECC];
+	u8 alc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ALC];
+	u32 bus_error = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+					     XLCAN_DIAG_BUS_ERROR_COUNT]);
+	u32 arb_lost = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+					    XLCAN_DIAG_ARB_LOST_COUNT]);
+	u32 overrun = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+					    XLCAN_DIAG_OVERRUN_COUNT]);
+	u8 tx_level = xlcan_error_level(txerr);
+	u8 rx_level = xlcan_error_level(rxerr);
+
+	if (!priv->fw_v4_seen) {
+		priv->fw_bus_error = bus_error;
+		priv->fw_arb_lost = arb_lost;
+		priv->fw_overrun = overrun;
+		priv->fw_v4_seen = true;
+	} else {
+		u32 bus_delta = bus_error - priv->fw_bus_error;
+		u32 arb_delta = arb_lost - priv->fw_arb_lost;
+		u32 overrun_delta = overrun - priv->fw_overrun;
+
+		priv->fw_bus_error = bus_error;
+		priv->fw_arb_lost = arb_lost;
+		priv->fw_overrun = overrun;
+		if (bus_delta)
+			xlcan_emit_bus_error(priv, ecc);
+		if (arb_delta)
+			/* UAPI: CAN_ERR_LOSTARB Bitposition in data[0]. */
+			xlcan_emit_error(priv, CAN_ERR_LOSTARB,
+					 alc, 0, 0, 0);
+		if (overrun_delta)
+			xlcan_emit_error(priv, CAN_ERR_CRTL, 0,
+					 CAN_ERR_CRTL_RX_OVERFLOW, 0, 0);
 	}
-	if (v4) {
-		ecc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ECC];
-		alc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ALC];
-		bus_error = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
-						     XLCAN_DIAG_BUS_ERROR_COUNT]);
-		arb_lost = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
-						    XLCAN_DIAG_ARB_LOST_COUNT]);
-		overrun = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
-						   XLCAN_DIAG_OVERRUN_COUNT]);
-	}
 
-	if (v4) {
-		if (!priv->fw_v4_seen) {
-			priv->fw_bus_error = bus_error;
-			priv->fw_arb_lost = arb_lost;
-			priv->fw_overrun = overrun;
-			priv->fw_v4_seen = true;
-		} else {
-			u32 bus_delta = bus_error - priv->fw_bus_error;
-			u32 arb_delta = arb_lost - priv->fw_arb_lost;
-			u32 overrun_delta = overrun - priv->fw_overrun;
+	if (!priv->fw_berr_seen) {
+		priv->fw_tx_level = tx_level;
+		priv->fw_rx_level = rx_level;
+		priv->fw_berr_seen = true;
+	} else {
+		u8 crtl = 0;
 
-			priv->fw_bus_error = bus_error;
-			priv->fw_arb_lost = arb_lost;
-			priv->fw_overrun = overrun;
-			if (bus_delta)
-				xlcan_emit_bus_error(priv, ecc);
-			if (arb_delta)
-				/* UAPI: CAN_ERR_LOSTARB Bitposition in data[0]. */
-				xlcan_emit_error(priv, CAN_ERR_LOSTARB,
-						 alc, 0, 0, 0);
-			if (overrun_delta)
-				xlcan_emit_error(priv, CAN_ERR_CRTL, 0,
-						 CAN_ERR_CRTL_RX_OVERFLOW, 0, 0);
+		if (tx_level > priv->fw_tx_level) {
+			if (priv->fw_tx_level < 1)
+				crtl |= CAN_ERR_CRTL_TX_WARNING;
+			if (tx_level > 1 && priv->fw_tx_level < 2)
+				crtl |= CAN_ERR_CRTL_TX_PASSIVE;
 		}
-	}
-
-	if (v3) {
-		u8 tx_level = xlcan_error_level(txerr);
-		u8 rx_level = xlcan_error_level(rxerr);
-
-		if (!priv->fw_berr_seen) {
-			priv->fw_tx_level = tx_level;
-			priv->fw_rx_level = rx_level;
-			priv->fw_berr_seen = true;
-		} else {
-			u8 crtl = 0;
-
-			if (tx_level > priv->fw_tx_level) {
-				if (priv->fw_tx_level < 1)
-					crtl |= CAN_ERR_CRTL_TX_WARNING;
-				if (tx_level > 1 && priv->fw_tx_level < 2)
-					crtl |= CAN_ERR_CRTL_TX_PASSIVE;
-			}
-			if (rx_level > priv->fw_rx_level) {
-				if (priv->fw_rx_level < 1)
-					crtl |= CAN_ERR_CRTL_RX_WARNING;
-				if (rx_level > 1 && priv->fw_rx_level < 2)
-					crtl |= CAN_ERR_CRTL_RX_PASSIVE;
-			}
-			if (crtl)
-				xlcan_emit_error(priv, CAN_ERR_CRTL, 0, crtl, 0, 0);
-			priv->fw_tx_level = tx_level;
-			priv->fw_rx_level = rx_level;
+		if (rx_level > priv->fw_rx_level) {
+			if (priv->fw_rx_level < 1)
+				crtl |= CAN_ERR_CRTL_RX_WARNING;
+			if (rx_level > 1 && priv->fw_rx_level < 2)
+				crtl |= CAN_ERR_CRTL_RX_PASSIVE;
 		}
-		priv->fw_txerr = txerr;
-		priv->fw_rxerr = rxerr;
+		if (crtl)
+			xlcan_emit_error(priv, CAN_ERR_CRTL, 0, crtl, 0, 0);
+		priv->fw_tx_level = tx_level;
+		priv->fw_rx_level = rx_level;
 	}
+	priv->fw_txerr = txerr;
+	priv->fw_rxerr = rxerr;
 }
 
 /* op 0x46 anwenden: Ring-Ueberlauf (FW-rx-Zaehlerdelta vs. gelieferte
@@ -1346,13 +1316,8 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 	u32 tx, rx, busoff, lost;
 	s32 last_txrc, rx_delta, bo_delta;
 	u8 channel = priv->ch;
-	const void *payload = NULL;
-	int len, plen = 0;
+	int len;
 
-	if (priv->usb->fw_supports_v07) {
-		payload = &channel;
-		plen = 1;
-	}
 	dev_dbg(&priv->usb->intf->dev,
 		"RX-URB submitted=%u timeouts=%u foreign_ch=%u "
 		"ltick_hz=%lu resyncs=%llu\n",
@@ -1361,11 +1326,9 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		(unsigned long)((NSEC_PER_SEC + priv->usb->tick_ns_est / 2) /
 				priv->usb->tick_ns_est),
 		(unsigned long long)priv->usb->ltick_resyncs);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, payload, plen,
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, &channel, 1,
 			 reply, XLCAN_REPLY_CAP);
-	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
-		return;
-	if (reply[2] != 0)
+	if (!xlcan_diag_reply_valid(reply, len))
 		return;
 
 	tx = get_unaligned_le32(&reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXCNT]);
@@ -1376,7 +1339,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 						   XLCAN_DIAG_LAST_TXRC]);
 
 	/* M4 Error-Frames; der folgende M2-Bus-Off-Pfad bleibt unveraendert. */
-	xlcan_diag_apply_v4(priv, reply, len);
+	xlcan_diag_apply_errors(priv, reply);
 
 	if (!priv->fw_seen) {
 		priv->fw_tx = tx;
@@ -1734,37 +1697,29 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 }
 
 /* op 0x46 lesen und die fuer State/Berr relevanten Nutzdaten zurueckgeben.
- * Rueckgabe: 0 = Antwort brauchbar, sonst -EIO/-ETIMEDOUT. txerr/rxerr nur
- * bei FW >= v0.3 gefuellt (Antwortlaengen-Gate), sonst 0/0. */
+ * FW >= 0.8: immer 1 B Kanal anfordern und 42 B Nutzdaten erwarten. */
 static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
 			    u8 *txerr, u8 *rxerr)
 {
 	u8 *reply = priv->usb->reply_buf;
 	u8 channel = priv->ch;
-	const void *payload = NULL;
-	int len, plen = 0;
+	int len;
 
-	if (priv->usb->fw_supports_v07) {
-		payload = &channel;
-		plen = 1;
-	}
 	*txerr = 0;
 	*rxerr = 0;
 	*fw_state = 0;
 	mutex_lock(&priv->usb->cmd_lock);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, payload, plen, reply,
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, &channel, 1, reply,
 			 XLCAN_REPLY_CAP);
-	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN) {
+	if (!xlcan_diag_reply_valid(reply, len)) {
 		mutex_unlock(&priv->usb->cmd_lock);
 		return len < 0 ? len : -EIO;
 	}
 	/* reply_buf ist geteilt: erst nach dem Kopieren aller Werte
 	 * entsperren, sonst kann ein anderer Kanal die Antwort ueberschreiben. */
 	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
-	if (len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V3) {
-		*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
-		*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
-	}
+	*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
+	*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
 	mutex_unlock(&priv->usb->cmd_lock);
 	return 0;
 }
@@ -1968,7 +1923,7 @@ static int xlcan_probe(struct usb_interface *intf,
 		return -ENOMEM;
 	usb->udev = udev;
 	usb->intf = intf;
-	usb->num_channels = 1;
+	usb->num_channels = 2;
 	mutex_init(&usb->cmd_lock);
 	mutex_init(&usb->worker_lock);
 	usb->tick_ns_est = NSEC_PER_SEC / XLCAN_LTICK_DEFAULT_HZ;
@@ -1985,7 +1940,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* CH0 wird vor dem Ident-Dialog als Transportkontext benoetigt.
-	 * CH1 wird erst nach dem v0.7-Gate alloziert. */
+	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.8) alloziert. */
 	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
 	if (!ndev) {
 		ret = -ENOMEM;
@@ -2029,29 +1984,28 @@ static int xlcan_probe(struct usb_interface *intf,
 		goto err_usb;
 	}
 
-	/* Versions-Gates wie bei den Diag-Laengen: LOOPBACK/3_SAMPLES
-	 * ab FW 0.5, Binaer-TX ab FW 0.6, zweiter Kanal ab FW 0.7. */
+	/* Prefix-Gate bestand: jetzt Fail-closed auf das Protokoll-Minimum
+	 * FW >= 0.8 pruefen. Einziger zulaessiger Suffix: "-selftest". */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
-	usb->fw_supports_v05 = ident_fields == 2 &&
-		(fw_major > 0 || (fw_major == 0 && fw_minor >= 5));
-	usb->fw_supports_v06 = ident_fields == 2 &&
-		(fw_major > 0 || (fw_major == 0 && fw_minor >= 6));
-	usb->fw_supports_v07 = ident_fields == 2 &&
-		(fw_major > 0 || (fw_major == 0 && fw_minor >= 7));
-	if (ident_fields != 2)
-		dev_warn(&intf->dev,
-			 "Ident '%s' ohne parsebare Version; neue Features aus\n",
-			 ident);
-	if (usb->fw_supports_v07)
-		usb->num_channels = 2;
-	dev_info(&intf->dev, "TX-Modus: %s (op 0x%02X)\n",
-		 usb->fw_supports_v06 ? "bin-TX" : "ASCII-TX",
-		 usb->fw_supports_v06 ? XLCAN_OP_TX_BIN : XLCAN_OP_TX_SLCAN);
-	if (usb->num_channels == 2)
-		dev_info(&intf->dev, "2 Kanaele (FW >= v0.7)\n");
-	else
-		dev_info(&intf->dev, "1 Kanal\n");
+	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
+		dev_err(&intf->dev,
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.9 benoetigt "
+			"FW >= v0.8 (op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			ident);
+		ret = -ENODEV;
+		goto err_usb;
+	}
+	if (fw_major == 0 && fw_minor < 8) {
+		dev_err(&intf->dev,
+			"FW v%u.%u zu alt: xlcan 0.9 benoetigt FW >= v0.8 "
+			"(op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			fw_major, fw_minor);
+		ret = -ENODEV;
+		goto err_usb;
+	}
+	dev_info(&intf->dev, "FW v%u.%u, 2 Kanaele, bin-TX\n",
+		 fw_major, fw_minor);
 
 	for (i = 0; i < usb->num_channels; i++) {
 		if (i > 0) {
@@ -2077,10 +2031,9 @@ static int xlcan_probe(struct usb_interface *intf,
 		priv->can.do_get_state = xlcan_do_get_state;
 		priv->can.do_get_berr_counter = xlcan_do_get_berr_counter;
 		priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY |
-					       CAN_CTRLMODE_BERR_REPORTING;
-		if (usb->fw_supports_v05)
-			priv->can.ctrlmode_supported |= CAN_CTRLMODE_LOOPBACK |
-							CAN_CTRLMODE_3_SAMPLES;
+					       CAN_CTRLMODE_BERR_REPORTING |
+					       CAN_CTRLMODE_LOOPBACK |
+					       CAN_CTRLMODE_3_SAMPLES;
 		/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
 		 * geworden (gruppiertes struct can_clock). */
 		priv->can.clock.freq = 8000000;

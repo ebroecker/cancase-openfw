@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen die openfw-FW v0.2.
+"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW >= 0.8.
 
 PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x22/
-0x20/0x21/0x46) sauber antworten, OHNE Kernelbeteiligung. Nutzt die
+0x23/0x21/0x46) sauber antworten, OHNE Kernelbeteiligung. Nutzt die
 ueber 60 Laeufe bewaehrte Transportlogik aus ep0_probe.py (0x90-Marker-
 Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
 
@@ -97,6 +97,42 @@ def send_op(dev, op, payload=b""):
     return None
 
 
+def tx_payload_from_slcan(line):
+    """t/T/r/R-Notation in den festen 16-B-op-0x23-Payload umwandeln."""
+    text = line.strip()
+    if not text or text[0] not in "tTrR":
+        raise ValueError("erwartet t/T/r/R mit hexadezimaler CAN-ID")
+    ext = text[0] in "TR"
+    rtr = text[0] in "rR"
+    nid = 8 if ext else 3
+    if len(text) < 1 + nid + 1:
+        raise ValueError("ID/DLC unvollstaendig")
+    id_text = text[1:1 + nid]
+    dlc_text = text[1 + nid]
+    data_text = text[2 + nid:]
+    if any(c not in "0123456789abcdefABCDEF"
+           for c in id_text + dlc_text + data_text):
+        raise ValueError("nur Hex-Ziffern sind zulaessig")
+    can_id = int(id_text, 16)
+    dlc = int(dlc_text, 16)
+    if can_id > (0x1FFFFFFF if ext else 0x7FF):
+        raise ValueError("CAN-ID ausserhalb des zulaessigen Bereichs")
+    if dlc > 8:
+        raise ValueError("DLC groesser als 8")
+    if rtr:
+        if data_text:
+            raise ValueError("RTR-Frames haben keine Datenbytes")
+        data = b""
+    else:
+        if len(data_text) != 2 * dlc:
+            raise ValueError("Datenlaenge passt nicht zum DLC")
+        data = bytes.fromhex(data_text)
+    payload = struct.pack("<BBBBI8s", int(ext), int(rtr), dlc, 0,
+                          can_id, data.ljust(8, b"\0"))
+    assert len(payload) == 16
+    return payload
+
+
 def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
     """Dauerbetrieb wie spaeter der Treiber: RX-Poll-Loop + 1s-Diagnose-
     Zyklus (0x46) mit Ring-Overflow-Erkennung (rx-Delta vs. gelieferte
@@ -136,8 +172,8 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
             # Diagnosezyklus (1 s): Zaehler + Ring-Overflow-Rechnung
             if now >= next_diag:
                 next_diag = now + 1.0
-                r = send_op(dev, 0x46)
-                if r is not None and len(r) >= 16 + 26:
+                r = send_op(dev, 0x46, b"\0")
+                if r is not None and len(r) >= 16 + 42:
                     p = r[16:]
                     txc, rxc, bo = struct.unpack_from("<III", p, 4)
                     (last_txrc,) = struct.unpack_from("<i", p, 19)
@@ -160,7 +196,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
             # Periodischer TX (nur mit Orakel!)
             if tx_payload and now >= next_tx:
                 next_tx = now + tx_every
-                r = send_op(dev, 0x20, tx_payload)
+                r = send_op(dev, 0x23, tx_payload)
                 if r is None or len(r) < 17:
                     timeouts += 1
                     log("TX: keine Antwort!")
@@ -200,7 +236,8 @@ def main():
     ap.add_argument("--listen-only", action="store_true",
                     help="op 0x22: Listen-Only-Flag")
     ap.add_argument("--tx", metavar="SLCAN",
-                    help="op 0x20: slcan-Zeile senden, z. B. 't1234DEADBEEF'")
+                    help="t/T/r/R-Notation als op 0x23 senden, "
+                         "z. B. 't1234DEADBEEF'")
     ap.add_argument("--rx", type=int, default=0, metavar="N",
                     help="op 0x21: N Polls mit Record-Dump")
     ap.add_argument("--monitor", type=float, default=0.0, metavar="SEK",
@@ -212,6 +249,14 @@ def main():
                     help="im Monitor-Modus alle SEK Sekunden --tx senden "
                          "(NUR mit Orakel-Setup!)")
     args = ap.parse_args()
+
+    tx_payload = None
+    if args.tx:
+        try:
+            tx_payload = tx_payload_from_slcan(args.tx)
+        except ValueError as e:
+            log("FEHLER: --tx: %s" % e)
+            sys.exit(1)
 
     dev = attach()
     urteil = []
@@ -233,7 +278,7 @@ def main():
     # 0x22 Konfig (optional)
     if args.bitrate:
         flags = 1 if args.listen_only else 0
-        r = send_op(dev, 0x22, struct.pack("<II", args.bitrate, flags))
+        r = send_op(dev, 0x22, struct.pack("<IIB", args.bitrate, flags, 0))
         ok = r is not None and r[2] == 0
         log("op 0x22 bitrate=%d listen=%d: %s" %
             (args.bitrate, flags, "GRUEN" if ok else "FEHLER"))
@@ -241,22 +286,18 @@ def main():
         if not ok:
             sys.exit(3)
 
-    # 0x20 TX (optional — Orakel-Disziplin!)
-    if args.tx:
-        line = args.tx.strip().encode("ascii")
-        if not (1 <= len(line) <= 32):
-            log("FEHLER: slcan-Zeile 1..32 Zeichen (FW-Grenze)")
-            sys.exit(1)
-        r = send_op(dev, 0x20, line)
+    # 0x23 TX (optional — Orakel-Disziplin!)
+    if tx_payload is not None:
+        r = send_op(dev, 0x23, tx_payload)
         if r is None or len(r) < 17:
-            log("op 0x20: keine/zu kurze Antwort")
-            urteil.append("0x20 ROT")
+            log("op 0x23: keine/zu kurze Antwort")
+            urteil.append("0x23 ROT")
         else:
             st = r[16]
-            log("op 0x20 '%s': Status %d (0=geparst, 2=reject; "
+            log("op 0x23 '%s': Status %d (0=geparst, 2=reject; "
                 "Sende-Ergebnis nur via 0x46 last_tx_rc)" %
-                (line.decode(), st))
-            urteil.append("0x20 %s" % ("GRUEN" if st == 0 else "GELB"))
+                (args.tx.strip(), st))
+            urteil.append("0x23 %s" % ("GRUEN" if st == 0 else "GELB"))
 
     # 0x21 RX-Poll (optional)
     if args.rx:
@@ -286,22 +327,17 @@ def main():
         if args.tx_every and not args.tx:
             log("FEHLER: --tx-every braucht --tx (Orakel-Disziplin)")
             sys.exit(1)
-        tx_payload = None
-        if args.tx and args.tx_every:
-            tx_payload = args.tx.strip().encode("ascii")
-            if not (1 <= len(tx_payload) <= 32):
-                log("FEHLER: slcan-Zeile 1..32 Zeichen (FW-Grenze)")
-                sys.exit(1)
+        monitor_tx_payload = tx_payload if args.tx and args.tx_every else None
         _, lost, to = monitor(dev, args.monitor, args.poll_ms,
-                              tx_payload, args.tx_every)
+                              monitor_tx_payload, args.tx_every)
         urteil.append("MONITOR GRUEN" if to == 0 else "MONITOR GELB")
         if lost > 0:
             log("HINWEIS: %d Frames im FW-Ring verloren — beim Treiber "
                 "waere das rx_dropped (fast_poll_ms senken hilft)" % lost)
 
     # 0x46 Diagnose (immer)
-    r = send_op(dev, 0x46)
-    if r is not None and len(r) >= 16 + 26:
+    r = send_op(dev, 0x46, b"\0")
+    if r is not None and len(r) >= 16 + 42:
         p = r[16:]
         state = p[3]
         txc, rxc, bo = struct.unpack_from("<III", p, 4)

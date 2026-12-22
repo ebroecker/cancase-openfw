@@ -1,5 +1,10 @@
 # xlcan — concept v0.1 (2026-12-21)
 
+> **Historical design record (xlcan v0.1 / FW v0.2).** The ASCII TX and
+> compatibility gates below describe that original implementation only.
+> Current xlcan v0.9 requires FW >= 0.8 and binary op 0x23; see
+> `PROTOCOL.md` and `../README.md` for the current protocol.
+
 Linux SocketCAN netdev driver (`can0`) for the CANcase XL running
 **openfw**. Modeled after candle/gs_usb in structure (netdev via
 `can_priv`, `bittiming_const`, worker-based asynchronous operation),
