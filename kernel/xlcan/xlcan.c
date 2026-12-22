@@ -85,7 +85,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.7");
+MODULE_VERSION("0.8");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -171,6 +171,15 @@ MODULE_VERSION("0.7");
  * mit Stuffing-Schaetzung): ~130 Bits. */
 #define XLCAN_TX_FRAME_BITS		130
 
+/* Software-RX-Zeitstempel aus dem FW-ltick (~1330 Hz, kein HW-Clock).
+ * Die EMA und das Plausibilitaetsband begrenzen Ausreisser; 100 ms
+ * Mindestabstand verhindert Raten-Updates innerhalb eines Bursts. */
+#define XLCAN_LTICK_DEFAULT_HZ		1330
+#define XLCAN_LTICK_NS_MIN		625000
+#define XLCAN_LTICK_NS_MAX		1250000
+#define XLCAN_LTICK_RATE_MIN_NS		(100 * NSEC_PER_MSEC)
+#define XLCAN_LTICK_EMA_SHIFT		3	/* neu = 7/8 alt + 1/8 Sample */
+
 static uint fast_poll_ms = 2;
 static uint idle_poll_ms = 50;
 static uint diag_interval_ms = 1000;
@@ -180,6 +189,9 @@ module_param(idle_poll_ms, uint, 0644);
 MODULE_PARM_DESC(idle_poll_ms, "Worker-Pollintervall im Leerlauf (ms)");
 module_param(diag_interval_ms, uint, 0644);
 MODULE_PARM_DESC(diag_interval_ms, "0x46-Diagnosezyklus (ms)");
+static bool ltick_ts = true;
+module_param(ltick_ts, bool, 0644);
+MODULE_PARM_DESC(ltick_ts, "RX-SKB-Zeitstempel aus FW-ltick korrelieren (A/B: 0)");
 
 struct xlcan_priv;
 
@@ -212,6 +224,14 @@ struct xlcan_usb {
 	u32			rx_urb_submitted;
 	u32			rx_urb_timeouts;
 	u32			rx_foreign_ch;
+
+	/* EIN FW-ltick fuer beide Kanaele. Alle Felder werden nur vom
+	 * RX-Worker unter cmd_lock verwendet; t_ref_ns ist CLOCK_REALTIME. */
+	u32			ltick_ref;
+	ktime_t			t_ref_ns;
+	u32			tick_ns_est;
+	u64			ltick_resyncs;
+	bool			ltick_valid;
 
 	/* Transport-Resync (m-Wedge-Gedaechtnis: erst drainen, dann neu) */
 	bool			need_drain;
@@ -1030,11 +1050,64 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 	return -EIO;
 }
 
+/* ltick ist ein modulo-2^32-Zaehler mit etwa 1330 Hz. host_now wird
+ * einmal je 0x21-Reply in CLOCK_REALTIME genommen. Die Korrelation nimmt
+ * an, dass Records und Reply nur etwa einen Poll-Abstand auseinanderliegen;
+ * der Re-Anchor je Reply begrenzt die Drift auf genau diesen Abstand.
+ * Vorzeichenbehaftete Differenzen erhalten die Burst-Reihenfolge und den
+ * u32-Wrap (sofern der Abstand unter dem halben Zaehlerbereich bleibt). */
+static ktime_t xc_ltick_to_ktime(struct xlcan_usb *usb, u32 ltick,
+				 ktime_t host_now)
+{
+	s32 delta;
+
+	/* Vor der ersten Referenz ist nur die Host-Ankunftszeit belastbar. */
+	if (!usb->ltick_valid)
+		return host_now;
+	delta = (s32)(ltick - usb->ltick_ref);
+	return ktime_add_ns(usb->t_ref_ns,
+			    (s64)delta * (s64)usb->tick_ns_est);
+}
+
+/* Genau ein Aufruf je nicht-leerer Reply. Die Rate wird nur aus zwei
+ * Reply-Ankern mit mehr als 100 ms Abstand geschaetzt. Ein Burst mit
+ * identischem host_now kann die Rate daher weder gegen 0 treiben noch
+ * sie ausreissen. Der Clamp und die 1/8-EMA glaetten zusaetzlich
+ * Ausreisser. */
+static void xc_ltick_resync(struct xlcan_usb *usb, u32 ltick,
+			    ktime_t host_now)
+{
+	if (usb->ltick_valid) {
+		s64 elapsed_ns = ktime_to_ns(ktime_sub(host_now,
+						       usb->t_ref_ns));
+		s32 tick_delta = (s32)(ltick - usb->ltick_ref);
+
+		if (elapsed_ns > XLCAN_LTICK_RATE_MIN_NS && tick_delta > 0) {
+			u64 sample = div_u64((u64)elapsed_ns, (u32)tick_delta);
+
+			if (sample < XLCAN_LTICK_NS_MIN)
+				sample = XLCAN_LTICK_NS_MIN;
+			else if (sample > XLCAN_LTICK_NS_MAX)
+				sample = XLCAN_LTICK_NS_MAX;
+			usb->tick_ns_est = (u32)(((u64)usb->tick_ns_est *
+					((1u << XLCAN_LTICK_EMA_SHIFT) - 1u) +
+					sample) >> XLCAN_LTICK_EMA_SHIFT);
+		}
+	}
+	usb->t_ref_ns = host_now;
+	usb->ltick_ref = ltick;
+	usb->ltick_valid = true;
+	usb->ltick_resyncs++;
+}
+
 /* op 0x21: bis zu 16 Records (je 20 B) ziehen und als SKB einliefern.
  * Rueckgabe: gelieferte Frames oder -errno. */
 static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 {
-	u8 *reply = priv->usb->reply_buf;
+	struct xlcan_usb *usb = priv->usb;
+	u8 *reply = usb->reply_buf;
+	ktime_t host_now = 0;
+	bool ts_enabled = READ_ONCE(ltick_ts);
 	int len, k, n, delivered = 0;
 
 	/* priv ist der Transportkontext (CH0); die Records werden unten
@@ -1050,6 +1123,15 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 	if (len < XLCAN_REPLY_HDR + 1 + n * XLCAN_REC_LEN)
 		return -EIO;
 
+	if (!ts_enabled) {
+		/* Beim Wieder-Aktivieren nicht mit einem alten Anker starten. */
+		usb->ltick_valid = false;
+	} else if (n > 0) {
+		/* Ein Host-Bezug je Reply; die erste Reply nutzt noch den
+		 * Fallback in xc_ltick_to_ktime(), bevor unten re-sync't wird. */
+		host_now = ktime_get_real();
+	}
+
 	for (k = 0; k < n; k++) {
 		const u8 *rec = &reply[XLCAN_REPLY_HDR + 1 +
 				      k * XLCAN_REC_LEN];
@@ -1060,13 +1142,13 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 		u8 ext = rec[5], rtr = rec[6], dlc = rec[7];
 		u8 ch = rec[4];
 
-		if (ch >= priv->usb->num_channels || !priv->usb->channels[ch]) {
-			priv->usb->rx_foreign_ch++;
-			dev_warn_ratelimited(&priv->usb->intf->dev,
+		if (ch >= usb->num_channels || !usb->channels[ch]) {
+			usb->rx_foreign_ch++;
+			dev_warn_ratelimited(&usb->intf->dev,
 				"RX-Record mit unbekanntem ch=%u verworfen\n", ch);
 			continue;
 		}
-		target = priv->usb->channels[ch];
+		target = usb->channels[ch];
 		if (!netif_running(target->netdev)) {
 			target->netdev->stats.rx_dropped++;
 			continue;
@@ -1083,11 +1165,26 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 			cf->can_id |= CAN_RTR_FLAG;
 		cf->can_dlc = dlc;
 		memcpy(cf->data, &rec[12], CAN_MAX_DLEN);
+		if (ts_enabled) {
+			/* Software-Timestamp in CLOCK_REALTIME, kein Delivery-
+			 * Time- oder HW-Timestamp-Mechanismus. */
+			skb->tstamp = xc_ltick_to_ktime(usb,
+					get_unaligned_le32(&rec[0]), host_now);
+			skb->tstamp_type = SKB_CLOCK_REALTIME;
+		}
 		netif_rx(skb);
 		target->netdev->stats.rx_packets++;
 		target->netdev->stats.rx_bytes += dlc;
 		target->delivered_since_diag++;
 		delivered++;
+	}
+	if (ts_enabled && n > 0) {
+		const u8 *last = &reply[XLCAN_REPLY_HDR + 1 +
+					(n - 1) * XLCAN_REC_LEN];
+
+		/* Erst nach allen Records: ein Re-Sync und hoechstens ein
+		 * Raten-Update je Reply, niemals je Frame eines Bursts. */
+		xc_ltick_resync(usb, get_unaligned_le32(&last[0]), host_now);
 	}
 	return delivered;
 }
@@ -1257,9 +1354,13 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		plen = 1;
 	}
 	dev_dbg(&priv->usb->intf->dev,
-		"RX-URB submitted=%u timeouts=%u foreign_ch=%u\n",
+		"RX-URB submitted=%u timeouts=%u foreign_ch=%u "
+		"ltick_hz=%lu resyncs=%llu\n",
 		priv->usb->rx_urb_submitted, priv->usb->rx_urb_timeouts,
-		priv->usb->rx_foreign_ch);
+		priv->usb->rx_foreign_ch,
+		(unsigned long)((NSEC_PER_SEC + priv->usb->tick_ns_est / 2) /
+				priv->usb->tick_ns_est),
+		(unsigned long long)priv->usb->ltick_resyncs);
 	len = xlcan_xfer(priv, XLCAN_OP_DIAG, payload, plen,
 			 reply, XLCAN_REPLY_CAP);
 	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
@@ -1870,6 +1971,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	usb->num_channels = 1;
 	mutex_init(&usb->cmd_lock);
 	mutex_init(&usb->worker_lock);
+	usb->tick_ns_est = NSEC_PER_SEC / XLCAN_LTICK_DEFAULT_HZ;
 	init_completion(&usb->rx_done);
 	usb->rx_cmd_urb = usb_alloc_urb(0, GFP_KERNEL);
 	if (!usb->rx_cmd_urb) {

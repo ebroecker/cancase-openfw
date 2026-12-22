@@ -4,7 +4,7 @@ Linux kernel module: turns a CANcase XL running the openfw firmware
 into a regular SocketCAN interface (`can0`). `candump`, `cansend`,
 `ip -details link show` — all standard tooling.
 
-**Basis:** firmware v0.7 (openfw) with xlcan v0.7; the driver speaks
+**Basis:** firmware v0.7 (openfw) with xlcan v0.8; the driver speaks
 the proven bulk command protocol (see docs/PROTOCOL.md) and remains
 compatible with older firmware versions. Not a gs_usb fork: EP0-OUT data stages
 are proven impossible in the running mode of the USB engine (m53-m58)
@@ -145,11 +145,11 @@ second enrollment reboot:
 sudo apt install dkms
 sudo install -D -m 600 MOK.priv MOK.der /var/lib/shim-signed/mok/
 
-sudo cp -a . /usr/src/xlcan-0.7
+sudo cp -a . /usr/src/xlcan-0.8
 sudo install -D -m 644 fw/cancase-openfw.bin /lib/firmware/
-sudo dkms add -m xlcan/0.7
-sudo dkms build -m xlcan/0.7            # signs automatically (MOK present)
-sudo dkms install -m xlcan/0.7
+sudo dkms add -m xlcan/0.8
+sudo dkms build -m xlcan/0.8            # signs automatically (MOK present)
+sudo dkms install -m xlcan/0.8
 
 sudo modprobe xlcan                    # from now on without the insmod path
 ```
@@ -285,6 +285,29 @@ The 0x21 record layout is unchanged. Each diagnostic cycle emits a
 `dev_dbg` line with cumulative `RX-URB submitted=... timeouts=...`
 counters for transport behavior checks in `dmesg`.
 
+### RX timestamps
+
+xlcan v0.8 correlates the firmware's 32-bit `ltick` counter (about
+1330 Hz, with roughly 0.3% jitter) with `CLOCK_REALTIME`. Both CAN
+channels share this one firmware counter and one correlation state.
+Each received CAN frame gets a software `skb->tstamp`; signed 32-bit
+tick deltas preserve the order and sub-poll spacing of records within
+one op-0x21 reply, including counter wraparound. Frames in the first reply
+use the host arrival time until the first reference has been established.
+
+The correlation is re-anchored once per reply, not once per frame, so
+clock drift is limited to approximately one poll interval. The tick-rate
+estimate uses an EMA only for reply anchors more than 100 ms apart and is
+clamped to the specified 625000–1250000 ns interval (800–1600 Hz). Accuracy is therefore limited
+by the poll raster and USB delivery time: this is **not** a hardware
+timestamp and there is no PHC/`hwtstamps` clock device.
+
+The feature is enabled by default. For A/B measurements, disable it with
+`sudo modprobe xlcan ltick_ts=0` or
+`echo 0 | sudo tee /sys/module/xlcan/parameters/ltick_ts`.
+Diagnostic `dev_dbg` lines report the estimated tick rate in Hz and the
+number of reply re-syncs.
+
 ### Ctrlmode: loopback, listen-only and triple-sampling
 
 Since xlcan v0.5, `LOOPBACK` and `3_SAMPLES` are offered only when the
@@ -384,6 +407,7 @@ counter-delta error frames.
 | fast_poll_ms | 2 | worker poll interval under traffic (ms) |
 | idle_poll_ms | 50 | worker poll interval when idle (ms) |
 | diag_interval_ms | 1000 | op-0x46 diagnostics cycle (ms) |
+| ltick_ts | 1 (on) | correlate RX software timestamps from firmware ltick |
 | fw_load | 1 (on) | boot-code mode (config 1): load openfw automatically |
 
 If rx_dropped grows under sustained load: `fast_poll_ms=1`.
@@ -412,7 +436,7 @@ xlcan/
 ├── Makefile          out-of-tree Kbuild, signs automatically if an MOK is present
 ├── sign-module.sh    Secure-Boot signing (MOK init/enroll/sign/status)
 ├── dkms.conf          DKMS auto-build on kernel updates (README: DKMS)
-├── xlcan.c            driver v0.7 (dual-channel, async URB RX, binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
+├── xlcan.c            driver v0.8 (dual-channel, async URB RX, ltick software timestamps, binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
 ├── README.md          this file
 ├── docs/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
@@ -426,4 +450,4 @@ xlcan/
     └── xlcan_smoketest.sh  D0-D2, staged
 ```
 
-Version: xlcan v0.7 with openfw v0.7 (dual CAN channels with firmware version gating, asynchronous URB RX transport without firmware push, binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
+Version: xlcan v0.8 with openfw v0.7 (dual CAN channels with firmware version gating, asynchronous URB RX transport without firmware push, ltick-correlated software RX timestamps, binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
