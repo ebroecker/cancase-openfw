@@ -230,7 +230,11 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     can[0x10] = 0; can[0x11] = 0; can[0x12] = 0; can[0x13] = 0;  /* ACR */
     can[0x14] = 0xFF; can[0x15] = 0xFF;           /* AMR: accept all    */
     can[0x16] = 0xFF; can[0x17] = 0xFF;
-    can[SJA_TXERR] = 0x00;                        /* clear TEC in RM    */
+    /* AN97076 §5.2.1 erlaubt TEC/REC-Writes im Reset Mode. Fuer einen
+     * definierten Kanalstart gehoeren BEIDE Zaehler auf 0; ein alter REC
+     * wuerde sonst via Error-Passive die TEC-Zaehlung blockieren. */
+    can[SJA_TXERR] = 0x00;
+    can[SJA_RXERR] = 0x00;
     can[SJA_BTR0] = btr0;
     can[SJA_BTR1] = btr1;
     can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_AFM);   /* single filter*/
@@ -510,6 +514,13 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         trace.polls = polls;
         trace.valid = 1u;
         can_tx_trace_copy(&ctx[ch].tx_trace, &trace);
+        if (rc == CAN_TX_ERR_COMPLETION_TIMEOUT &&
+            polls == CAN_TX_COMPLETION_POLLS) {
+            /* Nur nach abgelaufenem Completion-Fenster den Auto-Retry
+             * einmal abbrechen, damit die naechste TX wieder TBS bekommt.
+             * Der Trace oben bleibt bewusst der Stand VOR diesem Abort. */
+            SJA_WRITE(ch, SJA_CMR, CMR_AT);
+        }
         return rc;
     }
 }

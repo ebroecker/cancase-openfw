@@ -155,8 +155,9 @@ a driver state-mapping issue.
   Error-passive TCS/TI is treated as an abort, never as success (project
   evidence v0.99). TI without TCS is also an abort, not a timeout. A confirmed
   TCS+TI below error-passive is not vetoed by a potentially unrelated pending BEI;
-  the BEI event is still counted. A completion timeout can still leave
-  hardware auto-retry running.
+  the BEI event is still counted. In that first step a completion timeout
+  could still leave hardware auto-retry running; the v0.9 follow-up below
+  adds one bounded abort after the timeout snapshot.
 - Optional op 0x48 returns one RAM-only, 16-B trace snapshot with sequence,
   SR, IR, ECC, CAN error state, TEC before/after, RXERR after, completion RC,
   and poll count. The probe logs it after every periodic TX and in every DIAG
@@ -164,8 +165,10 @@ a driver state-mapping issue.
   ACTIVE/PASSIVE/BUS-OFF and byte `[24]` retains the lifecycle state. The
   driver's existing lifecycle check now reads `[24]`; its counter and bus-off
   deltas are unchanged.
-- No TEC/REC write, software shadow counter, RXERR initialization change,
-  USB-transport constant change, or firmware identity change was made.
+- That first diagnostic step made no TEC/REC write, software shadow counter,
+  RXERR initialization change, USB-transport constant change, or firmware
+  identity change. The v0.9 follow-up below intentionally changes the first,
+  third, and last of those points within the reviewed reset/init scope.
 
 ### VERIFICATION (SOFTWARE ONLY)
 
@@ -177,37 +180,79 @@ a driver state-mapping issue.
 - `make -C firmware probe-build BUILD=build-tx`: successful with
   arm-none-eabi-gcc 14.2.1. Experimental image: 55768 B, MD5
   `efd28a319b546b103321c8e9db122436`, identity
-  `openfw cancase-openfw v0.8`. It has not been copied into the release
-  firmware directory or flashed.
+  `openfw cancase-openfw v0.8`. At that step it had not been copied into the
+  release firmware directory; it is superseded by the v0.9 image below.
 - The xlcan v0.9 module builds successfully from a temporary source copy.
   The in-repo Kbuild directory contains root-owned artifacts, so the direct
   in-repo build could not overwrite them without elevated permissions.
 
+### v0.9 follow-up — REC clear and bounded retry abort
+
+#### PROVEN (probe run 22:07)
+
+- The node started a session in ERROR-PASSIVE with `RXERR=129` (`0x81`).
+  This old value survived every re-initialization because `sja_full_init()`
+  cleared only TXERR.
+- With the cable disconnected, the first TX showed `sr=0x60` (TS+ES), TCS
+  never asserted, `err=1`, and TEC `0 -> 0` while TS was active. CMR.TR
+  automatic retransmission continued indefinitely and blocked the TX buffer
+  for subsequent frames until re-initialization.
+- The causal chain is REC persistence -> ERROR-PASSIVE -> ACK failures add
+  `+0` to TEC in that state -> TEC remains zero and BUS-OFF is unreachable.
+  This explains runs 8/9/10 without implicating the hardware TEC, which is
+  healthy.
+
+#### FIX IN FW v0.9
+
+- `sja_full_init()` now clears both TXERR and RXERR in Reset Mode, directly
+  in the existing initialization block. AN97076 section 5.2.1 permits these
+  writes there; a defined channel start requires both counters at zero.
+- Only the completion-timeout branch (`rc=-3`, polls exhausted, no TCS and no
+  BS) issues one CMR.AT after the trace snapshot. This releases automatic
+  retransmission so the next TX can obtain TBS again. The trace keeps its
+  pre-abort SR/IR/ECC values, `rc=-3`, and the original poll count. OK,
+  abort-indication, BEI, and bus-off branches are unchanged; there is no new
+  retry policy and no state re-init.
+- The identity is now `openfw cancase-openfw v0.9` and `v0.9-selftest`.
+  Project convention: every firmware behavior change requires an identity
+  version bump; different behavior must never share the same identity.
+
+#### EXPECTED HARDWARE RESULT (not yet proven)
+
+- With the cable disconnected, failed transmissions should raise TEC by
+  approximately 8 per TX (`0 -> 8 -> 16 -> ...`). ERROR-PASSIVE is expected
+  at TEC >= 128 and BUS-OFF at the CAN confinement threshold 256, reported as
+  SR.BS/`err=2` (the SJA TXERR register can read 127 at bus-off).
+- The first unacknowledged frame should end with the single CMR.AT after its
+  timeout; subsequent frames should obtain TBS instead of remaining blocked.
+
+#### SOFTWARE VERIFICATION
+
+- `make -C firmware test BUILD=build-tx`: all three host suites report
+  `ALL PASS`. The existing init test proves TXERR `0x60 -> 0` and RXERR
+  `0x81 -> 0`; the completion tests prove CMR.AT only after the timeout and
+  no additional abort in the OK, BEI, or abort-indication branches.
+- `make -C firmware probe-build BUILD=build-tx`: successful with
+  arm-none-eabi-gcc 14.2.1. Image: 55844 B, MD5
+  `9c2821b042ec0372d1612c3da277fafc`, identity
+  `openfw cancase-openfw v0.9`.
+
 ### OPEN
 
-- Hardware evidence is still required: flash the reviewed experimental image
-  with the driver unloaded, cable disconnected, then run
-  `python3 xlcan_probe.py --bitrate 500000 --monitor 20 --tx "t123AA" --tx-every 0.1`.
-  Compare each `TXTRACE` sequence and the DIAG lines. In particular, determine
-  whether TCS/TI/BEI appear and whether the physical TEC moves before changing
-  any engine or transceiver configuration.
+- Post-fix hardware acceptance is still required. The identity gate must
+  report v0.9 before flashing the reviewed image. With the driver unloaded
+  and cable disconnected, run
+  `python3 xlcan_probe.py --bitrate 500000 --monitor 20 --tx "t1231AA" --tx-every 0.1`.
+  Compare each TXTRACE sequence and the DIAG lines against the expectations
+  above before changing any engine or transceiver configuration.
 - The completion wait can delay the cooperative RX poll by up to 10 ms per TX.
   RX latency/overrun behaviour under sustained traffic must be measured before
   release; no timing claim is made here.
-- `sja_full_init()` still clears TXERR only, not RXERR. This pre-existing
-  asymmetry is intentionally documented as OPEN and was not changed as a
-  side fix.
 - `busoff_count` still increments only after `can_busoff_recovery()`. With
   NOTIFY policy, a persistent SR.BS therefore does not create a new counter
   delta for the driver's existing bus-off path. This pre-existing M2 issue is
   related but was not changed in this TX-completion branch; byte `[3]` now at
   least reports BUS-OFF directly while SR.BS is set.
-- The experimental image keeps identity v0.8 pending review/release. Because
-  op 0x46 byte `[3]` changes meaning, older host consumers cannot distinguish
-  it from the previous v0.8 layout. It must not be released as a drop-in v0.8
-  image: a firmware/driver version gate and release-image MD5 update require
-  the normal release decision. The updated driver already reads lifecycle
-  state from `[24]` and remains compatible with both layouts.
 - The driver still counts a negative `last_tx_rc` only when its value changes;
   consecutive identical failures can therefore be coalesced or missed between
   DIAG polls. This pre-existing accounting limitation was not changed. Op 0x48

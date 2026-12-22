@@ -121,11 +121,16 @@ static void test_ctrlmode(void)
     CHECK(host_sja_regs[0][TEST_SJA_BTR1] == 0x14);
     CHECK((host_sja_regs[0][TEST_SJA_BTR1] & 0x80u) == 0);
 
-    /* Ohne Triple-Sampling bleibt der bewährte 500k-BTR1-Wert. */
+    /* Ohne Triple-Sampling bleibt der bewährte 500k-BTR1-Wert.
+     * Derselbe RM-Init muss TEC und REC definiert auf 0 setzen. */
     host_sja_mock_reset();
+    host_sja_regs[0][TEST_SJA_TXERR] = 0x60;
+    host_sja_regs[0][TEST_SJA_RXERR] = 0x81;
     cfg = (can_config_t){ .bitrate = 500000 };
     CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
     CHECK(host_sja_regs[0][TEST_SJA_BTR1] == 0x1C);
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_RXERR] == 0);
 
     /* Loopback-TX verwendet SRR statt TR; Normal-TX bleibt TR. */
     can_test_reset();
@@ -174,6 +179,7 @@ static void test_tx_completion(void)
     CHECK(trace.valid == 1 && trace.sequence == 1);
     CHECK(trace.rc == CAN_TX_OK && trace.ir == 0x02);
     CHECK((trace.sr & 0x08u) != 0 && trace.polls == 1);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein AT bei OK */
 
     /* BEI nach CMR: ECC und TEC vorher/nachher stammen aus demselben
      * Completion-Sample; der Hook simuliert den Hardware-TEC-Sprung. */
@@ -188,6 +194,7 @@ static void test_tx_completion(void)
     CHECK(trace.valid == 1 && trace.rc == CAN_TX_ERR_BUS);
     CHECK(trace.ir == 0x20 && trace.ecc == 0xA5);
     CHECK(trace.tec_before == 3 && trace.tec_after == 11);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein AT bei BEI */
     can_get_status(CAN_CH0, &status);
     CHECK(status.bus_error_count == 1); /* kein Doppelzaehlen durch IR */
 
@@ -211,6 +218,7 @@ static void test_tx_completion(void)
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_NOT_CONFIRMED);
     can_get_tx_trace(CAN_CH0, &trace);
     CHECK(trace.rc == CAN_TX_ERR_NOT_CONFIRMED && trace.polls == 10);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein zusaetzlicher AT */
 
     /* Ohne TCS/BS läuft der Completion-Timeout nach zehn Polls ab. */
     can_test_reset();
@@ -222,6 +230,7 @@ static void test_tx_completion(void)
     can_get_tx_trace(CAN_CH0, &trace);
     CHECK(trace.valid == 1 && trace.polls == 10);
     CHECK(trace.rc == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x02); /* AT nach Timeout */
 
     /* BS hat Vorrang vor TI und wird auch im Status als BUSOFF gemeldet. */
     can_test_reset();

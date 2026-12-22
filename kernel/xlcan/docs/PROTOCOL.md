@@ -1,16 +1,17 @@
-# xlcan — wire protocol of the openfw firmware v0.8
+# xlcan — wire protocol of the openfw firmware v0.9
 
 This document describes the wire protocol implemented by the openfw
-v0.8 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.9
+v0.9 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.9
 requires firmware >= 0.8. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
 gates are retained only in section 6 (History). The host test suite and
 `probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
-The TX-completion diagnostic branch keeps the v0.8 identity pending release;
-it adds optional op 0x48 and changes only the meaning of op 0x46 byte [3]
-(as described below), not the 42-B reply length.
+FW v0.9 adds optional op 0x48, reports CAN error state in op 0x46 byte [3],
+clears both error counters during reset-mode init, and aborts only a timed-out
+TX completion. Every firmware behavior change requires an identity version
+bump; different behavior must never share the same firmware identity.
 
 ## 1. USB basics
 
@@ -70,7 +71,7 @@ reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.8`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.9`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver. xlcan v0.9 additionally requires
   a parseable firmware version >= 0.8 after the identity-prefix check.
@@ -121,12 +122,15 @@ The same frame on CH1 changes only byte 3:
   `-1` = invalid channel state, `-2` = TBS timeout before CMR, `-3` = no
   completion within the poll window, `-4` = BEI/bus error, `-5` = SR.BS,
   `-6` = TCS without a valid success indication (including error-passive
-  abort). A `-3` timeout does not prove that no frame was sent: automatic
-  retransmission can still be running. TI without TCS is an abort (`-6`),
-  not a timeout. A confirmed TCS+TI below error-passive remains success even when
-  BEI is also pending (BEI can belong to RX or an earlier error); BEI is
-  still decoded and counted as a bus-error event. No TEC/REC register is
-  written.
+  abort). A `-3` timeout does not prove that no frame was sent. After saving
+  the pre-abort trace, FW v0.9 issues exactly one CMR.AT only in this timeout
+  branch to release automatic retransmission; `rc` and `polls` remain unchanged.
+  No OK, abort-indication, BEI, or bus-off branch issues this additional abort.
+  TI without TCS is an abort (`-6`), not a timeout. A confirmed TCS+TI below
+  error-passive remains success even when BEI is also pending (BEI can belong
+  to RX or an earlier error); BEI is still decoded and counted as a bus-error
+  event. TEC/REC are not written in Normal Mode; both are cleared only during
+  reset-mode initialization.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.
