@@ -1,0 +1,433 @@
+/* candriver.c, Layer 2. SJA1000 PeliCAN recipes, oracle-verified.
+ * Verification discipline baked in:
+ *  - TX verified via SR/IR/TXERR (TXB readback is a stale mirror).
+ *  - TCS/TI in error-passive is an abort, never a success proof.
+ *  - paced register reads (burst reads return stale values).
+ */
+#include "cancase/candriver.h"
+
+/* ---- SJA1000 PeliCAN register offsets ----------------------------------- */
+#define SJA_MOD   0x00
+#define SJA_CMR   0x01
+#define SJA_SR    0x02
+#define SJA_IR    0x03
+#define SJA_IER   0x04
+#define SJA_BTR0  0x06
+#define SJA_BTR1  0x07
+#define SJA_OCR   0x08
+#define SJA_ALC   0x0B
+#define SJA_ECC   0x0C
+#define SJA_EWLR  0x0D
+#define SJA_RXERR 0x0E
+#define SJA_TXERR 0x0F
+#define SJA_CDR   0x1F
+#define SJA_WIN   0x10   /* TXB/RXB window: FI, ID, data */
+
+/* SJA IRQ enable: 0xA7 = proven OEM mask. A/B (v1.07): if the first RX
+ * frame's IRQ hits a bootcode-inherited AIC vector, the engine mailbox
+ * may corrupt (USB dies, CAN lives). CANCASE_SJA_IRQ=0 masks all SJA
+ * interrupts (pure polling); default keeps the proven 0xA7. */
+#ifndef CANCASE_SJA_IRQ
+#define CANCASE_SJA_IRQ 1
+#endif
+/* RX mode: 1 = full frame read+release (default), 0 = SR-only discriminator */
+#ifndef CANCASE_RXMODE
+#define CANCASE_RXMODE 1
+#endif
+#if CANCASE_SJA_IRQ
+#define CANCASE_SJA_IER 0xA7u
+#else
+#define CANCASE_SJA_IER 0x00u
+#endif
+
+/* MOD bits */
+#define MOD_RM    0x01
+#define MOD_LOM   0x02
+#define MOD_STM   0x04
+#define MOD_AFM   0x08
+/* CMR codes */
+#define CMR_TR    0x01   /* transmit, auto-retry (production)  */
+#define CMR_SS    0x03   /* single shot (diagnostics only)     */
+#define CMR_RRB   0x04   /* release RX buffer: ALWAYS after RX */
+#define CMR_CDO   0x08   /* clear data overrun                 */
+#define CMR_AT    0x02   /* abort transmit                     */
+/* SR bits */
+#define SR_RBS    0x01
+#define SR_DOS    0x02
+#define SR_TBS    0x04
+#define SR_TCS    0x08
+#define SR_ES     0x40
+#define SR_BS     0x80
+/* IR bits */
+#define IR_RI     0x01
+#define IR_TI     0x02
+#define IR_EPI    0x20
+#define IR_ALI    0x40
+#define IR_BEI    0x80
+
+/* READ PACING (9.41.4, stage-29 finding): bursts of SJA reads return
+ * stale values AND destabilize the FPGA window / engine (openfw first
+ * hardware run v1.07: un-paced MHz-rate SR polling by task_can_rx killed
+ * the engine USB within seconds of the first RX frame). Every SJA access
+ * is therefore followed by the proven ~75 us spin. */
+static void hal_read_pace(void) {
+    volatile uint32_t n = 480u;
+    while (n--) { }
+}
+
+/* READ PACING (9.41.4, stage-29 finding): bursts of SJA reads return
+ * stale values. v1.07 hardware A/B: FULL read pacing broke bring-up
+ * (silent init hang, fwloader "no 0x33 answer"), so pacing is selective:
+ * - CANCASE_NO_READPACE: no pacing at all (A/B reference)
+ * - default: paced reads in the hot poll paths only (can_poll_frame,
+ *   can_get_status, TBS poll); init keeps its proven explicit timing. */
+#ifdef CANCASE_NO_READPACE
+#define SJA_READ(ch, reg)     (*(volatile uint8_t *)(SJA_BASE(ch) + (reg)))
+#else
+#define SJA_READ(ch, reg)     (hal_read_pace(), \
+                               *(volatile uint8_t *)(SJA_BASE(ch) + (reg)))
+#endif
+#define SJA_WRITE(ch, reg, v) do { *(volatile uint8_t *)(SJA_BASE(ch) + (reg)) = (v); \
+                                   hal_read_pace(); } while (0)
+
+typedef struct {
+    can_state_t           state;
+    can_busoff_policy_t   busoff_policy;
+    uint32_t              rx_count, tx_count, busoff_count;
+} chan_ctx_t;
+
+static chan_ctx_t ctx[2];
+
+/* Pure helpers (host-testable) */
+
+/* FI decode: DLC capped at 8 (SJA1000 FI bits 3:0; values 9..15 are
+ * reserved and would overflow the 8-byte data copies downstream). */
+uint8_t can_dlc_from_fi(uint8_t fi) {
+    uint8_t dlc = fi & 0x0F;
+    return (dlc > 8u) ? 8u : dlc;
+}
+
+uint8_t can_fi_from_frame(const can_frame_t *f) {
+    uint8_t dlc = (f->dlc > 8u) ? 8u : f->dlc;   /* TX-side cap as well */
+    return (uint8_t)(((f->extended ? 1u : 0u) << 7) |
+                     ((f->rtr ? 1u : 0u) << 6) |
+                     (dlc & 0x0F));
+}
+
+int can_decode_std_id(const volatile uint8_t *rxbuf, uint32_t *id) {
+    /* window: [0]=FI, [1],[2]=ID hi/lo; std ID = (hi<<8|lo)>>5 */
+    *id = (((uint32_t)rxbuf[1] << 8) | rxbuf[2]) >> 5;
+    return 0;
+}
+
+int can_decode_ext_id(const volatile uint8_t *rxbuf, uint32_t *id) {
+    /* window: [1..4] = ID bytes; ext ID = (b1<<24|b2<<16|b3<<8|b4)>>3 */
+    uint32_t v = ((uint32_t)rxbuf[1] << 24) | ((uint32_t)rxbuf[2] << 16) |
+                 ((uint32_t)rxbuf[3] << 8)  |  (uint32_t)rxbuf[4];
+    *id = v >> 3;
+    return 0;
+}
+
+can_error_state_t can_error_state_from(uint8_t txerr) {
+    /* NOTE: at bus-off the register reads 127 (documented), but a live
+     * error-active node can also be at 127. BUS-OFF is decided by SR.BS
+     * in can_get_status(), never by TXERR alone. */
+    if (txerr >= 128) return CAN_ERR_PASSIVE;   /* 128..255 */
+    return CAN_ERR_ACTIVE;
+}
+
+uint8_t can_btr_for_bitrate(uint32_t bitrate, uint8_t *btr0, uint8_t *btr1) {
+    /* 500k = 0x00/0x1C is oracle-verified. Others derived from the
+     * AN97076 formula; verify on hardware before trusting them. */
+    switch (bitrate) {
+    case 500000: *btr0 = 0x00; *btr1 = 0x1C; return 0;
+    case 1000000: *btr0 = 0x00; *btr1 = 0x14; return 0;  /* TODO verify */
+    case 250000:  *btr0 = 0x01; *btr1 = 0x1C; return 0;  /* TODO verify */
+    case 125000:  *btr0 = 0x03; *btr1 = 0x1C; return 0;  /* TODO verify */
+    default: return 1;
+    }
+}
+
+/* ---- SJA full init (recipe section 10.1 / stage-29 chain, proven) ------- */
+/* Runs with the window ALREADY opened by hal_init (detect/harvest/restore).
+ * Enters reset mode WITH poll (0x61), applies the proven register set in
+ * proven order, clears TXERR (mandatory for recovery), LEAVES RM WITH POLL
+ * (0x62). Returns -1 on any gate failure. */
+int sja_full_init(can_channel_t ch, const can_config_t *cfg)
+{
+    volatile uint8_t *can = (volatile uint8_t *)(uintptr_t)SJA_BASE(ch);
+    uint8_t btr0, btr1;
+    unsigned k;
+    if (cfg->use_raw_btr) { btr0 = cfg->btr0; btr1 = cfg->btr1; }
+    else if (can_btr_for_bitrate(cfg->bitrate, &btr0, &btr1)) return -1;
+
+    /* RM entry WITH poll (proven: write |1, read back, 10 x 1 ms) */
+    for (k = 0; k < 10u; k++) {
+        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_RM);
+        hal_busy_wait_ms(1);
+        if (can[SJA_MOD] & MOD_RM) break;
+    }
+    if (!(can[SJA_MOD] & MOD_RM)) return -1;      /* 0x61: window dead  */
+
+    can[SJA_CMR] = 0x04;                          /* proven start seq   */
+    can[SJA_CMR] = 0x08;
+    can[SJA_CMR] = 0x02;
+    can[SJA_IER] = CANCASE_SJA_IER;                          /* proven IRQ mask    */
+    can[SJA_OCR] = 0xDB;                          /* OEM output control */
+    can[SJA_CDR] = 0xC8;                          /* CLKOff+CBP (OEM)   */
+    if (!(can[SJA_CDR] & 0x80u)) return -1;       /* 0x60: CDR check    */
+    can[0x10] = 0; can[0x11] = 0; can[0x12] = 0; can[0x13] = 0;  /* ACR */
+    can[0x14] = 0xFF; can[0x15] = 0xFF;           /* AMR: accept all    */
+    can[0x16] = 0xFF; can[0x17] = 0xFF;
+    can[SJA_TXERR] = 0x00;                        /* clear TEC in RM    */
+    can[SJA_BTR0] = btr0;
+    can[SJA_BTR1] = btr1;
+    can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_AFM);   /* single filter*/
+    if (cfg->listen_only)
+        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_LOM);
+
+    /* RM leave WITH poll (0x62) */
+    can[SJA_MOD] = (uint8_t)(can[SJA_MOD] & (uint8_t)~MOD_RM);
+    for (k = 0; k < 10u; k++) {
+        hal_busy_wait_ms(5);
+        if (!(can[SJA_MOD] & MOD_RM)) break;
+    }
+    if (can[SJA_MOD] & MOD_RM) return -1;         /* 0x62               */
+    return 0;
+}
+
+/* ---- engine-side channel start (stage-29 chain, proven order) ----------- */
+static int engine_channel_start(can_channel_t ch)
+{
+    /* RM leave is done by sja_full_init (with poll). Then, in proven
+     * order: line-mode nibble, e0 cleanup, transceiver enable, PIO pins,
+     * GCH strobe, warm values, 0x2596c flow, channel doorbell, dances,
+     * masks, GCH+0x06 strobe, SJA start, AIC clear, e6 lid. */
+    volatile uint8_t *can = (volatile uint8_t *)(uintptr_t)SJA_BASE(ch);
+
+    /* line mode nibble ch0 = 0 (GLUE+0x0A &= 0xFFF0) */
+    *eng16(0x0400000AUL) = (uint16_t)(*eng16(0x0400000AUL) & 0xFFF0u);
+    hal_e0_cleanup();                              /* e0 &= ~0x400       */
+    /* e6-Enable + 5 x 1 ms readbacks (proven poll block) */
+    hal_transceiver_enable(ch);
+    for (unsigned k = 0; k < 5u; k++) hal_busy_wait_ms(1);
+    hal_pio_can_pins(ch);                          /* PIO_PDR 0x200<<ch  */
+    *eng16(GCH(0) + 0x06) = 0x0004u;               /* strobe (v0.76)     */
+    hal_engine_warm_values();                      /* stage-8 mirror     */
+    hal_engine_channel_flow(ch);                   /* 0x2596c mirror     */
+    hal_doorbell_channel(ch);                      /* DB |= 0x100<<ch    */
+    hal_engine_doorbell_dances();                  /* 0x2899c            */
+    hal_engine_dir_masks(ch);                      /* masks + GCH+6      */
+    /* SJA start sequence (0x2d284 mirror) */
+    can[SJA_CMR] = 0x04;
+    can[SJA_CMR] = 0x08;
+    can[SJA_CMR] = 0x02;
+    can[SJA_IER] = CANCASE_SJA_IER;
+    hal_aic_sja_clear(ch);                         /* ICCR 0x10000 @0x128*/
+    /* THE LID: transceiver enable AFTER channel start (0x2c3a8 mirror) */
+    hal_transceiver_enable(ch);
+    return 0;
+}
+
+/* ---- public lifecycle --------------------------------------------------- */
+int can_init_channel(can_channel_t ch, const can_config_t *cfg)
+{
+    if (sja_full_init(ch, cfg)) return -1;
+    if (engine_channel_start(ch)) return -1;
+    ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
+    ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
+    return 0;
+}
+
+int can_set_state(can_channel_t ch, can_state_t st)
+{
+    /* TODO: legal-transition matrix (OFF->INIT->STOPPED->LOM->OP->BUSOFF);
+     * transceiver follows the state via hal_transceiver_{en,dis}able */
+    (void)ch; (void)st;
+    return -1;  /* skeleton */
+}
+
+int can_set_baudrate(can_channel_t ch, uint32_t bitrate) {
+    uint8_t b0, b1;
+    if (ctx[ch].state != CAN_ST_STOPPED) return -1;      /* BTR only in RM */
+    if (can_btr_for_bitrate(bitrate, &b0, &b1)) return -1;
+    SJA_WRITE(ch, SJA_BTR0, b0);
+    SJA_WRITE(ch, SJA_BTR1, b1);
+    return 0;
+}
+
+int can_set_btr(can_channel_t ch, uint8_t btr0, uint8_t btr1) {
+    if (ctx[ch].state != CAN_ST_STOPPED) return -1;
+    SJA_WRITE(ch, SJA_BTR0, btr0);
+    SJA_WRITE(ch, SJA_BTR1, btr1);
+    return 0;
+}
+
+int can_set_filter(can_channel_t ch, uint32_t id, uint32_t mask, bool ext) {
+    /* TODO: ACR/AMR single-filter program (MOD_AFM set, in RM) */
+    (void)ch; (void)id; (void)mask; (void)ext;
+    return -1;  /* skeleton */
+}
+
+void can_close_channel(can_channel_t ch)
+{
+    hal_transceiver_disable(ch);       /* 0x2c424 mirror: e6-clear FIRST */
+    SJA_WRITE(ch, SJA_MOD, MOD_RM);
+    ctx[ch].state = CAN_ST_OFF;
+}
+
+/* ---- data path ---------------------------------------------------------- */
+static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f);
+
+int can_send_frame(can_channel_t ch, const can_frame_t *f)
+{
+    if (ctx[ch].state != CAN_ST_OPERATIONAL) return -1;   /* -1: not initialized */
+    if (!f) return -1;
+    /* Phase B: TX copy loops must use the capped DLC (can_fi_from_frame
+     * caps, but the data loops below used f->dlc raw — a dlc>8 frame from
+     * a malformed host line would write past win[3+7/win[5+7]). */
+    {
+        can_frame_t g = *f;
+        if (g.dlc > 8u) g.dlc = 8u;
+        return can_send_frame_capped(ch, &g);
+    }
+}
+
+static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
+{
+    /* TBS poll with timeout (10 x ~1 ms), proven P26-style pacing */
+    {
+        unsigned k;
+        for (k = 0; k < 10u; k++) {
+            if (SJA_READ(ch, SJA_SR) & SR_TBS) break;
+            hal_busy_wait_ms(1);
+        }
+        if (!(SJA_READ(ch, SJA_SR) & SR_TBS)) return -2;
+    }
+
+    volatile uint8_t *win = (volatile uint8_t *)(SJA_BASE(ch) + SJA_WIN);
+    win[0] = can_fi_from_frame(f);
+    if (f->extended) {
+        uint32_t v = f->id << 3;
+        win[1] = (uint8_t)(v >> 24); win[2] = (uint8_t)(v >> 16);
+        win[3] = (uint8_t)(v >> 8);  win[4] = (uint8_t)v;
+        if (!f->rtr) for (int i = 0; i < f->dlc; i++) win[5 + i] = f->data[i];
+    } else {
+        uint16_t v = (uint16_t)(f->id << 5);
+        win[1] = (uint8_t)(v >> 8); win[2] = (uint8_t)v;
+        if (!f->rtr) for (int i = 0; i < f->dlc; i++) win[3 + i] = f->data[i];
+    }
+    SJA_WRITE(ch, SJA_CMR, CMR_TR);    /* production mode, auto-retry */
+    ctx[ch].tx_count++;
+    /* NOTE: do NOT "verify" via TXB readback (stale mirror). Success is
+     * observed at the next can_get_status(): SR/IR/TXERR. */
+    return 0;
+}
+
+bool can_poll_frame(can_channel_t ch, can_frame_t *out)
+{
+    /* Phase B: background RX must not touch the SJA window when the
+     * channel was never initialized (CAN_ST_OFF) — un-gated window reads
+     * in task_can_rx were a suspect for the bring-up wedges. */
+    if (ctx[ch].state == CAN_ST_OFF) return false;
+    uint8_t sr = SJA_READ(ch, SJA_SR);
+    if (sr & SR_DOS) SJA_WRITE(ch, SJA_CMR, CMR_CDO);   /* overrun: clear */
+    if (!(sr & SR_RBS)) return false;
+#if CANCASE_RXMODE == 0
+    /* A/B discriminator: SR-only. Do NOT read the RXB window and do NOT
+     * release (RRB); the frame stays in the SJA RX FIFO. If the engine
+     * USB still dies with this build, the trigger is the frame arrival
+     * itself, not the window access. */
+    ctx[ch].rx_count++;
+    return false;
+#endif
+
+    volatile uint8_t *win = (volatile uint8_t *)(SJA_BASE(ch) + SJA_WIN);
+    hal_read_pace();
+    uint8_t fi = win[0];
+    out->extended = (fi >> 7) & 1;
+    out->rtr      = (fi >> 6) & 1;
+    out->dlc      = can_dlc_from_fi(fi);
+    out->ltick    = hal_ltick();
+#if CANCASE_RXMODE != 3
+    /* RXMODE 2: window read WITHOUT RRB (FIFO never released) — isolates
+     * the window read from the release command. RXMODE 3: RRB without
+     * window read. Default 1: read + release (proven bring-up shape). */
+    if (out->extended) {
+        can_decode_ext_id(win, &out->id);
+        if (!out->rtr) for (int i = 0; i < out->dlc; i++) out->data[i] = win[5 + i];
+    } else {
+        can_decode_std_id(win, &out->id);
+        if (!out->rtr) for (int i = 0; i < out->dlc; i++) out->data[i] = win[3 + i];
+    }
+#endif
+#if CANCASE_RXMODE != 2
+    SJA_WRITE(ch, SJA_CMR, CMR_RRB);    /* ALWAYS release the RX buffer */
+#endif
+    ctx[ch].rx_count++;
+    return true;
+}
+
+/* ---- status / recovery -------------------------------------------------- */
+/* Phase D/transport: RAM-only status snapshot — NO SJA access at all.
+ * Register fields (sr/ir/txerr/rxerr) are 0 and NOT valid here; use
+ * can_get_status() for real register reads. */
+void can_get_status_ram(can_channel_t ch, can_status_t *out)
+{
+    out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
+    out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
+    out->rx_count = ctx[ch].rx_count;
+    out->tx_count = ctx[ch].tx_count;
+    out->busoff_count = ctx[ch].busoff_count;
+    out->state = ctx[ch].state;
+}
+
+void can_get_status(can_channel_t ch, can_status_t *out)
+{
+    if (ctx[ch].state == CAN_ST_OFF) {
+        /* Phase B: no SJA access for a never-initialized channel; the
+         * report stays truthful (state OFF, counts, no register data). */
+        out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
+        out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
+        out->rx_count = ctx[ch].rx_count;
+        out->tx_count = ctx[ch].tx_count;
+        out->busoff_count = ctx[ch].busoff_count;
+        out->state = ctx[ch].state;
+        return;
+    }
+    /* capture registers (ALC/ECC) BEFORE IR (AN97076) */
+    (void)SJA_READ(ch, SJA_ALC);
+    (void)SJA_READ(ch, SJA_ECC);
+    out->ir    = SJA_READ(ch, SJA_IR);
+    out->sr    = SJA_READ(ch, SJA_SR);
+    out->txerr = SJA_READ(ch, SJA_TXERR);
+    out->rxerr = SJA_READ(ch, SJA_RXERR);
+    out->err   = (out->sr & SR_BS) ? CAN_BUSOFF : can_error_state_from(out->txerr);
+    out->ltick = hal_ltick();
+    out->rx_count = ctx[ch].rx_count;
+    out->tx_count = ctx[ch].tx_count;
+    out->busoff_count = ctx[ch].busoff_count;
+    out->state = ctx[ch].state;
+}
+
+int can_busoff_recovery(can_channel_t ch)
+{
+    /* 11.3 mirror, oracle-proven end to end (v1.02..v1.05) */
+    ctx[ch].state = CAN_ST_BUSOFF_RECOVERING;
+    SJA_WRITE(ch, SJA_CMR, CMR_AT);          /* abort pending TX   */
+    hal_transceiver_disable(ch);             /* 0x2c424 mirror     */
+    hal_busy_wait_ms(50);
+    can_config_t cfg = { .bitrate = 500000 };  /* TODO keep channel cfg */
+    if (sja_full_init(ch, &cfg)) return -1;
+    if (engine_channel_start(ch)) return -1;   /* includes e6 |= 0x10 */
+    ctx[ch].state = CAN_ST_OPERATIONAL;
+    ctx[ch].busoff_count++;
+    return 0;
+}
+
+void can_busoff_set_policy(can_channel_t ch, can_busoff_policy_t p) {
+    ctx[ch].busoff_policy = p;
+}
+
+int  can_activate_irq_rx(can_channel_t ch, can_rx_cb_t cb) { (void)ch; (void)cb; return -1; /* TODO AIC 16/17 */ }
+void can_deactivate_irq_rx(can_channel_t ch) { (void)ch; }

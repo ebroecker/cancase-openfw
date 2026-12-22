@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen die openfw-FW v0.2.
+
+PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x22/
+0x20/0x21/0x46) sauber antworten, OHNE Kernelbeteiligung. Nutzt die
+ueber 60 Laeufe bewaehrte Transportlogik aus ep0_probe.py (0x90-Marker-
+Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
+
+Nutzung:
+    sudo python3 xlcan_probe.py                       # Ident + Diag
+    sudo python3 xlcan_probe.py --bitrate 500000
+    sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
+    sudo python3 xlcan_probe.py --listen-only --bitrate 500000
+
+--tx nur mit haengendem Orakel-Setup schicken (Projekt-Disziplin)!
+"""
+import sys
+import time
+import argparse
+import struct
+
+try:
+    import usb.core
+    import usb.util
+except ImportError:
+    print("FEHLER: pyusb fehlt: sudo apt install python3-usb")
+    sys.exit(1)
+
+VID, PID = 0x1248, 0x1001
+EP_OUT, EP_IN = 0x01, 0x81
+CFG_REQUIRED = 2
+REPLY_CAP = 512
+CHUNK = 64
+IO_TIMEOUT_MS = 200
+REPLY_BUDGET_S = 2.0
+
+
+def log(msg):
+    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
+
+
+def attach():
+    dev = usb.core.find(idVendor=VID, idProduct=PID)
+    if dev is None:
+        log("FEHLER: kein CANcase XL (VID 0x%04X PID 0x%04X)" % (VID, PID))
+        sys.exit(1)
+    cfg = dev.get_active_configuration()
+    if cfg is None or cfg.bConfigurationValue != CFG_REQUIRED:
+        bcv = -1 if cfg is None else cfg.bConfigurationValue
+        log("GATE: aktive Config %d != %d — nicht unsere FW "
+            "(Bootcode? fwloader starten). KEIN set_configuration." %
+            (bcv, CFG_REQUIRED))
+        sys.exit(2)
+    iface = cfg.interfaces()[0]
+    if dev.is_kernel_driver_active(iface.bInterfaceNumber):
+        log("Hinweis: Kernel-Treiber aktiv auf Interface 0 "
+            "(xlcan?) — detach.")
+        dev.detach_kernel_driver(iface.bInterfaceNumber)
+    usb.util.claim_interface(dev, iface)
+    # Drain: EP leeren (bewaehrte Praxis, 5x512)
+    for _ in range(5):
+        try:
+            dev.read(EP_IN, 512, IO_TIMEOUT_MS)
+        except usb.core.USBError:
+            pass
+    log("Attach OK: config=2, EP geleert (kein set_configuration)")
+    return dev
+
+
+def send_op(dev, op, payload=b""):
+    """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
+    Antwort in <=64-B-Chunks akkumulieren, 0x90-Marker + op-Echo pruefen."""
+    cmd = struct.pack("<HHI", op, 0, len(payload)) + payload
+    dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
+    buf = b""
+    deadline = time.monotonic() + REPLY_BUDGET_S
+    while time.monotonic() < deadline:
+        try:
+            chunk = bytes(dev.read(EP_IN, CHUNK, IO_TIMEOUT_MS))
+        except usb.core.USBError as e:
+            if "timed out" in str(e) or "timeout" in str(e).lower():
+                break
+            raise
+        buf += chunk
+        if len(buf) >= 16 and buf[0:2] == b"\x90\x00":
+            (rop,) = struct.unpack_from("<H", buf, 4)
+            (rlen,) = struct.unpack_from("<I", buf, 12)
+            if rop != op:
+                log("WARN: Op-Mismatch (0x%04X statt 0x%04X) — Desync?" %
+                    (rop, op))
+                return None
+            if len(buf) >= 16 + rlen:
+                return buf
+    if len(buf) >= 16:
+        log("WARN: Antwort unvollstaendig (%d B)" % len(buf))
+        return buf
+    return None
+
+
+def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
+    """Dauerbetrieb wie spaeter der Treiber: RX-Poll-Loop + 1s-Diagnose-
+    Zyklus (0x46) mit Ring-Overflow-Erkennung (rx-Delta vs. gelieferte
+    Frames), optional periodischer TX. Abbruch mit Strg-C."""
+    delivered = 0                 # Frames, die wir aus 0x21 geholt haben
+    delivered_at_diag = 0
+    fw_rx = None                  # 0x46-rx_count-Baseline
+    lost_total = 0
+    polls = empty = timeouts = 0
+    t0 = time.monotonic()
+    end = t0 + seconds
+    next_diag = t0
+    next_tx = t0 + (tx_every if tx_every else 1e9)
+    interrupted = False
+
+    def dump_records(r):
+        nonlocal delivered
+        n = r[16]
+        for k in range(n):
+            rec = r[17 + 20 * k:17 + 20 * (k + 1)]
+            ltick, ch, ext, rtr, dlc, cid = struct.unpack_from(
+                "<IBBBBI", rec, 0)
+            data = rec[12:12 + dlc]
+            log("  RX: tick=%d ch=%d id=0x%X ext=%d rtr=%d dlc=%d "
+                "data=%s" % (ltick, ch, cid, ext, rtr, dlc,
+                             data.hex().upper()))
+        delivered += n
+        return n
+
+    log("Monitor: %.0f s, Poll %d ms%s" %
+        (seconds, poll_ms,
+         ", TX alle %.1f s" % tx_every if tx_payload and tx_every else ""))
+    try:
+        while time.monotonic() < end:
+            now = time.monotonic()
+
+            # Diagnosezyklus (1 s): Zaehler + Ring-Overflow-Rechnung
+            if now >= next_diag:
+                next_diag = now + 1.0
+                r = send_op(dev, 0x46)
+                if r is not None and len(r) >= 16 + 26:
+                    p = r[16:]
+                    txc, rxc, bo = struct.unpack_from("<III", p, 4)
+                    (last_txrc,) = struct.unpack_from("<i", p, 19)
+                    lost = 0
+                    if fw_rx is None:
+                        fw_rx = rxc
+                        rx_delta = 0
+                    else:
+                        rx_delta = rxc - fw_rx
+                        lost = rx_delta - (delivered - delivered_at_diag)
+                        if lost > 0:
+                            lost_total += lost
+                    fw_rx = rxc
+                    delivered_at_diag = delivered
+                    log("DIAG: rx=%d (+%d) tx=%d busoff=%d "
+                        "last_tx_rc=%d ring=%d/%d/%d lost=%d" %
+                        (rxc, rx_delta, txc, bo, last_txrc,
+                         p[16], p[17], p[18], max(0, lost)))
+
+            # Periodischer TX (nur mit Orakel!)
+            if tx_payload and now >= next_tx:
+                next_tx = now + tx_every
+                r = send_op(dev, 0x20, tx_payload)
+                if r is None or len(r) < 17:
+                    timeouts += 1
+                    log("TX: keine Antwort!")
+                else:
+                    log("TX: Status %d (Ergebnis via DIAG last_tx_rc)"
+                        % r[16])
+
+            # RX-Poll
+            r = send_op(dev, 0x21)
+            if r is None or len(r) < 17:
+                timeouts += 1
+                log("0x21: keine Antwort (Transport?)")
+            else:
+                polls += 1
+                n = r[16]
+                if n:
+                    dump_records(r)
+                else:
+                    empty += 1
+            time.sleep(poll_ms / 1000.0)
+    except KeyboardInterrupt:
+        interrupted = True
+        log("Strg-C — sauberer Abbruch")
+
+    rate = delivered / max(0.001, time.monotonic() - t0)
+    print()
+    log("SUMMARY: %d Frames empfangen (%.1f/s), %d Polls (%d leer), "
+        "%d Timeouts, %d Frames verloren (Ring-Overflow)%s" %
+        (delivered, rate, polls, empty, timeouts, lost_total,
+         ", Strg-C" if interrupted else ""))
+    return delivered, lost_total, timeouts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bitrate", type=int, help="op 0x22: Bitrate setzen")
+    ap.add_argument("--listen-only", action="store_true",
+                    help="op 0x22: Listen-Only-Flag")
+    ap.add_argument("--tx", metavar="SLCAN",
+                    help="op 0x20: slcan-Zeile senden, z. B. 't1234DEADBEEF'")
+    ap.add_argument("--rx", type=int, default=0, metavar="N",
+                    help="op 0x21: N Polls mit Record-Dump")
+    ap.add_argument("--monitor", type=float, default=0.0, metavar="SEK",
+                    help="Dauerbetrieb: SEK Sekunden RX-Poll + 1s-Diagnose-"
+                         "Zyklus (candump-aehnlich, ohne Kernelmodul)")
+    ap.add_argument("--poll-ms", type=int, default=10,
+                    help="RX-Pollintervall im Monitor-Modus (ms, default 10)")
+    ap.add_argument("--tx-every", type=float, default=0.0, metavar="SEK",
+                    help="im Monitor-Modus alle SEK Sekunden --tx senden "
+                         "(NUR mit Orakel-Setup!)")
+    args = ap.parse_args()
+
+    dev = attach()
+    urteil = []
+
+    # 0x33 Ident
+    r = send_op(dev, 0x33)
+    if r is None:
+        log("URTEIL: ROT — op 0x33 ohne Antwort (Transport tot?)")
+        sys.exit(3)
+    ident = r[16:16 + struct.unpack_from("<I", r, 12)[0]].decode(
+        "ascii", "replace")
+    log("Ident: %s" % ident)
+    if "openfw" in ident:
+        urteil.append("0x33 GRUEN")
+    else:
+        log("URTEIL: ROT — Ident ist nicht openfw")
+        sys.exit(3)
+
+    # 0x22 Konfig (optional)
+    if args.bitrate:
+        flags = 1 if args.listen_only else 0
+        r = send_op(dev, 0x22, struct.pack("<II", args.bitrate, flags))
+        ok = r is not None and r[2] == 0
+        log("op 0x22 bitrate=%d listen=%d: %s" %
+            (args.bitrate, flags, "GRUEN" if ok else "FEHLER"))
+        urteil.append("0x22 %s" % ("GRUEN" if ok else "ROT"))
+        if not ok:
+            sys.exit(3)
+
+    # 0x20 TX (optional — Orakel-Disziplin!)
+    if args.tx:
+        line = args.tx.strip().encode("ascii")
+        if not (1 <= len(line) <= 32):
+            log("FEHLER: slcan-Zeile 1..32 Zeichen (FW-Grenze)")
+            sys.exit(1)
+        r = send_op(dev, 0x20, line)
+        if r is None or len(r) < 17:
+            log("op 0x20: keine/zu kurze Antwort")
+            urteil.append("0x20 ROT")
+        else:
+            st = r[16]
+            log("op 0x20 '%s': Status %d (0=geparst, 2=reject; "
+                "Sende-Ergebnis nur via 0x46 last_tx_rc)" %
+                (line.decode(), st))
+            urteil.append("0x20 %s" % ("GRUEN" if st == 0 else "GELB"))
+
+    # 0x21 RX-Poll (optional)
+    if args.rx:
+        for i in range(args.rx):
+            r = send_op(dev, 0x21)
+            if r is None or len(r) < 17:
+                log("op 0x21 Poll %d: keine Antwort" % i)
+                urteil.append("0x21 ROT")
+                break
+            n = r[16]
+            if n:
+                for k in range(n):
+                    rec = r[17 + 20 * k:17 + 20 * (k + 1)]
+                    ltick, ch, ext, rtr, dlc, cid = struct.unpack_from(
+                        "<IBBBBI", rec, 0)
+                    data = rec[12:12 + dlc]
+                    log("  RX: tick=%d ch=%d id=0x%X ext=%d rtr=%d "
+                        "dlc=%d data=%s" %
+                        (ltick, ch, cid, ext, rtr, dlc,
+                         data.hex().upper()))
+            else:
+                time.sleep(0.2)
+        urteil.append("0x21 GRUEN" if r is not None else "0x21 ROT")
+
+    # Monitor-Modus: Dauerbetrieb (die Treiber-Schleife in Python)
+    if args.monitor:
+        if args.tx_every and not args.tx:
+            log("FEHLER: --tx-every braucht --tx (Orakel-Disziplin)")
+            sys.exit(1)
+        tx_payload = None
+        if args.tx and args.tx_every:
+            tx_payload = args.tx.strip().encode("ascii")
+            if not (1 <= len(tx_payload) <= 32):
+                log("FEHLER: slcan-Zeile 1..32 Zeichen (FW-Grenze)")
+                sys.exit(1)
+        _, lost, to = monitor(dev, args.monitor, args.poll_ms,
+                              tx_payload, args.tx_every)
+        urteil.append("MONITOR GRUEN" if to == 0 else "MONITOR GELB")
+        if lost > 0:
+            log("HINWEIS: %d Frames im FW-Ring verloren — beim Treiber "
+                "waere das rx_dropped (fast_poll_ms senken hilft)" % lost)
+
+    # 0x46 Diagnose (immer)
+    r = send_op(dev, 0x46)
+    if r is not None and len(r) >= 16 + 26:
+        p = r[16:]
+        state = p[3]
+        txc, rxc, bo = struct.unpack_from("<III", p, 4)
+        (last_txrc,) = struct.unpack_from("<i", p, 19)
+        log("op 0x46: state=%d tx=%d rx=%d busoff=%d last_tx_rc=%d "
+            "ring=%d/%d/%d" %
+            (state, txc, rxc, bo, last_txrc, p[16], p[17], p[18]))
+        urteil.append("0x46 GRUEN")
+    else:
+        urteil.append("0x46 ROT")
+
+    usb.util.dispose_resources(dev)
+    print("URTEIL: " + ", ".join(urteil))
+    print("D0 %s" % ("GRUEN — Treiber darf geladen werden"
+                     if all("GRUEN" in u or "GELB" in u for u in urteil)
+                     else "ROT — Treiber NICHT laden, Report schicken"))
+
+
+if __name__ == "__main__":
+    main()

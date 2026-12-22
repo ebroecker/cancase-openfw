@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+Module.symvers
+modules.order
+.xlcan.o*
+.pio/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Signing keys: NEVER commit
+MOK.priv
+MOK.der
+*.pem
+*.key
+
+# Whether to version firmware binaries under releases/ is still open:
+# releases/*.bin
+
+# Editor/OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+list.txt

@@ -1,0 +1,1360 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * xlcan.c - SocketCAN netdev-Treiber fuer den CANcase XL unter openfw.
+ *
+ * PROTOKOLLBASIS (bewiesen; Quellen: v0.2-Firmware slcan_example.c +
+ * usb_transport.c, Bridge cancase_slcan.py/cancase_usb.py, E2E-GRUEN):
+ * Die Firmware spricht ein binäres Command/Reply-Protokoll ueber Bulk
+ * (EP 0x01 OUT / 0x81 IN), NICHT ueber EP0-OUT-Data-Stages (GS-USB-
+ * Achse: 6/7, Engine-Grenze, 6-Beine-Beweis 2026-12-21).
+ *
+ *   Kommando: { u16 op LE, u16 0, u32 plen LE, payload }
+ *   Antwort : 16-B-Header { 0x90, u8 0, u8 status, u8 pad,
+ *              u16 op LE, u16 pad, u32 addr LE, u32 len LE } + len B
+ *              Nutzdaten, in <= 64-B-USB-Paketen (BC_SEND-Chunks mit
+ *              Drain-Gate-Pacing ~0.3 ms).
+ *
+ *   op 0x33 Ident, 0x20 slcan-TX (ASCII-Zeile, Status im Payload),
+ *   0x21 RX-Poll (20-B-Records), 0x22 Konfig (Bitrate/Listen-Only,
+ *   voller Re-Init), 0x46 Diagnose (State + Zaehler + Ring +
+ *   last_tx_rc).
+ *
+ * DESIGN-REGELN (Projekt-Akte):
+ *   - KEIN set_configuration (wedged das Geraet; FW laeuft in Config 2,
+ *     der Bootcode in Config 1 - beides ist GATE, nicht Einstellung).
+ *   - KEIN op 0x66 / 0x10-0x66 (Soft-Reboot = WD-Reset = RAM-Image weg).
+ *   - Bind NUR wenn aktive USB-Config == 2 UND op-0x33-Ident
+ *     "openfw" enthaelt. Sonst -ENODEV (Bootcode gehoert dem
+ *     fwloader; gleiche VID/PID fuer beide).
+ *   - Bulk-Wedge ist der bekannte Fehlermodus: Transport-Resync mit
+ *     Drain-Phase, niemals blind weiterschreiben. Heilung: Replug
+ *     (Bootcode) + Reflash, oder Kaltstart.
+ *
+ * v0.1 (2026-12-21): ein KAN_CH0-Netdev, Poll-Betrieb ueber einen
+ * Kthread, null Firmware-Aenderung.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/usb.h>
+#include <linux/netdevice.h>
+#include <linux/skbuff.h>
+#include <linux/can.h>
+#include <linux/can/dev.h>
+#include <linux/can/skb.h>
+#include <linux/can/error.h>
+#include <linux/can/netlink.h>
+#include <linux/kthread.h>
+#include <linux/mutex.h>
+#include <linux/delay.h>
+#include <linux/firmware.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/units.h>
+#include <asm/div64.h>
+
+MODULE_AUTHOR("Eduard Broecker");
+MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
+MODULE_LICENSE("GPL");
+MODULE_VERSION("0.1s");
+
+/* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
+#define XLCAN_VID			0x1248
+#define XLCAN_PID			0x1001
+#define XLCAN_EP_OUT			0x01
+#define XLCAN_EP_IN			0x81
+#define XLCAN_CFG_REQUIRED		2	/* FW laeuft in Config 2	*/
+#define XLCAN_IFACE			0
+
+#define XLCAN_IDENT_PREFIX		"openfw cancase-openfw"
+#define XLCAN_IDENT_PREFIX_LEN		21
+
+#define XLCAN_CMD_HDR			8	/* op u16, 0 u16, plen u32	*/
+#define XLCAN_REPLY_HDR			16	/* 0x90-Marker-Header		*/
+#define XLCAN_REPLY_MAGIC		0x90
+#define XLCAN_CHUNK			64	/* BC_SEND-Chunk (FPGA-FIFO)	*/
+#define XLCAN_REPLY_CAP			512	/* send_reply-Kapazitaet FW	*/
+#define XLCAN_IO_TIMEOUT_MS		50	/* pro Einzel-Read/-Write	*/
+#define XLCAN_REPLY_BUDGET_MS		500	/* Budget je Kommando		*/
+#define XLCAN_RESYNC_IDLE_MS		30	/* Drain: 2x Idle-Reads	*/
+/* op 0x21 bei leerem Ring: FW antwortet GAR NICHT (bewiesen 2026-12-22:
+ * -110 neben STATS verloren=0). Kurzer Timeout, damit der Worker
+ * bei Lastpausen nicht 50 ms pro Leer-Poll blockiert (FW-Ring fasst
+ * nur 80 ms Verkehr @200 fps). */
+#define XLCAN_RX_POLL_TMO_MS		20
+/* Idle-Backoff-Deckel (Fix v0.1m, D5-Rerun: 1 Frame im Burst-Start-
+ * Uebergang, Backoff stand auf 50 ms). Der FW-Ring fasst nur 80 ms
+ * Verkehr @200 fps; die Detektionslatenz im Leerlauf darf dem Backoff
+ * nicht ausgeliefert werden. Deckel 10 ms: Zyklus = 10 ms Schlaf +
+ * 20 ms Leer-Poll-Timeout, Worst-Case-Backlog ~6 Frames < 16 Slots. */
+#define XLCAN_IDLE_WAKE_CAP_MS	10
+
+/* Firmware-ops (slcan_example.c) */
+#define XLCAN_OP_IDENT			0x33
+#define XLCAN_OP_TX_SLCAN		0x20
+#define XLCAN_OP_RX_POLL		0x21
+#define XLCAN_OP_CONFIG			0x22
+#define XLCAN_OP_DIAG			0x46
+
+#define XLCAN_TX_LINE_MAX		32	/* FW-Grenze: plen 1..32	*/
+#define XLCAN_REC_LEN			20	/* RX-Record (FW rxq)		*/
+#define XLCAN_RXQ_SLOTS			16	/* FW-Ring (ueberschreibt alt)	*/
+#define XLCAN_DIAG_LEN			26	/* op-0x46-Nutzdaten		*/
+
+/* op 0x46-Nutzdaten-Layout (slcan_example.c, buchstabil) */
+#define XLCAN_DIAG_STATE		3
+#define XLCAN_DIAG_TXCNT		4
+#define XLCAN_DIAG_RXCNT		8
+#define XLCAN_DIAG_BUSOFFCNT		12
+#define XLCAN_DIAG_RING			16	/* [16]=h [17]=t [18]=used	*/
+#define XLCAN_DIAG_LAST_TXRC		19
+
+/* CAN-Zustand der FW: state=4 nachgewiesen bei gruen laufender E2E-
+ * Kette. Der enum liegt in candriver.h (ausserhalb des Treibers);
+ * hier nur informativ - die Zaehler sind die verlaessliche Basis. */
+#define XLCAN_FW_STATE_OPERATIONAL	4
+
+/* FW-Sentinel in op 0x46 last_tx_rc: -1000 = "noch kein TX gelaufen"
+ * (Initialwert der FW), KEIN Fehler. */
+#define XLCAN_FW_TXRC_NOTRUN		(-1000)
+
+/* Worker-Timing */
+#define XLCAN_POLL_FAST_MS		2	/* Verkehr/Queue nicht leer	*/
+#define XLCAN_POLL_IDLE_MS		50	/* Ruhe: exponentiell bis hier	*/
+#define XLCAN_DIAG_INTERVAL_MS		1000	/* 0x46-Statuszyklus		*/
+#define XLCAN_TX_PER_CYCLE		16
+#define XLCAN_TXQ_MAX			64	/* softwareseitige TX-Queue	*/
+/* Konservative Frame-Bitlaenge fuer TX-Pacing (klassisch, Worst Case
+ * mit Stuffing-Schaetzung): ~130 Bits. */
+#define XLCAN_TX_FRAME_BITS		130
+
+static uint fast_poll_ms = 2;
+static uint idle_poll_ms = 50;
+static uint diag_interval_ms = 1000;
+module_param(fast_poll_ms, uint, 0644);
+MODULE_PARM_DESC(fast_poll_ms, "Worker-Pollintervall bei Verkehr (ms)");
+module_param(idle_poll_ms, uint, 0644);
+MODULE_PARM_DESC(idle_poll_ms, "Worker-Pollintervall im Leerlauf (ms)");
+module_param(diag_interval_ms, uint, 0644);
+MODULE_PARM_DESC(diag_interval_ms, "0x46-Diagnosezyklus (ms)");
+
+struct xlcan_priv {
+	struct can_priv		can;		/* MUSS first: netdev_priv	*/
+	struct usb_device	*udev;
+	struct usb_interface	*intf;
+	struct net_device	*netdev;
+
+	struct mutex		cmd_lock;	/* serialisiert alle Ops	*/
+
+	/* DMA-sichere Transferpuffer: usb_bulk_msg verbietet Stack-Puffer
+	 * (Kernel 7.0: "transfer buffer is on stack" WARN + -EAGAIN). Die
+	 * priv-Struktur liegt im Heap (alloc_candev), alle Nutzungen laufen
+	 * unter cmd_lock. */
+	u8			cmd_buf[XLCAN_CMD_HDR + XLCAN_TX_LINE_MAX];
+	u8			reply_buf[XLCAN_REPLY_CAP];
+	u8			drain_buf[XLCAN_CHUNK];
+	struct sk_buff_head	txq;
+	struct task_struct	*worker;
+
+	/* Transport-Resync (m-Wedge-Gedaechtnis: erst drainen, dann neu) */
+	bool			need_drain;
+
+	/* FW-Zaehler-Spiegel (Delta-basiert, siehe xlcan_diag_apply) */
+	u32			fw_tx, fw_rx, fw_busoff;
+	bool			fw_seen;
+	s32			fw_last_txrc;
+	u32			delivered_since_diag;
+	unsigned long		next_diag;
+
+	u32			cur_bitrate;
+	bool			listen_only;
+	bool			channel_up;	/* op 0x22 gelaufen		*/
+};
+
+/* ---- Protokoll-Primitiven ---------------------------------------------- */
+
+static int xlcan_cmd_send(struct xlcan_priv *priv, u16 op,
+			  const void *payload, int plen)
+{
+	int actual, ret;
+
+	if (plen > XLCAN_TX_LINE_MAX)
+		return -EMSGSIZE;
+	put_unaligned_le16(op, &priv->cmd_buf[0]);
+	put_unaligned_le16(0, &priv->cmd_buf[2]);
+	put_unaligned_le32((u32)plen, &priv->cmd_buf[4]);
+	if (plen)
+		memcpy(&priv->cmd_buf[XLCAN_CMD_HDR], payload, plen);
+
+	ret = usb_bulk_msg(priv->udev,
+			   usb_sndbulkpipe(priv->udev, XLCAN_EP_OUT),
+			   priv->cmd_buf, XLCAN_CMD_HDR + plen, &actual,
+			   XLCAN_IO_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	if (actual != XLCAN_CMD_HDR + plen)
+		return -EIO;
+	return 0;
+}
+
+/* Antwort einlesen. WICHTIG (Fix v0.1l, bewiesen 2026-12-22): Der Read
+ * fordert IMMER das volle Rest-Budget an, NICHT nur 64 B. Grund: die
+ * FW sendet die Antwort in <= 64-B-Paketen; eine Antwort mit >= 10
+ * Records (217 B) hat als ersten Chunk ein EXAKT 64 B grosses Paket.
+ * Bei einem auf 64 B begrenzten Read fuellt das Paket das Buffer exakt
+ * OHNE Short-Packet-Ende -> USB-Stack meldet -EOVERFLOW (-75) und der
+ * komplette Drain schlaegt fehl (D5: geliefert=0 @200 fps, moderat
+ * mit <= 57 B-Antworten lief es). Bulk-IN mit grossem Buffer liefert
+ * mehrere Pakete auf einmal und terminiert sauber am Short-Packet
+ * am Ende der Antwort. Rueckgabe: Gesamtlaenge oder -errno. */
+static int xlcan_reply_recv(struct xlcan_priv *priv, u16 op,
+			    u8 *buf, int cap, int tmo_ms)
+{
+	int got = 0, ret;
+	unsigned long deadline =
+		jiffies + msecs_to_jiffies(XLCAN_REPLY_BUDGET_MS);
+
+	while (time_before(jiffies, deadline)) {
+		int actual = 0;
+
+		ret = usb_bulk_msg(priv->udev,
+				   usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
+				   buf + got,
+				   cap - got,
+				   &actual, tmo_ms);
+		if (ret == -ETIMEDOUT)
+			break;			/* nichts mehr da		*/
+		if (ret == -EPIPE) {
+			usb_clear_halt(priv->udev,
+				       usb_rcvbulkpipe(priv->udev,
+						       XLCAN_EP_IN));
+			continue;
+		}
+		if (ret < 0)
+			return ret;
+		got += actual;
+		if (got >= XLCAN_REPLY_HDR) {
+			u32 len;
+
+			if (buf[0] != XLCAN_REPLY_MAGIC) {
+				dev_err_ratelimited(&priv->intf->dev,
+					"Desync (0x%02X statt 0x90), Resync\n",
+					buf[0]);
+				priv->need_drain = true;
+				return -EIO;
+			}
+			if (get_unaligned_le16(&buf[4]) != op) {
+				dev_err_ratelimited(&priv->intf->dev,
+					"Op-Mismatch (0x%04X statt 0x%04X)\n",
+					get_unaligned_le16(&buf[4]), op);
+				priv->need_drain = true;
+				return -EIO;
+			}
+			len = get_unaligned_le32(&buf[12]);
+			if (len > (u32)(cap - XLCAN_REPLY_HDR))
+				return -EMSGSIZE;
+			if (got >= XLCAN_REPLY_HDR + (int)len)
+				return got;
+		}
+	}
+	return got >= XLCAN_REPLY_HDR ? got : -ETIMEDOUT;
+}
+
+/* Drain-Phase nach Desync: lesen, bis der Stream 2x idle war
+ * (bewaehrte Praxis: EP leeren, bevor neue Kommandos gehen). */
+static void xlcan_drain(struct xlcan_priv *priv)
+{
+	int ret, idle = 0;
+
+	while (idle < 2) {
+		int actual = 0;
+
+		ret = usb_bulk_msg(priv->udev,
+				   usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
+				   priv->drain_buf,
+				   sizeof(priv->drain_buf), &actual,
+				   XLCAN_RESYNC_IDLE_MS);
+		if (ret == -ETIMEDOUT || actual == 0)
+			idle++;
+		else if (ret == 0)
+			idle = 0;
+		else if (ret == -EPIPE)
+			usb_clear_halt(priv->udev,
+				       usb_rcvbulkpipe(priv->udev,
+						       XLCAN_EP_IN));
+		else
+			break;
+	}
+	priv->need_drain = false;
+}
+
+/* Ein vollstaendiger Transfer: Kommando senden, Antwort lesen.
+ * Aufrufer haelt cmd_lock. Rueckgabe: Antwortlaenge (>= 16) oder -errno. */
+static int xlcan_xfer_tmo(struct xlcan_priv *priv, u16 op,
+			  const void *payload, int plen,
+			  u8 *reply, int cap, int tmo_ms)
+{
+	int ret;
+
+	if (priv->need_drain)
+		xlcan_drain(priv);
+	ret = xlcan_cmd_send(priv, op, payload, plen);
+	if (ret)
+		return ret;
+	return xlcan_reply_recv(priv, op, reply, cap, tmo_ms);
+}
+
+static int xlcan_xfer(struct xlcan_priv *priv, u16 op,
+		      const void *payload, int plen,
+		      u8 *reply, int cap)
+{
+	return xlcan_xfer_tmo(priv, op, payload, plen, reply, cap,
+			      XLCAN_IO_TIMEOUT_MS);
+}
+
+/* v0.1q: async Config-Wechsel aus der Probe heraus braucht den
+ * usb_driver vor der Definition (Definition siehe unten). */
+static struct usb_driver xlcan_usb_driver;
+
+/* Klassifiziere, wer auf dem Interface antwortet: 1 = Bootcode
+ * ("bootcode:" ab Reply[4], Reply beginnt {0xB3,0x00} = op|0x80),
+ * 0 = Runtime-FW (0x90-Header), <0 = keine Antwort/Fehler.
+ * Raw-Query wie fwloader: 4 B {0x33,0,0,0}. */
+static int xlcan_boot_xfer(struct usb_device *udev,
+			   const void *cmd, int cmdlen,
+			   u8 *reply, int expect_ms, int expect_len,
+			   struct device *logdev, u8 op);
+
+static int xlcan_boot_mode(struct usb_interface *intf)
+{
+	struct usb_device *udev = interface_to_usbdev(intf);
+	u8 *cmd, *rep;
+	int len, ret;
+
+	cmd = kmalloc(4, GFP_KERNEL);
+	rep = kmalloc(2 * XLCAN_REPLY_CAP, GFP_KERNEL);
+	if (!cmd || !rep) {
+		kfree(cmd);
+		kfree(rep);
+		return -ENOMEM;
+	}
+	memset(cmd, 0, 4);
+	cmd[0] = 0x33;
+	len = xlcan_boot_xfer(udev, cmd, 4, rep, 1500, 13, &intf->dev, 0x33);
+	if (len < 13) {
+		ret = len < 0 ? len : -EIO;
+		goto out;
+	}
+	if (rep[0] == 0x90) {
+		ret = 0;
+		goto out;
+	}
+	if (rep[0] == 0xB3 && memcmp(&rep[4], "bootcode:", 9) == 0) {
+		ret = 1;
+		goto out;
+	}
+	ret = 0;
+out:
+	kfree(cmd);
+	kfree(rep);
+	return ret;
+}
+
+/* ---- Bootcode-FW-Loader (Config 1) -------------------------------------- *
+ *
+ * Laeuft der Bootcode (Config 1), laedt der Treiber unsere openfw selbst
+ * per request_firmware() in den SRAM und startet sie - wie cancasexl-
+ * linux es fuer die OEM-FW macht, nur mit unserem lizenzfreien Image.
+ * Bewiesene Bootcode-Fakten (fwloader.py 2026-12-22, pcap-Analyse):
+ *  - Bootcode: Config 1, Bulk EP 0x01 OUT / 0x81 IN (wie die FW).
+ *  - op 0x33 (u16 op, u16 0): Bootcode antwortet String mit
+ *    "bootcode:" ab Reply-Offset 4 (natuerliches Boot-Gate).
+ *  - op 0x41: 60-B-Nullpayload, 60-B-Reply (Handshake).
+ *  - op 0x40: {u16 0x40, u16 final, u16 0, u32 ram_addr, u32 len,
+ *    data..., 0x00}. len IMMER auf volle 1265 B padden (der Bootcode
+ *    kennt keine kleineren 0x40-Kommandos; Padding landet in freiem
+ *    RAM hinter dem Image). Non-final: 6-B-ACK {0xC0,0x00, 0,0, ...}.
+ *    FINAL: KEIN ACK - der Bootcode startet das Image sofort, die USB-
+ *    Seite wird uebergeben (Reply-Verlust = Erfolg!).
+ *  - Reply kann pro Richtung EIN Paket nach Toggle-Paritaets-Mismatch
+ *    verloren gehen: Kommando einfach erneut senden (bootcode schreibt
+ *    dieselben Daten an dieselbe Adresse = idempotent), vorher drainen.
+ *  - Passwort/Flash-Kette (0x15/0x11/0x12/0x13) wird NICHT benutzt:
+ *    RAM-Pfad 0x40 ist passwortfrei und Null-Flash-Risiko.
+ * Nach dem Start re-enumeriert das Geraet als Config 2; wir binden das
+ * Config-1-Interface NICHT und werden am neuen Device erneut geprobed.
+ */
+#define XLCAN_FW_FILE		"cancase-openfw.bin"
+#define XLCAN_BOOT_RAM_BASE	0x15000
+#define XLCAN_BOOT_CHUNK	1265
+#define XLCAN_BOOT_HDR		14	/* 2+2+2+4+4, dann data		*/
+#define XLCAN_BOOT_TMO_MS	2000	/* pro Einzel-Read/-Write	*/
+#define XLCAN_BOOT_RETRIES	4	/* Toggle-Drop-Resend		*/
+/* SRAM-Fenster des Bootcodes: [0x15000, 0x40000) */
+#define XLCAN_BOOT_MAX_SIZE	(0x40000 - XLCAN_BOOT_RAM_BASE)
+
+static bool fw_load = true;
+module_param(fw_load, bool, 0644);
+MODULE_PARM_DESC(fw_load, "Bootcode-Modus (Config 1): openfw automatisch laden (0 = aus)");
+MODULE_FIRMWARE(XLCAN_FW_FILE);
+
+static void xlcan_boot_drain(struct usb_device *udev, u8 *buf)
+{
+	int actual;
+
+	for (;;) {
+		if (usb_bulk_msg(udev, usb_rcvbulkpipe(udev, XLCAN_EP_IN),
+				 buf, XLCAN_REPLY_CAP, &actual, 100))
+			break;
+		if (actual == 0)
+			break;
+	}
+}
+
+/* Ein Bootcode-Kommando mit Reply-Erwartung. Reply-Verlust (Toggle-
+ * Drop) => drainen und Kommando erneut senden (idempotent bewiesen). */
+static int xlcan_boot_xfer(struct usb_device *udev,
+			   const void *cmd, int cmdlen,
+			   u8 *reply, int expect_ms, int expect_len,
+			   struct device *logdev, u8 op)
+{
+	int ret, actual, got, err = -ETIMEDOUT;
+
+	for (int tries = 0; tries < XLCAN_BOOT_RETRIES; tries++) {
+		ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, XLCAN_EP_OUT),
+				   (void *)cmd, cmdlen, &actual,
+				   XLCAN_BOOT_TMO_MS);
+		if (ret) {
+			err = ret;
+			dev_err_ratelimited(logdev,
+				"Boot op 0x%02x: Schreibfehler %d (Versuch %d)\n",
+				op, ret, tries + 1);
+			continue;
+		}
+		got = 0;
+		for (int rd = 0; rd < 4 && got < expect_len; rd++) {
+			ret = usb_bulk_msg(udev,
+					   usb_rcvbulkpipe(udev, XLCAN_EP_IN),
+					   reply + got, XLCAN_REPLY_CAP - got,
+					   &actual, expect_ms);
+			if (ret) {
+				err = ret;
+				break;
+			}
+			got += actual;
+		}
+		if (got >= expect_len)
+			return got;
+		dev_err_ratelimited(logdev,
+			"Boot op 0x%02x: Reply unvollstaendig (%d/%d B, err %d, Versuch %d)\n",
+			op, got, expect_len, err, tries + 1);
+		xlcan_boot_drain(udev, reply + XLCAN_REPLY_CAP);
+	}
+	return err;
+}
+
+/* Bootcode-Modus verifizieren (op 0x33, "bootcode:" ab Offset 4).
+ * WICHTIG (v0.1o): Kommandopuffer liegt IM Heap (cmd), NIE auf dem
+ * Stack - usb_bulk_msg mit Stack-Puffer ist bewiesen kaputt (Kernel
+ * 7.0: "transfer buffer is on stack" WARN + -EAGAIN/-11, zuerst bei
+ * 155 s gesehen; WARN_ONCE versteckt spaetere Vorkommen). */
+static int xlcan_boot_check(struct usb_device *udev, u8 *cmd, u8 *rep,
+			    struct device *logdev)
+{
+	int len;
+
+	memset(cmd, 0, 4);
+	cmd[0] = 0x33;
+	len = xlcan_boot_xfer(udev, cmd, 4, rep, 1500, 13, logdev, 0x33);
+
+	if (len < 13)
+		return len < 0 ? len : -EIO;
+	if (memcmp(&rep[4], "bootcode:", 9) != 0)
+		return -ENOENT;	/* nicht der Bootcode			*/
+	return 0;
+}
+
+/* Kompletter RAM-Download + Start. Rueckgabe 0 = Image gestartet. */
+static int xlcan_boot_load(struct usb_interface *intf)
+{
+	struct usb_device *udev = interface_to_usbdev(intf);
+	const struct firmware *fw;
+	u8 *cmd, *rep;
+	size_t off, last;
+	int ret, len;
+
+	ret = request_firmware(&fw, XLCAN_FW_FILE, &intf->dev);
+	if (ret) {
+		dev_err(&intf->dev,
+			"Firmware %s nicht gefunden (%d): nach /lib/firmware/ legen oder fw_load=0 - kein Bind\n",
+			XLCAN_FW_FILE, ret);
+		return ret;
+	}
+	if (fw->size == 0 || fw->size > XLCAN_BOOT_MAX_SIZE) {
+		dev_err(&intf->dev, "Firmware %s: unpassende Groesse %zu\n",
+			XLCAN_FW_FILE, fw->size);
+		release_firmware(fw);
+		return -EINVAL;
+	}
+
+	/* DMA-sichere Puffer (KEINE Stack-Puffer, Kernel-7.0-Regel) */
+	cmd = kmalloc(XLCAN_BOOT_HDR + XLCAN_BOOT_CHUNK + 1, GFP_KERNEL);
+	rep = kmalloc(2 * XLCAN_REPLY_CAP, GFP_KERNEL);
+	if (!cmd || !rep) {
+		kfree(cmd);
+		kfree(rep);
+		release_firmware(fw);
+		return -ENOMEM;
+	}
+
+	xlcan_boot_drain(udev, rep);
+	ret = xlcan_boot_check(udev, cmd, rep, &intf->dev);
+	if (ret) {
+		if (ret == -ENOENT)
+			dev_info(&intf->dev,
+				 "Config 1, aber kein Bootcode-Ident - kein FW-Load\n");
+		goto out;
+	}
+	/* 0x33-Reply-Reste entfernen (falls laenger als ein Paket),
+	 * dann op 0x41 Handshake (60 B Nullpayload, 60 B Reply).
+	 * Kommando liegt im HEAP-Puffer cmd (v0.1o, Stack-Regel). */
+	xlcan_boot_drain(udev, rep);
+	memset(cmd, 0, 60);
+	cmd[0] = 0x41;
+	len = xlcan_boot_xfer(udev, cmd, 60, rep,
+			     XLCAN_BOOT_TMO_MS, 60, &intf->dev, 0x41);
+	if (len < 60) {
+		dev_err(&intf->dev,
+			"Bootcode 0x41 Handshake fehlgeschlagen: %d (rep %*ph)\n",
+			len, len > 0 ? min(len, 16) : 0, rep);
+		ret = len < 0 ? len : -EIO;
+		goto out;
+	}
+
+	last = fw->size % XLCAN_BOOT_CHUNK;
+	if (last == 0)
+		last = XLCAN_BOOT_CHUNK;
+	for (off = 0; off < fw->size; off += XLCAN_BOOT_CHUNK) {
+		bool final = (off + XLCAN_BOOT_CHUNK >= fw->size);
+		size_t dlen = final ? last : XLCAN_BOOT_CHUNK;
+
+		put_unaligned_le16(0x40, &cmd[0]);
+		put_unaligned_le16(final ? 1 : 0, &cmd[2]);
+		put_unaligned_le16(0, &cmd[4]);
+		put_unaligned_le32(XLCAN_BOOT_RAM_BASE + off, &cmd[6]);
+		put_unaligned_le32(XLCAN_BOOT_CHUNK, &cmd[10]);
+		memcpy(&cmd[XLCAN_BOOT_HDR], fw->data + off, dlen);
+		/* auf volle Chunk-Laenge padden (bewiesene Bootcode-Regel) */
+		memset(&cmd[XLCAN_BOOT_HDR + dlen], 0,
+		       XLCAN_BOOT_CHUNK - dlen);
+		cmd[XLCAN_BOOT_HDR + XLCAN_BOOT_CHUNK] = 0x00;
+
+		if (final) {
+			/* FINAL-SEMANTIK (fwloader-Beweis 2026-12-13 +
+			 * Replug-Test v0.1o 2026-12-22): Der Bootcode
+			 * startet das Image ENTWEDER selbst beim Final-
+			 * Chunk (kein ACK, USB wird uebergeben) ODER er
+			 * ACKt und erwartet das Vendor-Start-Kommando
+			 * (ctrl: bmRequestType 0x40, bRequest 1,
+			 * wValue 1) - fwloader sendet es IMMER, nach
+			 * Auto-Start laeuft es harmlos ins Leere.
+			 * v0.1n/o liessen das ACK liegen und sendeten
+			 * das Start-Kommando nie => Geraet blieb im
+			 * Bootcode (keine Re-Enumerierung, bewiesen). */
+			int actual, wret, rret, ractual = 0;
+			bool acked = false;
+
+			/* Write-Fehler ist ein echter Fehler (Reply-
+			 * Verlust dagegen = Erfolg); nur das ACK
+			 * darf fehlen. */
+			wret = usb_bulk_msg(udev,
+					    usb_sndbulkpipe(udev, XLCAN_EP_OUT),
+					    cmd,
+					    XLCAN_BOOT_HDR + XLCAN_BOOT_CHUNK + 1,
+					    &actual, XLCAN_BOOT_TMO_MS);
+			if (wret) {
+				dev_err(&intf->dev,
+					"Final-Chunk-Schreibfehler: %d\n", wret);
+				ret = wret;
+				goto out;
+			}
+			/* ACK-Versuch (500 ms, wie fwloader): ACK
+			 * {0xC0,0x00,0,0} = Bootcode hat NICHT
+			 * selbst gestartet. */
+			rret = usb_bulk_msg(udev,
+					   usb_rcvbulkpipe(udev, XLCAN_EP_IN),
+					   rep, XLCAN_REPLY_CAP, &ractual,
+					   500);
+			if (rret == 0 && ractual >= 6 &&
+			    rep[0] == 0xC0 && rep[1] == 0x00 &&
+			    rep[2] == 0x00 && rep[3] == 0x00)
+				acked = true;
+			dev_info(&intf->dev,
+				 "Final-Chunk: %s - sende Start-Kommando\n",
+				 acked ? "ACK (kein Auto-Start des Bootcodes)"
+				       : "kein ACK (Auto-Start angenommen)");
+			/* Vendor-Start-Kommando IMMER senden
+			 * (fwloader-Semantik); Fehler nach Auto-
+			 * Start (USB gone) ist normal und harmlos. */
+			rret = usb_control_msg(udev,
+					usb_sndctrlpipe(udev, 0),
+					1, 0x40, 1, 0, NULL, 0,
+					XLCAN_BOOT_TMO_MS);
+			if (rret < 0)
+				dev_info(&intf->dev,
+					 "Start-Kommando: %d (negativ ist nach Auto-Start normal)\n",
+					 rret);
+			break;
+		}
+		/* Non-final: 6-B-ACK {0xC0,0x00, errcode 0} */
+		len = xlcan_boot_xfer(udev, cmd,
+				      XLCAN_BOOT_HDR + XLCAN_BOOT_CHUNK + 1,
+				      rep, XLCAN_BOOT_TMO_MS, 6,
+				      &intf->dev, 0x40);
+		if (len < 6 || rep[0] != 0xC0 || rep[1] != 0x00 ||
+		    rep[2] != 0x00 || rep[3] != 0x00) {
+			dev_err(&intf->dev,
+				"Download verweigert bei RAM+0x%zx (len=%d rep %*ph)\n",
+				off, len, (len > 0 ? min(len, 6) : 0), rep);
+			ret = -EIO;
+			goto out;
+		}
+	}
+
+	dev_info(&intf->dev,
+		 "openfw (%zu B) nach RAM geladen und gestartet - Ident-Bind folgt\n",
+		 fw->size);
+	ret = 0;
+out:
+	kfree(cmd);
+	kfree(rep);
+	release_firmware(fw);
+	return ret;
+}
+
+/* ---- Firmware-Ops ------------------------------------------------------ */
+
+static int xlcan_fw_ident(struct xlcan_priv *priv, char *str, int cap)
+{
+	u8 *reply = priv->reply_buf;
+	int len, n;
+
+	len = xlcan_xfer(priv, XLCAN_OP_IDENT, NULL, 0, reply, XLCAN_REPLY_CAP);
+	if (len < XLCAN_REPLY_HDR)
+		return len < 0 ? len : -EIO;
+	n = min_t(int, (int)get_unaligned_le32(&reply[12]), cap - 1);
+	memcpy(str, &reply[XLCAN_REPLY_HDR], n);
+	str[n] = '\0';
+	return 0;
+}
+
+/* op 0x22: Bitrate + Listen-Only. Die FW laeuft dabei den VOLLSTAENDIGEN
+ * bewaehrten Re-Init (can_init_channel), ist also idempotent. */
+static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate,
+			   bool listen_only)
+{
+	u8 payload[8];
+	u8 *reply = priv->reply_buf;
+	int len;
+
+	put_unaligned_le32(bitrate, &payload[0]);
+	put_unaligned_le32(listen_only ? 1u : 0u, &payload[4]);
+	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, sizeof(payload),
+			 reply, XLCAN_REPLY_CAP);
+	if (len < 0)
+		return len;
+	if (len < XLCAN_REPLY_HDR + 1)
+		return -EIO;
+	/* Header-Status (0x03 = reject) und Init-Ergebnis im Payload-
+	 * Byte pruefen (slcan_example.c op 0x22: r[16] = init rc,
+	 * 0 = ok, 1 = can_init_channel fehlgeschlagen). */
+	if (reply[2] != 0)
+		return -EIO;
+	if (reply[XLCAN_REPLY_HDR] != 0)
+		return -EIO;
+	return 0;
+}
+
+/* slcan-ASCII-Zeile fuer op 0x20 - exakt zum FW-Parser slcan_parse_tx:
+ * t/T/r/R + 3/8 Hex-Id + 1 Hex-DLC + 2*DLC Hex-Data, KEIN Zeilenende
+ * (die FW parst mit plen-Begrenzung). */
+static int xlcan_fmt_slcan(const struct can_frame *cf, char *out, int cap)
+{
+	static const char hx[] = "0123456789abcdef";
+	canid_t id = cf->can_id & (cf->can_id & CAN_EFF_FLAG ?
+				  CAN_EFF_MASK : CAN_SFF_MASK);
+	bool rtr = (cf->can_id & CAN_RTR_FLAG) != 0;
+	bool ext = (cf->can_id & CAN_EFF_FLAG) != 0;
+	u8 dlc = cf->can_dlc;
+	int i, n = 0, nid = ext ? 8 : 3;
+
+	if (cap < 1 + nid + 1 + 2 * dlc + 1)
+		return -EINVAL;
+	out[n++] = (ext ? (rtr ? 'R' : 'T') : (rtr ? 'r' : 't'));
+	for (i = nid - 1; i >= 0; i--)
+		out[n++] = hx[(id >> (4 * i)) & 0xF];
+	out[n++] = hx[dlc & 0xF];
+	if (!rtr)
+		for (i = 0; i < dlc; i++) {
+			out[n++] = hx[cf->data[i] >> 4];
+			out[n++] = hx[cf->data[i] & 0xF];
+		}
+	return n;
+}
+
+static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
+{
+	char line[XLCAN_TX_LINE_MAX + 1];
+	u8 *reply = priv->reply_buf;
+	int ret, len;
+
+	ret = xlcan_fmt_slcan(cf, line, sizeof(line));
+	if (ret < 0)
+		return ret;
+	len = xlcan_xfer(priv, XLCAN_OP_TX_SLCAN, line, ret,
+			 reply, XLCAN_REPLY_CAP);
+	if (len < 0)
+		return len;
+	if (len < XLCAN_REPLY_HDR + 1)
+		return -EIO;
+	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x20):
+	 * 0 = geparst (CAN-Senden erfolgt NACH der Reply, deferred,
+	 * Ergebnis nur in 0x46 last_tx_rc), 2 = reject (Zeile ungueltig).
+	 * Ein busy-Status existiert in der FW v0.2 nicht. */
+	ret = reply[XLCAN_REPLY_HDR];
+	if (ret == 0)
+		return 0;
+	if (ret == 2)
+		return -EPROTO;
+	return -EIO;
+}
+
+/* op 0x21: bis zu 16 Records (je 20 B) ziehen und als SKB einliefern.
+ * Rueckgabe: gelieferte Frames oder -errno. */
+static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
+{
+	u8 *reply = priv->reply_buf;
+	int len, k, n, delivered = 0;
+
+	len = xlcan_xfer_tmo(priv, XLCAN_OP_RX_POLL, NULL, 0, reply,
+			    XLCAN_REPLY_CAP, XLCAN_RX_POLL_TMO_MS);
+	if (len < 0)
+		return len;
+	if (len < XLCAN_REPLY_HDR + 1)
+		return -EIO;
+	n = reply[XLCAN_REPLY_HDR];
+	if (n > XLCAN_RXQ_SLOTS)
+		n = XLCAN_RXQ_SLOTS;
+	for (k = 0; k < n; k++) {
+		const u8 *rec = &reply[XLCAN_REPLY_HDR + 1 +
+				      k * XLCAN_REC_LEN];
+		struct can_frame *cf;
+		struct sk_buff *skb;
+		u32 id = get_unaligned_le32(&rec[8]);
+		u8 ext = rec[5], rtr = rec[6], dlc = rec[7];
+
+		if (rec[4] != 0) {		/* nur KAN_CH0 in v0.1	*/
+			dev_warn_ratelimited(&priv->intf->dev,
+				"RX-Record mit ch=%u ignoriert\n", rec[4]);
+			continue;
+		}
+		if (dlc > CAN_MAX_DLEN)
+			dlc = CAN_MAX_DLEN;
+		skb = alloc_can_skb(priv->netdev, &cf);
+		if (!skb)
+			break;
+		cf->can_id = id;
+		if (ext)
+			cf->can_id |= CAN_EFF_FLAG;
+		if (rtr)
+			cf->can_id |= CAN_RTR_FLAG;
+		cf->can_dlc = dlc;
+		memcpy(cf->data, &rec[12], CAN_MAX_DLEN);
+		netif_rx(skb);
+		priv->netdev->stats.rx_packets++;
+		priv->netdev->stats.rx_bytes += dlc;
+		delivered++;
+	}
+	return delivered;
+}
+
+/* op 0x46 anwenden: Ring-Ueberlauf (FW-rx-Zaehlerdelta vs. gelieferte
+ * Frames), Bus-Off-Ereignisse, last_tx_rc-Fehlerzaehlung. */
+static void xlcan_diag_apply(struct xlcan_priv *priv)
+{
+	u8 *reply = priv->reply_buf;
+	struct can_frame *cf;
+	struct sk_buff *skb;
+	u32 tx, rx, busoff, lost;
+	s32 last_txrc, rx_delta, bo_delta;
+	int len;
+
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply, XLCAN_REPLY_CAP);
+	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
+		return;
+	if (reply[2] != 0)
+		return;
+
+	tx = get_unaligned_le32(&reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXCNT]);
+	rx = get_unaligned_le32(&reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXCNT]);
+	busoff = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+					  XLCAN_DIAG_BUSOFFCNT]);
+	last_txrc = (s32)get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+						   XLCAN_DIAG_LAST_TXRC]);
+
+	if (!priv->fw_seen) {
+		priv->fw_tx = tx;
+		priv->fw_rx = rx;
+		priv->fw_busoff = busoff;
+		priv->fw_seen = true;
+		return;
+	}
+	rx_delta = (s32)(rx - priv->fw_rx);
+	bo_delta = (s32)(busoff - priv->fw_busoff);
+	priv->fw_tx = tx;
+	priv->fw_rx = rx;
+	priv->fw_busoff = busoff;
+
+	/* Ring-Ueberlauf: Die FW hat mehr Frames empfangen, als wir seit
+	 * der letzten Diagnose geliefert haben (ihr Ring ueberschreibt
+	 * die aeltesten). Differenz = verlorene Frames. */
+	if (rx_delta > 0 &&
+	    (u32)rx_delta > priv->delivered_since_diag) {
+		lost = (u32)rx_delta - priv->delivered_since_diag;
+		priv->netdev->stats.rx_dropped += lost;
+		if (lost > XLCAN_RXQ_SLOTS)
+			dev_warn_ratelimited(&priv->intf->dev,
+				"RX-Ring-Ueberlauf: %u verloren "
+				"(fw_rx +%d, geliefert %u, ring h/t/u %u/%u/%u)\n",
+				lost, rx_delta, priv->delivered_since_diag,
+				reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING],
+				reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING + 1],
+				reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING + 2]);
+	}
+	/* Traffic-Sichtbarkeit: eine Zeile je Diagnosezyklus mit Traffic */
+	if (rx_delta > 0)
+		dev_info_ratelimited(&priv->intf->dev,
+			"STATS fw_rx=%u (+%d) geliefert=%u verloren=%u "
+			"ring h/t/u=%u/%u/%u\n",
+			rx, rx_delta, priv->delivered_since_diag,
+			(rx_delta > (s32)priv->delivered_since_diag) ?
+			(u32)rx_delta - priv->delivered_since_diag : 0u,
+			reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING],
+			reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING + 1],
+			reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RING + 2]);
+	priv->delivered_since_diag = 0;
+
+	if (bo_delta > 0) {
+		priv->netdev->stats.tx_errors += bo_delta;
+		skb = alloc_can_err_skb(priv->netdev, &cf);
+		if (skb) {
+			cf->can_id |= CAN_ERR_BUSOFF;
+			netif_rx(skb);
+		}
+		dev_warn(&priv->intf->dev,
+			 "CAN Bus-Off #%u (FW-Auto-Recovery aktiv)\n",
+			 busoff);
+	}
+	/* last_tx_rc: -1000 ist der FW-Sentinel "noch kein TX" (kein
+	 * Fehler). Echte negative Ergebnisse je Wert nur EINMAL zaehlen
+	 * (nicht jede Sekunde aufs Neue). */
+	if (last_txrc < 0 && last_txrc != XLCAN_FW_TXRC_NOTRUN &&
+	    last_txrc != priv->fw_last_txrc) {
+		priv->netdev->stats.tx_errors++;
+		dev_warn_ratelimited(&priv->intf->dev,
+			"FW meldet Sende-Fehler last_tx_rc=%d\n",
+			last_txrc);
+	}
+	priv->fw_last_txrc = last_txrc;
+}
+
+/* ---- Worker-Kthread ----------------------------------------------------- */
+
+/* Mindestabstand zwischen zwei TX-Frames: eine klassische Framezeit
+ * (~130 Bits) bei der aktuellen Bitrate - der SJA1000 hat genau einen
+ * TX-Puffer, die FW v0.2 queuet nicht. */
+static unsigned int xlcan_tx_gap_ms(struct xlcan_priv *priv)
+{
+	u32 br = priv->cur_bitrate ?: 500000;
+	u64 us = (u64)XLCAN_TX_FRAME_BITS * USEC_PER_SEC;
+
+	do_div(us, br);
+	return max_t(u64, 1, DIV_ROUND_UP_ULL(us, USEC_PER_MSEC));
+}
+
+static int xlcan_worker(void *data)
+{
+	struct xlcan_priv *priv = data;
+	unsigned int idle_exp = 0;
+
+	while (!kthread_should_stop()) {
+		struct net_device *ndev = priv->netdev;
+		int tx = 0, rx = 0, budget, drains, ret2;
+		bool busy;
+
+		if (!netif_running(ndev)) {
+			msleep_interruptible(100);
+			continue;
+		}
+		mutex_lock(&priv->cmd_lock);
+
+	/* TX: bis zu XLCAN_TX_PER_CYCLE Frames aus der Queue */
+		budget = XLCAN_TX_PER_CYCLE;
+		while (budget-- > 0) {
+			struct sk_buff *skb = skb_dequeue(&priv->txq);
+			struct can_frame *cf;
+			unsigned char *tries;
+			int ret;
+
+			if (!skb)
+				break;
+			cf = (struct can_frame *)skb->data;
+			tries = (unsigned char *)skb->cb;
+			ret = xlcan_fw_tx(priv, cf);
+			if (ret == 0) {
+				ndev->stats.tx_packets++;
+				ndev->stats.tx_bytes += cf->can_dlc;
+				/* Echo: eigene TX-Frames lokal sichtbar
+				 * machen (candump zeigt sie dann). */
+				netif_rx(skb);
+				tx++;
+			} else if (ret == -EPROTO) {
+				/* FW hat die Zeile abgelehnt (Status 2):
+				 * Frame ist unbrauchbar, wegwerfen. */
+				ndev->stats.tx_dropped++;
+				dev_kfree_skb(skb);
+			} else {
+				/* Transportfehler (transient): Frame
+				 * zurueckstellen, endliche Retry-Kette,
+				 * dann Verwerfen (kein ewiges
+				 * Hammern auf totem Transport). */
+				if (++(*tries) < 5) {
+					skb_queue_head(&priv->txq, skb);
+				} else {
+					ndev->stats.tx_errors++;
+					dev_kfree_skb(skb);
+				}
+				ndev->stats.tx_fifo_errors++;
+				break;	/* Zyklus beenden, Resync	*/
+			}
+		}
+
+		/* RX-Poll (immer, auch nach TX). Adaptives Mehrfach-Drain:
+		 * kam ein VOLLER Ring (16), stehen vermutlich weitere an.
+		 * Fehler werden laut geloggt (frueher stumm). */
+		rx = 0;
+		for (drains = 0; drains < 4; drains++) {
+			ret2 = xlcan_fw_rx_poll(priv);
+			if (ret2 == -ETIMEDOUT) {
+				/* Bewiesen (2026-12-22): FW antwortet
+				 * auf 0x21 bei leerem Ring GAR NICHT.
+				 * -110 = "leer", KEIN Fehler (neben
+				 * solchen Reads stand verloren=0).
+				 * Still weiter, Overflow-Detektor
+				 * (0x46) ueberwacht trotzdem. */
+				break;
+			}
+			if (ret2 < 0) {
+				dev_err_ratelimited(&priv->intf->dev,
+					"RX-Poll-Fehler: %d\n", ret2);
+				break;
+			}
+			rx += ret2;
+			if (ret2 < XLCAN_RXQ_SLOTS)
+				break;
+		}
+		if (rx > 0)
+			priv->delivered_since_diag += rx;
+
+		/* Diagnosezyklus */
+		if (time_after(jiffies, priv->next_diag)) {
+			priv->next_diag = jiffies +
+				msecs_to_jiffies(diag_interval_ms);
+			xlcan_diag_apply(priv);
+		}
+		mutex_unlock(&priv->cmd_lock);
+
+		busy = tx > 0 || rx > 0 || !skb_queue_empty(&priv->txq);
+		if (busy) {
+			idle_exp = 0;
+			/* nach TX: mindestens eine Framezeit warten,
+			 * sonst Fast-Poll */
+			msleep_interruptible(tx > 0 ?
+				xlcan_tx_gap_ms(priv) : fast_poll_ms);
+		} else {
+			/* Idle-Backoff mit Deckel (v0.1m): Zunaechst wie
+			 * bisher exponentiell Richtung idle_poll_ms, aber
+			 * die Schlafzeit ist auf XLCAN_IDLE_WAKE_CAP_MS
+			 * gedeckelt. Grund: D5-Rerun kostete 1 Frame im
+			 * Burst-Start-Uebergang (Backoff 50 ms, Ring nur
+			 * 80 ms @200 fps). Ein Leer-Poll blockt ohnehin
+			 * bis 20 ms, der Deckel kostet also fast nichts. */
+			if (idle_exp < idle_poll_ms)
+				idle_exp = idle_exp ? idle_exp * 2 : 1;
+			msleep_interruptible(min(idle_exp,
+						 XLCAN_IDLE_WAKE_CAP_MS));
+		}
+	}
+	return 0;
+}
+
+/* ---- Netdev-Operations -------------------------------------------------- */
+
+static int xlcan_ndo_open(struct net_device *ndev)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	int ret;
+
+	ret = open_candev(ndev);	/* ruft can_start → MODE_START */
+	if (ret)
+		return ret;
+	netif_start_queue(ndev);
+	wake_up_process(priv->worker);
+	return 0;
+}
+
+static int xlcan_ndo_stop(struct net_device *ndev)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	struct sk_buff *skb;
+
+	netif_stop_queue(ndev);
+	while ((skb = skb_dequeue(&priv->txq)))
+		dev_kfree_skb(skb);
+	close_candev(ndev);		/* can_stop → MODE_STOP (Host-Seite) */
+	return 0;
+}
+
+static netdev_tx_t xlcan_ndo_start_xmit(struct sk_buff *skb,
+					struct net_device *ndev)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+
+	if (can_dropped_invalid_skb(ndev, skb))
+		return NETDEV_TX_OK;
+	if (skb->len != sizeof(struct can_frame)) {
+		dev_kfree_skb(skb);
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	if (skb_queue_len(&priv->txq) >= XLCAN_TXQ_MAX) {
+		dev_kfree_skb(skb);
+		ndev->stats.tx_dropped++;
+		return NETDEV_TX_OK;
+	}
+	skb_queue_tail(&priv->txq, skb);
+	wake_up_process(priv->worker);
+	return NETDEV_TX_OK;
+}
+
+static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	int ret = 0;
+
+	switch (mode) {
+	case CAN_MODE_START:
+		priv->listen_only = !!(priv->can.ctrlmode &
+				       CAN_CTRLMODE_LISTENONLY);
+		mutex_lock(&priv->cmd_lock);
+		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000,
+				      priv->listen_only);
+		mutex_unlock(&priv->cmd_lock);
+		if (ret) {
+			netdev_err(ndev,
+				   "op 0x22 (START) fehlgeschlagen: %d\n",
+				   ret);
+			return ret;
+		}
+		priv->channel_up = true;
+		netif_wake_queue(ndev);
+		break;
+	case CAN_MODE_STOP:
+		/* v0.1-Grenze (dokumentiert): Stop wirkt NUR host-seitig.
+		 * op 0x22 kennt kein "zu" - der CAN-Controller bleibt
+		 * on-bus. FW-Erweiterung (0x22-Flags Bit 1 "open", in
+		 * der FW v0.2 unbenutzt) ist fuer Phase 2 vorgesehen. */
+		netif_stop_queue(ndev);
+		break;
+	default:
+		ret = -EOPNOTSUPP;
+	}
+	return ret;
+}
+
+static int xlcan_do_set_bittiming(struct net_device *ndev)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	u32 bitrate = priv->can.bittiming.bitrate;
+	int ret = 0;
+
+	/* v0.1: Wir reichen die NOMINALE Bitrate an die FW weiter, die
+	 * ihrerseits BTR0/BTR1 aus 8 MHz ableitet (can_init_channel).
+	 * Gleiche Bitrate, evtl. abweichender Sample-Point (FW-Wahl) -
+	 * dokumentierte Grenze; FW-Erweiterung mit use_raw_btr ist fuer
+	 * Phase 2 vorgesehen (can_config_t hat die Felder bereits). */
+	priv->cur_bitrate = bitrate;
+	if (priv->channel_up && netif_running(ndev)) {
+		mutex_lock(&priv->cmd_lock);
+		ret = xlcan_fw_config(priv, bitrate, priv->listen_only);
+		mutex_unlock(&priv->cmd_lock);
+	}
+	return ret;
+}
+
+static int xlcan_do_get_state(const struct net_device *ndev,
+			      enum can_state *state)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	u8 *reply = priv->reply_buf;
+	u8 fw_state = 0;
+	int len;
+
+	*state = CAN_STATE_ERROR_ACTIVE;
+	if (!priv->channel_up)
+		return 0;
+	mutex_lock(&priv->cmd_lock);
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply, XLCAN_REPLY_CAP);
+	mutex_unlock(&priv->cmd_lock);
+	if (len >= XLCAN_REPLY_HDR + 4)
+		fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
+	/* Nur informativ: unbekannte FW-Zustaende konservativ melden. */
+	if (fw_state != XLCAN_FW_STATE_OPERATIONAL &&
+	    fw_state != 0)
+		*state = CAN_STATE_ERROR_WARNING;
+	return 0;
+}
+
+static const struct net_device_ops xlcan_netdev_ops = {
+	.ndo_open		= xlcan_ndo_open,
+	.ndo_stop		= xlcan_ndo_stop,
+	.ndo_start_xmit	= xlcan_ndo_start_xmit,
+	/* .ndo_change_mtu: entfaellt seit Kernel ~7.0 (can_change_mtu()
+	 * wurde entfernt); die MTU-Pruefung CAN_MTU/CANFD_MTU macht der
+	 * Netdev-Kern ueber min_mtu/max_mtu, die alloc_candev setzt. */
+};
+
+/* SJA1000 @ 8 MHz - identisch zur gs-usb-BT_CONST-Antwort, die in
+ * ep0_probe.c gegen den Mainline-Layout verifiziert wurde (tseg1
+ * 1..16, tseg2 1..8, sjw 1..4, brp 1..64, brp_inc 1). */
+static const struct can_bittiming_const xlcan_bittiming_const = {
+	.name			= KBUILD_MODNAME,
+	.tseg1_min		= 1,
+	.tseg1_max		= 16,
+	.tseg2_min		= 1,
+	.tseg2_max		= 8,
+	.sjw_max		= 4,
+	.brp_min		= 1,
+	.brp_max		= 64,
+	.brp_inc		= 1,
+};
+
+/* ---- USB-Glue ----------------------------------------------------------- */
+
+static int xlcan_attach_endpoints(struct usb_interface *intf)
+{
+	const struct usb_host_interface *alts = intf->cur_altsetting;
+	int i, n_out = 0, n_in = 0;
+
+	for (i = 0; i < alts->desc.bNumEndpoints; i++) {
+		const struct usb_endpoint_descriptor *ep =
+			&alts->endpoint[i].desc;
+
+		if (usb_endpoint_is_bulk_out(ep) &&
+		    ep->bEndpointAddress == XLCAN_EP_OUT)
+			n_out++;
+		else if (usb_endpoint_is_bulk_in(ep) &&
+			 ep->bEndpointAddress == XLCAN_EP_IN)
+			n_in++;
+	}
+	return (n_out == 1 && n_in == 1) ? 0 : -ENODEV;
+}
+
+static int xlcan_probe(struct usb_interface *intf,
+		       const struct usb_device_id *id)
+{
+	struct usb_device *udev = interface_to_usbdev(intf);
+	struct net_device *ndev;
+	struct xlcan_priv *priv;
+	char ident[80];
+	int ret;
+
+	if (intf->cur_altsetting->desc.bInterfaceNumber != XLCAN_IFACE)
+		return -ENODEV;
+
+	/* GATE 1: aktive USB-Konfiguration. Der Bootcode laeuft in
+	 * Config 1, unsere FW in Config 2 (bewiesene USB-Protokollfakten).
+	 * Config-Wechsel NUR als async Request aus der Probe (v0.1q)
+	 * und NUR auf dem BOOTCODE vor dem FW-Start: fwloader beweist
+	 * 1->2 auf dem Bootcode als etablierten Weg (open_device()
+	 * normalisiert immer auf 2); set_configuration auf der
+	 * LAUFENDEN FW bleibt verboten (m-Kette-Wedge-Beweis).
+	 * Grund: Der FW-Load muss in einer Config-2-Session laufen,
+	 * denn die gestartete FW bedient Config-2-Endpoints OHNE
+	 * Re-Enumerierung (fwloader-Requery-Beweis; v0.1n/p liefen
+	 * in Config 1 => Geraet taub nach dem Start). */
+	if (!udev->actconfig ||
+	    udev->actconfig->desc.bConfigurationValue != XLCAN_CFG_REQUIRED) {
+		int cfg = udev->actconfig ?
+			udev->actconfig->desc.bConfigurationValue : -1;
+
+		if (cfg == 1 && fw_load) {
+			/* Kernel >= 7.0: Signatur ohne struct usb_driver. */
+			ret = usb_driver_set_configuration(udev, 2);
+			if (ret == 0)
+				dev_info(&intf->dev,
+					 "Bootcode in Config 1: Umschaltung auf Config 2 angefordert, FW-Load folgt\n");
+			else
+				dev_err(&intf->dev,
+					"Config-Wechsel auf 2 fehlgeschlagen: %d\n",
+					ret);
+		} else {
+			dev_info(&intf->dev,
+				 "aktive USB-Config %d != 2 - kein Bind\n", cfg);
+		}
+		return -ENODEV;
+	}
+
+	/* Config 2 aktiv: laeuft hier der BOOTCODE (FW fehlt nach
+	 * Replug), laden wir openfw JETZT - fwloader-aquivalente
+	 * Session komplett in Config 2 (v0.1q). Danach binden wir
+	 * im SELBEN Probe: keine Re-Enumerierung noetig. */
+	if (fw_load) {
+		ret = xlcan_boot_mode(intf);
+		if (ret == 1) {
+			dev_info(&intf->dev,
+				 "Bootcode in Config 2: lade openfw\n");
+			ret = xlcan_boot_load(intf);
+			if (ret) {
+				dev_err(&intf->dev,
+					"FW-Load fehlgeschlagen: %d - kein Bind\n",
+					ret);
+				return -ENODEV;
+			}
+			/* USB-Neuinit der FW: erstes Exchange kann
+			 * durch Toggle-Paritaet verloren gehen
+			 * (fwloader-Beweis) - kurze Pause. */
+			msleep(250);
+		} else if (ret < 0) {
+			dev_info(&intf->dev,
+				 "Boot-Check ohne Antwort (%d) - normaler Ident-Dialog entscheidet\n",
+				 ret);
+		}
+	}
+	ret = xlcan_attach_endpoints(intf);
+	if (ret) {
+		dev_err(&intf->dev,
+			"EP 0x%02X/0x%02X nicht gefunden\n",
+			XLCAN_EP_OUT, XLCAN_EP_IN);
+		return ret;
+	}
+
+	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
+	if (!ndev)
+		return -ENOMEM;
+
+	priv = netdev_priv(ndev);
+	priv->udev = udev;
+	priv->intf = intf;
+	priv->netdev = ndev;
+	mutex_init(&priv->cmd_lock);
+	skb_queue_head_init(&priv->txq);
+	priv->cur_bitrate = 0;
+	priv->listen_only = false;
+	priv->fw_last_txrc = XLCAN_FW_TXRC_NOTRUN;
+	usb_set_intfdata(intf, priv);
+
+	/* GATE 2: Ident-Dialog (op 0x33). Gleiche VID/PID fuer Bootcode
+	 * und FW - nur binden, wenn UNSERE FW antwortet. Mit Retry:
+	 * direkt nach dem FW-Start kann das erste Exchange verloren
+	 * gehen (USB-Neuinit, Toggle-Paritaet; fwloader requery 4x). */
+	for (int ident_try = 0; ; ident_try++) {
+		mutex_lock(&priv->cmd_lock);
+		if (priv->need_drain)
+			xlcan_drain(priv);
+		ret = xlcan_fw_ident(priv, ident, sizeof(ident));
+		mutex_unlock(&priv->cmd_lock);
+		if (ret == 0 || ident_try >= 3)
+			break;
+		msleep(250);
+	}
+	if (ret) {
+		dev_info(&intf->dev,
+			 "op 0x33 ohne gueltige Antwort (%d) - kein Bind\n",
+			 ret);
+		ret = -ENODEV;
+		goto err_ident;
+	}
+	if (strncmp(ident, XLCAN_IDENT_PREFIX, XLCAN_IDENT_PREFIX_LEN)) {
+		dev_info(&intf->dev,
+			 "Ident '%s' ist nicht openfw - kein Bind\n",
+			 ident);
+		ret = -ENODEV;
+		goto err_ident;
+	}
+
+	ndev->netdev_ops = &xlcan_netdev_ops;
+	priv->can.bittiming_const = &xlcan_bittiming_const;
+	priv->can.do_set_bittiming = xlcan_do_set_bittiming;
+	priv->can.do_set_mode = xlcan_do_set_mode;
+	priv->can.do_get_state = xlcan_do_get_state;
+	priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY;
+	/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
+	 * geworden (gruppiertes struct can_clock). */
+	priv->can.clock.freq = 8000000;
+
+	SET_NETDEV_DEV(ndev, &intf->dev);
+
+	priv->worker = kthread_run(xlcan_worker, priv, "xlcan-worker");
+	if (IS_ERR(priv->worker)) {
+		ret = PTR_ERR(priv->worker);
+		goto err_ident;
+	}
+
+	ret = register_candev(ndev);
+	if (ret) {
+		dev_err(&intf->dev, "register_candev: %d\n", ret);
+		goto err_kthread;
+	}
+
+	netdev_info(ndev, "CANcase XL netdev (FW-Ident: %s)\n", ident);
+	return 0;
+
+err_kthread:
+	kthread_stop(priv->worker);
+err_ident:
+	usb_set_intfdata(intf, NULL);
+	free_candev(ndev);
+	return ret;
+}
+
+static void xlcan_disconnect(struct usb_interface *intf)
+{
+	struct xlcan_priv *priv = usb_get_intfdata(intf);
+	struct net_device *ndev;
+
+	if (!priv)
+		return;
+	ndev = priv->netdev;
+	unregister_candev(ndev);
+	kthread_stop(priv->worker);
+	skb_queue_purge(&priv->txq);
+	usb_set_intfdata(intf, NULL);
+	free_candev(ndev);
+}
+
+static const struct usb_device_id xlcan_usb_ids[] = {
+	{ USB_DEVICE(XLCAN_VID, XLCAN_PID) },
+	{ }					/* Terminierung		*/
+};
+MODULE_DEVICE_TABLE(usb, xlcan_usb_ids);
+
+static struct usb_driver xlcan_usb_driver = {
+	.name			= KBUILD_MODNAME,
+	.probe			= xlcan_probe,
+	.disconnect		= xlcan_disconnect,
+	.id_table		= xlcan_usb_ids,
+};
+
+module_usb_driver(xlcan_usb_driver);

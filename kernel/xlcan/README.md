@@ -1,0 +1,281 @@
+# xlcan — SocketCAN driver for the CANcase XL (openfw)
+
+Linux kernel module: turns a CANcase XL running the openfw firmware
+into a regular SocketCAN interface (`can0`). `candump`, `cansend`,
+`ip -details link show` — all standard tooling.
+
+**Basis:** firmware v0.2 (openfw) is NOT modified; the driver speaks
+its proven bulk command protocol (see docs/PROTOCOL.md). Not a
+gs_usb fork: EP0-OUT data stages are proven impossible in the running
+mode of the USB engine (m53-m58) — see docs/CONCEPT.md.
+
+## Prerequisites
+
+- A CANcase XL; the firmware is loaded automatically by the driver
+  (since v0.1n, see "Firmware loading"): copy `fw/cancase-openfw.bin`
+  to `/lib/firmware/` once; afterwards replug = working `can0`,
+  zero manual steps.
+- Kernel headers: `sudo apt install linux-headers-$(uname -r)`
+- can-utils: `sudo apt install can-utils`
+- python3 + pyusb (only for step D0): `sudo apt install python3-usb`
+
+### The counterpart: oracle stick via `test/xlcan_oracle.py`
+
+The oracle stick is driven ONLY raw via pyserial (proven end-to-end
+practice: python-can's slcan init does not open the stick reliably;
+therefore a validated C/S6/O/F preflight with max. 2 cycles, the
+S6-BEL first-access quirk is factored in). The script acts as the
+counterpart for all DUT tests:
+
+```
+# DUT reception: 10 frames on 0x7A1 (seq 00..09, 0xA5 payload) —
+# DUT side: xlcan_probe.py --monitor or candump must see them
+sudo python3 test/xlcan_oracle.py --send 10
+
+# verify DUT transmission (D4/D0 --tx): listen and give a verdict —
+# GREEN on exactly 1 hit and 0 background frames
+sudo python3 test/xlcan_oracle.py --expect 't1234DEADBEEF'
+
+# continuous dialogue: every received frame comes back with id+0x100, seq+1
+sudo python3 test/xlcan_oracle.py --listen 30 --echo
+
+# combined: send first, then listen in the same run
+sudo python3 test/xlcan_oracle.py --send 100 --listen 5
+```
+
+Options: `--port /dev/ttyUSB0`, `--scode S6` (bitrate code, S6 = 500k,
+table at the top of the script; the DUT side must use the same
+bitrate), `--interval` (send spacing), `--listen SECONDS`,
+`--echo-offset`. The stick stays in the O position after the run
+(proven practice).
+
+## Firmware loading (automatic since v0.1n)
+
+Firmware v0.2 runs RAM-resident: every replug discards it —
+afterwards the **boot code** runs (USB config 1). Since v0.1n the
+driver reloads it by itself: the probe detects config 1, fetches the
+image via `request_firmware()` from `/lib/firmware/cancase-openfw.bin`,
+transfers it over the proven boot-code RAM path (op 0x40,
+password-free, zero flash risk) and starts it. The device serves
+USB config 2, xlcan binds automatically and can0 appears.
+**Replug = no manual step anymore.**
+
+One-time setup:
+
+```
+sudo cp fw/cancase-openfw.bin /lib/firmware/
+#   (image: openfw cancase-openfw v0.2, 51156 B,
+#    md5 75db2d746e6c13990d764153420ef706)
+```
+
+What a replug looks like (fully automatic, watch only):
+
+```
+sudo dmesg -w
+#  xlcan 1-2:1.0: Boot code in config 1: switch to config 2
+#              requested, firmware load follows
+#  xlcan 1-2:2.0: Boot code in config 2: loading openfw
+#  xlcan 1-2:2.0: openfw (51156 B) loaded to RAM and started -
+#              identity bind follows
+#  xlcan 1-2:2.0 can0: CANcase XL netdev (FW ident: openfw ...)
+sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
+```
+
+The load runs entirely in a config-2 session (equivalent to the
+host-side loader, proven in v0.1r): the started firmware serves the
+config-2 endpoints without re-enumeration; binding happens in the
+same probe.
+
+Can be disabled: `modprobe xlcan fw_load=0` (then the old manual path
+via the fwloader applies, see the cancase-openfw repository). If the
+file is missing from /lib/firmware/, the driver logs a clear hint and
+does not bind (fail-closed, no flying blind). The old rule
+"replug = reflash" still holds for the RAM state — only the manual
+step is gone.
+
+## Building and loading
+
+```
+cd xlcan
+make                      # xlcan.ko
+sudo modprobe can         # if not loaded yet
+sudo insmod xlcan.ko
+dmesg | tail              # "CANcase XL netdev (FW ident: openfw ...)"
+ip link show              # can0 is there
+```
+
+Unloading: `sudo rmmod xlcan`.
+
+### Secure Boot: "Key was rejected by service" (the usual Ubuntu case)
+
+With Secure Boot active (check: `mokutil --sb-state`), the kernel
+loads signed modules only. One-time setup (standard Ubuntu way,
+script-supported):
+
+Shortcut WITHOUT reboot: Ubuntu already maintains an enrolled MOK
+(`/var/lib/shim-signed/mok/` — the VirtualBox modules load with it,
+for example). `./sign-module.sh use-ubuntu` links exactly that key
+here; then `sudo make && sudo insmod xlcan.ko` — no enrollment reboot
+needed. The own-MOK path (below) remains the clean long-term
+solution but needs the one-time reboot enrollment.
+
+```
+./sign-module.sh init        # create MOK.priv/MOK.der
+./sign-module.sh enroll      # = sudo mokutil --import MOK.der
+                              # choose a password, REBOOT, in the blue
+                              # MOK menu: Enroll MOK -> Continue -> password
+make                          # the Makefile now signs xlcan.ko automatically
+sudo insmod xlcan.ko
+```
+
+Alternative (faster, but global): disable Secure Boot in the BIOS/UEFI.
+Every `make` re-signs (automatically, as long as MOK.priv/MOK.der sit
+in the package directory). Keep the key files private, NEVER commit
+them. Status: `./sign-module.sh status`.
+
+### DKMS: automatic rebuild on kernel updates (optional, recommended)
+
+DKMS rebuilds xlcan.ko for every new kernel — and Ubuntu DKMS signs
+at build time with the MOK from `/var/lib/shim-signed/mok/`. Since
+your key (step above) is already enrolled, just copy it there — no
+second enrollment reboot:
+
+```
+sudo apt install dkms
+sudo install -D -m 600 MOK.priv MOK.der /var/lib/shim-signed/mok/
+
+sudo cp -a . /usr/src/xlcan-0.1s
+sudo install -D -m 644 fw/cancase-openfw.bin /lib/firmware/
+sudo dkms add -m xlcan/0.1s
+sudo dkms build -m xlcan/0.1s           # signs automatically (MOK present)
+sudo dkms install -m xlcan/0.1s
+
+sudo modprobe xlcan                    # from now on without the insmod path
+```
+
+From then on: kernel update -> DKMS builds and signs xlcan.ko on its
+own, `sudo modprobe xlcan` is enough. The manual path (`make` +
+`insmod`) keeps working in parallel; DKMS is the comfort path for
+continuous operation.
+
+## Testing (staged — KEEP THE ORDER, oracle stick at hand)
+
+### D0 — protocol on the live device, WITHOUT the driver (mandatory gate!)
+
+```
+cd test
+sudo python3 xlcan_probe.py            # identity + diagnostics
+sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
+```
+Green = identity contains `openfw`, ops 0x22/0x20/0x21 answer
+cleanly. Only load the driver once D0 is green. (Before D0, if
+needed: `sudo rmmod xlcan`.)
+
+**Continuous operation without any kernel module** (the same loop the
+driver runs later, just in Python): RX polling + 1-second diagnostics
+cycle with ring-overflow detection, optional periodic TX — ONLY with
+the oracle connected:
+
+```
+# listen for 30 s (oracle stick sends), 10 ms poll:
+sudo python3 xlcan_probe.py --bitrate 500000 --monitor 30
+
+# additionally send a frame every 0.5 s (oracle set to receive!):
+sudo python3 xlcan_probe.py --bitrate 500000 --monitor 30 \
+    --tx 't1234DEADBEEF' --tx-every 0.5
+
+# check behaviour under sustained load (lower poll-ms, watch lost counter):
+sudo python3 xlcan_probe.py --bitrate 500000 --monitor 10 --poll-ms 2
+```
+Output: `RX:` lines per frame, `DIAG:` lines per second
+(rx/tx/busoff/ring/lost), and a final `SUMMARY` with frame rate and
+losses. `lost > 0` means: firmware ring overflowed — on the driver
+that shows up as `rx_dropped` (there, `fast_poll_ms=1` helps).
+Ctrl-C aborts cleanly. The monitor is the best long-run firmware test
+BEFORE the kernel module.
+
+### D1-D5 — driver
+
+```
+# D1: build + load + check the kernel log
+make && sudo insmod xlcan.ko && dmesg | tail -5
+
+# D2: configure and start the interface
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+ip -details -statistics link show can0
+
+# D3: reception (oracle stick sends frames onto the bus)
+candump can0
+
+# D4: transmission (oracle stick set to receive; SILENT bus if no oracle!)
+cansend can0 123#DEADBEEF
+
+# D5: statistics after traffic
+ip -s link show can0
+```
+
+All of it in one go: `./test/xlcan_smoketest.sh` (runs D0-D2 and
+stops before D3/D4, because the oracle check needs line of sight).
+
+## Everyday usage
+
+Regular SocketCAN: `cansend can0 123#DEADBEEF`, `candump can0`,
+Python `python-can` with `SocketcanBus(channel='can0')`, C `sockio`,
+Wireshark with canusb monitoring, etc. Bitrate as usual:
+`sudo ip link set can0 down && sudo ip link set can0 type can
+bitrate 250000 && sudo ip link set can0 up`.
+
+Listen-only: `sudo ip link set can0 down && sudo ip link set can0
+type can bitrate 500000 listen-only on && sudo ip link set can0 up`.
+
+## Module parameters (optional)
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| fast_poll_ms | 2 | worker poll interval under traffic (ms) |
+| idle_poll_ms | 50 | worker poll interval when idle (ms) |
+| diag_interval_ms | 1000 | op-0x46 diagnostics cycle (ms) |
+| fw_load | 1 (on) | boot-code mode (config 1): load openfw automatically |
+
+If rx_dropped grows under sustained load: `fast_poll_ms=1`.
+
+## Troubleshooting
+
+| Symptom | Meaning / remedy |
+|---|---|
+| `dmesg: active USB config 1 != 2 — no bind` | Only with `fw_load=0` or a missing `/lib/firmware/cancase-openfw.bin` (fail-closed, the log says which). Provide the file, replug |
+| `dmesg: identity 'bootcode: ...' — no bind` | Boot code in config 2, but the load failed: post `dmesg` unfiltered from "new USB device" |
+| `config switch to 2 failed: -N` | asynchronous switch refused; unplug + post a dmesg excerpt |
+| `Desync (0x.. instead of 0x90), resync` | transport garbage; the driver drains by itself. If it repeats -> bulk wedge: replug + reload (proven cure), never keep poking blindly |
+| `can0` missing after a reload | `sudo modprobe can; sudo udevadm trigger` or a short replug cycle; `dmesg` shows the bind-gate result |
+| fwloader reports "Resource busy" | xlcan is bound: `sudo rmmod xlcan`, then start the tool |
+| `insmod: Key was rejected by service` | Secure Boot: sign the module (section above / `sign-module.sh`) or disable Secure Boot in the BIOS |
+| Compile errors | Send the kernel version. Tested against Ubuntu 7.0.0-48-generic (kernel 7.0); older 6.x kernels may need small API rollbacks (drop `const` on `do_get_state`, `clock.freq` -> `clock_freq`, add `.ndo_change_mtu = can_change_mtu`) |
+| `ip: RTNETLINK answers: Invalid argument` on `up` | set the bitrate first (`type can bitrate ...`), see D2 |
+
+**Never:** set_configuration by hand, send op 0x66, run the driver and
+the fwloader at the same time. See docs/CONCEPT.md §6 (test discipline).
+
+## Package contents
+
+```
+xlcan/
+├── Makefile          out-of-tree Kbuild, signs automatically if an MOK is present
+├── sign-module.sh    Secure-Boot signing (MOK init/enroll/sign/status)
+├── dkms.conf          DKMS auto-build on kernel updates (README: DKMS)
+├── xlcan.c            driver v0.1s (single channel, polling, in-kernel firmware load, zero firmware changes)
+├── README.md          this file
+├── docs/
+│   ├── CONCEPT.md     architecture, decisions, phases, limits
+│   └── PROTOCOL.md    wire format (proven facts with sources)
+├── fw/
+│   └── cancase-openfw.bin   openfw v0.2 (51156 B,
+│                            md5 75db2d746e6c13990d764153420ef706)
+└── test/
+    ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
+    ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)
+    └── xlcan_smoketest.sh  D0-D2, staged
+```
+
+Version: xlcan v0.1s (2026-12-22, like v0.1r; firmware identity renamed to "openfw cancase-openfw v0.2", identity gate now a prefix strcmp on "openfw cancase-openfw"; firmware image rebuilt from source, md5 75db2d74…) · Author: Eduard Bröcker · License: GPL-2.0
