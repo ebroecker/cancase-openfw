@@ -13,10 +13,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.2";
+    "openfw cancase-openfw v0.3";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.2-selftest";
+    "openfw cancase-openfw v0.3-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */
@@ -35,7 +35,8 @@ static void task_can_rx(void) {
 }
 static void task_can_health(void) {
     can_status_t st; can_get_status(CAN_CH0, &st);
-    if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80))
+    if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80) &&
+        can_busoff_get_policy(CAN_CH0) == CAN_BUSOFF_AUTO)
         can_busoff_recovery(CAN_CH0);          /* policy: AUTO (11.3) */
     usb_backend_slcan.on_status(CAN_CH0, &st);
 }

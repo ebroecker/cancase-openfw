@@ -14,7 +14,9 @@
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
- *                              bit1 open; runs the full proven re-init
+ *                              bit1 busoff-policy (v0.3: 1 = AUTO
+ *                              default, 0 = NOTIFY/host-controlled);
+ *                              runs the full proven re-init
  *   op 0x66 soft reboot     -> WDT off, jump to boot code (no reply)
  */
 #include "cancase/usb_backend.h"
@@ -204,7 +206,7 @@ static void slc_poll(void) {
         usb_transport_send(r, 16u + 1u + (uint32_t)n * 20u);
         return;
     }
-    if (op == 0x22u) {                       /* config: a=bitrate, b=flags */
+    if (op == 0x22u) {                       /* config: a=bitrate, b=flags (bit1 = busoff-policy) */
         uint32_t a = (uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8) |
                      ((uint32_t)cmd[10] << 16) | ((uint32_t)cmd[11] << 24);
         uint32_t b = (uint32_t)cmd[12] | ((uint32_t)cmd[13] << 8) |
@@ -215,7 +217,13 @@ static void slc_poll(void) {
         cfg.acceptance_mask = 0xFFFFFFFFu;
         cfg.listen_only = (b & 1u) != 0u;
         cfg.use_raw_btr = false; cfg.btr0 = cfg.btr1 = 0;
+        /* v0.3 M2: b bit1 = busoff-policy. 1 = AUTO (FW-Default,
+         * abwaertskompatibel), 0 = NOTIFY (Host entscheidet per
+         * restart_ms / restart; Kernel-Treiber fordert 0 an). */
         r[16] = (can_init_channel(CAN_CH0, &cfg) == 0) ? 0u : 1u;
+        can_busoff_set_policy(CAN_CH0,
+                              (b & 2u) ? CAN_BUSOFF_AUTO
+                                       : CAN_BUSOFF_NOTIFY);
         usb_transport_reply_hdr(r, op, 0u, 1u);
         usb_transport_send(r, 17u);
         return;
@@ -303,7 +311,7 @@ static void slc_poll(void) {
     if (op == 0x46u) {
         /* Phase B: read-only status diagnostic. NO SJA/engine access —
          * pure RAM state, safe to call in any state (incl. after init
-         * failure or a wedged channel). Layout, 26 B payload:
+         * failure or a wedged channel). Layout, 28 B payload:
          *  [0]  hal_init rc (int8, clamped; 0 ok, -1 timeout, -2 bad state)
          *  [1]  restore_err from bootinfo (0xFF = n/a)
          *  [2]  can_init_channel rc (int8 clamped; -1000 → 0x7F = not run)
@@ -314,10 +322,11 @@ static void slc_poll(void) {
          *  [19..22] last_tx_rc (s32 LE)
          *  [23] last hal_init rc raw byte (0xFF-marked if not run)
          *  [24] SJA ch0 state mirror of ctx (redundant, sanity)
-         *  [25] selftest build flag (0/1) — for manifest-free identification
+         *  [25] selftest build flag (0/1)
+         *  [26] SJA TXERR  [27] SJA RXERR (v0.3, berr-counter for the host)
          */
         {
-            uint8_t r7[16 + 26];
+            uint8_t r7[16 + 28];   /* v0.3: +2 B TXERR/RXERR */
             can_status_t s;
             uint8_t rh46, rt46, used46;
             can_get_status(CAN_CH0, &s);       /* gated: no SJA read if OFF */
@@ -343,8 +352,10 @@ static void slc_poll(void) {
 #else
             r7[41] = 0u;
 #endif
-            usb_transport_reply_hdr(r7, op, 0u, 26u);
-            usb_transport_send(r7, 16u + 26u);
+            r7[42] = (uint8_t)s.txerr;   /* v0.3 M3: SJA1000 */
+            r7[43] = (uint8_t)s.rxerr;
+            usb_transport_reply_hdr(r7, op, 0u, 28u);
+            usb_transport_send(r7, 16u + 28u);
         }
         return;
     }

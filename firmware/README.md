@@ -2,7 +2,8 @@
 
 Free CAN firmware (RAM-resident) for the CANcase XL: cooperative
 superloop, slcan-style bulk command protocol (ops 0x20/0x21/0x22/
-0x33/0x46), SJA1000 @ 8 MHz, automatic bus-off recovery.
+0x33/0x46), SJA1000 @ 8 MHz, configurable bus-off recovery
+(AUTO or host-controlled NOTIFY).
 
 ## Building
 
@@ -20,17 +21,24 @@ kernel driver):
 
 | Property | Value |
 |---|---|
-| Size | 51156 B |
-| md5 | `75db2d746e6c13990d764153420ef706` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.2` |
-| ELF | text 51080 / data 76 / bss 744 |
-| Reproducible | yes — a clean build produced the identical md5 (2026-12-22) |
+| Size | 51340 B |
+| md5 | `c4d60492283edf2a3fb060497cbec36d` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.3` |
+| ELF | text 51264 / data 76 / bss 744 |
+| Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
 default variant WITHOUT ep0_probe/op-0x53 diagnostics and with the
 selftest identity branch — that is NOT the tested release image.
 The stale-object trap is documented in a Makefile comment
 (`probe-build` forces a clean build for exactly that reason).
+
+Firmware v0.3 adds the op-0x22 flags bit-1 bus-off policy
+(`1` = AUTO, `0` = NOTIFY/host-controlled) and extends the op-0x46
+payload from 26 to 28 bytes: `[26]` is SJA1000 TXERR and `[27]` is
+RXERR. The image above has passed the host tests and `probe-build`;
+hardware validation is intentionally not part of this software-only
+update.
 
 ## Deploying
 

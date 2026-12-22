@@ -32,6 +32,16 @@
  *
  * v0.1 (2026-12-21): ein KAN_CH0-Netdev, Poll-Betrieb ueber einen
  * Kthread, null Firmware-Aenderung.
+ *
+ * v0.2 (2026-12-22): Bus-Off-Recovery + State/Berr-Reporting (M2+M3).
+ *   - Bus-Off-Delta fuehrt jetzt can_bus_off() aus: netdev geht auf
+ *     BUS_OFF, TX-Queue stoppt, restart_ms/restart (Netlink) greifen.
+ *   - op 0x22 Flags-Bit 1 = Bus-Off-Policy (FW >= v0.3): 0 = NOTIFY
+ *     (Host entscheidet), 1 = AUTO (FW-Default). Treiber fordert NOTIFY
+ *     an; alte FW ignoriert das Bit (bleibt AUTO).
+ *   - do_get_berr_counter (SJA1000 TXERR/RXERR, FW >= v0.3 via 0x46
+ *     Nutzdaten [26]/[27], Laengen-Gate) + Zaehler-basiertes
+ *     do_get_state (96/127-Schwellen der CAN-Spec).
  */
 
 #include <linux/module.h>
@@ -57,7 +67,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.1s");
+MODULE_VERSION("0.2");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -101,6 +111,11 @@ MODULE_VERSION("0.1s");
 #define XLCAN_REC_LEN			20	/* RX-Record (FW rxq)		*/
 #define XLCAN_RXQ_SLOTS			16	/* FW-Ring (ueberschreibt alt)	*/
 #define XLCAN_DIAG_LEN			26	/* op-0x46-Nutzdaten		*/
+/* FW >= v0.3 haengt TXERR/RXERR an (Nutzdaten 28 B): [26]=txerr [27]=rxerr.
+ * Der Treiber gated auf die Antwortlaenge, alte FW bleibt kompatibel. */
+#define XLCAN_DIAG_LEN_V3		28
+#define XLCAN_DIAG_TXERR		26
+#define XLCAN_DIAG_RXERR		27
 
 /* op 0x46-Nutzdaten-Layout (slcan_example.c, buchstabil) */
 #define XLCAN_DIAG_STATE		3
@@ -649,8 +664,12 @@ static int xlcan_fw_ident(struct xlcan_priv *priv, char *str, int cap)
 	return 0;
 }
 
-/* op 0x22: Bitrate + Listen-Only. Die FW laeuft dabei den VOLLSTAENDIGEN
- * bewaehrten Re-Init (can_init_channel), ist also idempotent. */
+/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy. Die FW laeuft dabei den
+ * VOLLSTAENDIGEN bewaehrten Re-Init (can_init_channel), ist also idempotent.
+ * Flags: Bit 0 = listen-only, Bit 1 = Bus-Off-Policy (FW >= v0.3):
+ *   0 = NOTIFY (Host entscheidet, restart_ms/restart), 1 = AUTO (FW-Default).
+ * Wir fordern IMMER NOTIFY an; alte FW (v0.2) ignoriert das Bit und bleibt
+ * bei AUTO (FW heilt selbst, State-Meldung bleibt informativ). */
 static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate,
 			   bool listen_only)
 {
@@ -852,9 +871,24 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 			cf->can_id |= CAN_ERR_BUSOFF;
 			netif_rx(skb);
 		}
-		dev_warn(&priv->intf->dev,
-			 "CAN Bus-Off #%u (FW-Auto-Recovery aktiv)\n",
-			 busoff);
+		/* v0.2: Netdev in den BUS_OFF-Zustand ueberfuehren (Kern
+		 * stoppt die TX-Queue; mit gesetztem restart_ms plant der
+		 * Kern den Auto-Restart, sonst erfolgt er per
+		 * "ip link set can0 type can restart"). do_set_mode(CAN_
+		 * MODE_START) macht den bewaehrten vollen 0x22-Re-Init.
+		 * Mit FW >= v0.3 (NOTIFY-Policy) heilt die FW NICHT mehr
+		 * selbst, der Host ist der einzige Treiber des Recoverys;
+		 * alte FW heilt vorher (State-Meldung dann konservativ). */
+		if (netif_running(priv->netdev) &&
+		    priv->can.state != CAN_STATE_BUS_OFF) {
+			dev_warn(&priv->intf->dev,
+				 "CAN Bus-Off (#%u) - Interface BUS_OFF, restart_ms=%d\n",
+				 busoff, priv->can.restart_ms);
+			can_bus_off(priv->netdev);
+		} else {
+			dev_warn_ratelimited(&priv->intf->dev,
+					     "CAN Bus-Off #%u\n", busoff);
+		}
 	}
 	/* last_tx_rc: -1000 ist der FW-Sentinel "noch kein TX" (kein
 	 * Fehler). Echte negative Ergebnisse je Wert nur EINMAL zaehlen
@@ -1073,8 +1107,8 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 	case CAN_MODE_STOP:
 		/* v0.1-Grenze (dokumentiert): Stop wirkt NUR host-seitig.
 		 * op 0x22 kennt kein "zu" - der CAN-Controller bleibt
-		 * on-bus. FW-Erweiterung (0x22-Flags Bit 1 "open", in
-		 * der FW v0.2 unbenutzt) ist fuer Phase 2 vorgesehen. */
+		 * on-bus. Flags Bit 1 steuert seit FW v0.3 die Bus-Off-
+		 * Policy, nicht den Stop. */
 		netif_stop_queue(ndev);
 		break;
 	default:
@@ -1103,25 +1137,76 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	return ret;
 }
 
+/* op 0x46 lesen und die fuer State/Berr relevanten Nutzdaten zurueckgeben.
+ * Rueckgabe: 0 = Antwort brauchbar, sonst -EIO/-ETIMEDOUT. txerr/rxerr nur
+ * bei FW >= v0.3 gefuellt (Antwortlaengen-Gate), sonst 0/0. */
+static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
+			    u8 *txerr, u8 *rxerr)
+{
+	u8 *reply = priv->reply_buf;
+	int len;
+
+	*txerr = 0;
+	*rxerr = 0;
+	*fw_state = 0;
+	mutex_lock(&priv->cmd_lock);
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply,
+			 XLCAN_REPLY_CAP);
+	mutex_unlock(&priv->cmd_lock);
+	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
+		return len < 0 ? len : -EIO;
+	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
+	if (len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V3) {
+		*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
+		*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
+	}
+	return 0;
+}
+
+/* IFLA_CAN_BERR_COUNTER: SJA1000 TXERR/RXERR, 0..255. Basis fuer
+ * "ip -details" (ERROR-ACTIVE/-WARNING/-PASSIVE, BUS_OFF). */
+static int xlcan_do_get_berr_counter(const struct net_device *ndev,
+				     struct can_berr_counter *bec)
+{
+	struct xlcan_priv *priv = netdev_priv(ndev);
+	u8 fw_state, txerr, rxerr;
+	int ret;
+
+	if (!priv->channel_up) {
+		bec->txerr = 0;
+		bec->rxerr = 0;
+		return 0;
+	}
+	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
+	if (ret)
+		return ret;
+	bec->txerr = txerr;
+	bec->rxerr = rxerr;
+	return 0;
+}
+
 static int xlcan_do_get_state(const struct net_device *ndev,
 			      enum can_state *state)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
-	u8 *reply = priv->reply_buf;
-	u8 fw_state = 0;
-	int len;
+	u8 fw_state, txerr, rxerr;
+	int ret;
 
 	*state = CAN_STATE_ERROR_ACTIVE;
 	if (!priv->channel_up)
 		return 0;
-	mutex_lock(&priv->cmd_lock);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply, XLCAN_REPLY_CAP);
-	mutex_unlock(&priv->cmd_lock);
-	if (len >= XLCAN_REPLY_HDR + 4)
-		fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
-	/* Nur informativ: unbekannte FW-Zustaende konservativ melden. */
-	if (fw_state != XLCAN_FW_STATE_OPERATIONAL &&
-	    fw_state != 0)
+	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
+	if (ret)
+		return 0;   /* informativ: konservativ ERROR_ACTIVE melden */
+
+	/* SJA1000-Zaehler-Semantik (CAN-Spec): <96 ACTIVE, 96..127 WARNING,
+	 * >=128 PASSIVE. Bus-Off selbst meldet der Diag-Delta-Pfad per
+	 * can_bus_off(). */
+	if (txerr > 127 || rxerr > 127)
+		*state = CAN_STATE_ERROR_PASSIVE;
+	else if (txerr > 95 || rxerr > 95)
+		*state = CAN_STATE_ERROR_WARNING;
+	else if (fw_state != XLCAN_FW_STATE_OPERATIONAL && fw_state != 0)
 		*state = CAN_STATE_ERROR_WARNING;
 	return 0;
 }
@@ -1299,6 +1384,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	priv->can.do_set_bittiming = xlcan_do_set_bittiming;
 	priv->can.do_set_mode = xlcan_do_set_mode;
 	priv->can.do_get_state = xlcan_do_get_state;
+	priv->can.do_get_berr_counter = xlcan_do_get_berr_counter;
 	priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY;
 	/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
 	 * geworden (gruppiertes struct can_clock). */

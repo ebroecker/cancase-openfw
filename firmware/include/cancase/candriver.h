@@ -81,6 +81,7 @@ int  can_busoff_recovery(can_channel_t ch);  /* 11.3 mirror: e6-off, re-init,
 /* policy: automatic recovery with backoff, or notify host only */
 typedef enum { CAN_BUSOFF_AUTO, CAN_BUSOFF_NOTIFY } can_busoff_policy_t;
 void can_busoff_set_policy(can_channel_t ch, can_busoff_policy_t p);
+can_busoff_policy_t can_busoff_get_policy(can_channel_t ch);
 
 /* optional IRQ RX (AIC 16/17); polling remains the proven default */
 typedef void (*can_rx_cb_t)(can_channel_t ch, can_frame_t *f);

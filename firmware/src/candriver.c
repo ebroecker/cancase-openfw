@@ -425,6 +425,8 @@ int can_busoff_recovery(can_channel_t ch)
     return 0;
 }
 
+can_busoff_policy_t can_busoff_get_policy(can_channel_t ch) { return ctx[ch].busoff_policy; }
+
 void can_busoff_set_policy(can_channel_t ch, can_busoff_policy_t p) {
     ctx[ch].busoff_policy = p;
 }
