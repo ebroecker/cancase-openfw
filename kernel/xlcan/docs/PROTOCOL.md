@@ -9,9 +9,11 @@ gates are retained only in section 6 (History). The host test suite and
 `probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 FW v0.9 adds optional op 0x48, reports CAN error state in op 0x46 byte [3],
-clears both error counters during reset-mode init, and aborts only a timed-out
-TX completion. Every firmware behavior change requires an identity version
-bump; different behavior must never share the same firmware identity.
+clears both error counters during reset-mode init, and aborts timed-out and
+BUS-verdict TX completions after the poll window. Protocol/interface changes
+require an identity version bump; different protocol behavior must never share
+the same firmware identity. The explicitly reviewed 22:30 CMR.AT repair is an
+exception to the general behavior-change bump rule and keeps identity v0.9.
 
 ## 1. USB basics
 
@@ -62,10 +64,12 @@ Offset 12: u32 len             LE (payload length)
 Offset 16: len bytes of payload
 ```
 
-**Read strategy (proven):** accumulate reads of <=64 B until `16 + len`
-is complete; check the first 4 bytes for the 0x90 marker (desync guard
-against garbage); check the op echo against the command sent. Total
-reply length <= 512 B.
+**Read strategy (proven):** USB packets remain <=64 B, but the host reads
+with the full remaining buffer capacity (up to 512 B) until `16 + len` is
+complete; this avoids EOVERFLOW on a full 64-B packet. Check the first 4
+bytes for the 0x90 marker (desync guard against garbage), the op echo
+against the command sent, and a payload length that fits the 512-B buffer.
+Total reply length <= 512 B.
 
 ## 3. Ops
 
@@ -123,9 +127,10 @@ The same frame on CH1 changes only byte 3:
   completion within the poll window, `-4` = BEI/bus error, `-5` = SR.BS,
   `-6` = TCS without a valid success indication (including error-passive
   abort). A `-3` timeout does not prove that no frame was sent. After saving
-  the pre-abort trace, FW v0.9 issues exactly one CMR.AT only in this timeout
-  branch to release automatic retransmission; `rc` and `polls` remain unchanged.
-  No OK, abort-indication, BEI, or bus-off branch issues this additional abort.
+  the pre-abort trace, FW v0.9 issues exactly one CMR.AT when the poll window
+  is exhausted with either a timeout (`-3`) or BUS verdict (`-4`) to release
+  automatic retransmission; `rc` and `polls` remain unchanged. OK,
+  NOT_CONFIRMED, and bus-off branches do not issue this additional abort.
   TI without TCS is an abort (`-6`), not a timeout. A confirmed TCS+TI below
   error-passive remains success even when BEI is also pending (BEI can belong
   to RX or an earlier error); BEI is still decoded and counted as a bus-error

@@ -194,9 +194,23 @@ static void test_tx_completion(void)
     CHECK(trace.valid == 1 && trace.rc == CAN_TX_ERR_BUS);
     CHECK(trace.ir == 0x20 && trace.ecc == 0xA5);
     CHECK(trace.tec_before == 3 && trace.tec_after == 11);
-    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein AT bei BEI */
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein AT bei BEI+TCS */
     can_get_status(CAN_CH0, &status);
     CHECK(status.bus_error_count == 1); /* kein Doppelzaehlen durch IR */
+
+    /* BUS-Verdict ohne TCS nach zehn Polls: Die Sendung haengt noch im
+     * Retry, daher muss genau dieser Fall die TXB mit CMR_AT freigeben. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS, TCS nie gesetzt */
+    host_sja_regs[0][TEST_SJA_IR] = 0xA4; /* EWI | BEI | DOI */
+    host_sja_regs[0][TEST_SJA_TXERR] = 128;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_BUS);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.rc == CAN_TX_ERR_BUS && trace.polls == 10);
+    CHECK((trace.sr & 0x08u) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x02); /* AT bei BUS ohne TCS */
 
     /* Ein parallel pending BEI vetoed ein bestaedigtes TCS+TI nicht; der
      * Fehler wird trotzdem als Bus-Error-Ereignis gezaehlt. */

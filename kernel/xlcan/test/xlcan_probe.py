@@ -31,7 +31,7 @@ VID, PID = 0x1248, 0x1001
 EP_OUT, EP_IN = 0x01, 0x81
 CFG_REQUIRED = 2
 REPLY_CAP = 512
-CHUNK = 64
+DRAIN_MAX_READS = 8
 IO_TIMEOUT_MS = 200
 REPLY_BUDGET_S = 2.0
 
@@ -68,18 +68,57 @@ def attach():
     return dev
 
 
-def send_op(dev, op, payload=b""):
+def _is_timeout(error):
+    text = str(error).lower()
+    return "timed out" in text or "timeout" in text
+
+
+def _is_overflow(error):
+    text = str(error).lower()
+    return (getattr(error, "errno", None) == 75 or
+            getattr(error, "backend_error_code", None) == 75 or
+            "overflow" in text or "errno 75" in text)
+
+
+def _drain_in(dev):
+    """EP_IN begrenzt mit 512-B-Reads leeren; True nur bei sauberem Timeout."""
+    for _ in range(DRAIN_MAX_READS):
+        try:
+            dev.read(EP_IN, REPLY_CAP, IO_TIMEOUT_MS)
+        except usb.core.USBError as e:
+            if _is_timeout(e):
+                return True
+            if _is_overflow(e):
+                return False
+            raise
+    return False
+
+
+def _retryable_op(op):
+    """Nur seiteneffektfreie Ops wiederholen: 0x21 verbraucht RX-Records,
+    0x46 liest clear-on-read IR, 0x22/0x23 haben ebenso externe Effekte."""
+    return op in (0x33, 0x48)
+
+
+def _send_op_once(dev, op, payload):
     """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
-    Antwort in <=64-B-Chunks akkumulieren, 0x90-Marker + op-Echo pruefen."""
+    Antwort akkumulieren, 0x90-Marker + op-Echo pruefen."""
     cmd = struct.pack("<HHI", op, 0, len(payload)) + payload
     dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
     buf = b""
     deadline = time.monotonic() + REPLY_BUDGET_S
     while time.monotonic() < deadline:
+        if len(buf) >= REPLY_CAP:
+            log("WARN: Antwortpuffer voll (%d B)" % len(buf))
+            return None
         try:
-            chunk = bytes(dev.read(EP_IN, CHUNK, IO_TIMEOUT_MS))
+            # Niemals exakt 64 B lesen: bei vollem Paket droht EOVERFLOW.
+            # Der volle Restbudget-Read darf mehrere Pakete zusammenfassen
+            # und endet sauber am Short-Packet (Treiber-v0.1l-Analogie).
+            chunk = bytes(dev.read(EP_IN, REPLY_CAP - len(buf),
+                                   IO_TIMEOUT_MS))
         except usb.core.USBError as e:
-            if "timed out" in str(e) or "timeout" in str(e).lower():
+            if _is_timeout(e):
                 break
             raise
         buf += chunk
@@ -90,11 +129,44 @@ def send_op(dev, op, payload=b""):
                 log("WARN: Op-Mismatch (0x%04X statt 0x%04X) — Desync?" %
                     (rop, op))
                 return None
+            if rlen > REPLY_CAP - 16:
+                log("WARN: ungueltige Reply-Laenge %u" % rlen)
+                return None
             if len(buf) >= 16 + rlen:
                 return buf
     if len(buf) >= 16:
         log("WARN: Antwort unvollstaendig (%d B)" % len(buf))
-        return buf
+    return None
+
+
+def send_op(dev, op, payload=b""):
+    """Seiteneffektfreie Ops mit genau einem Retry nach sauberem Drain."""
+    if getattr(dev, "_xlcan_desync", False):
+        log("WARN: Transport desynchronisiert — Drain vor neuem Kommando")
+        if not _drain_in(dev):
+            return None
+        dev._xlcan_desync = False
+
+    for attempt in range(2):
+        try:
+            return _send_op_once(dev, op, payload)
+        except usb.core.USBError as e:
+            if not _is_overflow(e):
+                raise
+            if attempt == 1:
+                log("WARN: EOVERFLOW auch nach dem einmaligen Retry")
+                if not _drain_in(dev):
+                    dev._xlcan_desync = True
+                return None
+            log("WARN: EOVERFLOW — EP_IN drainen")
+            if not _drain_in(dev):
+                dev._xlcan_desync = True
+                log("WARN: Drain nicht sauber abgeschlossen — kein Retry")
+                return None
+            if not _retryable_op(op):
+                log("WARN: Op 0x%02X nicht idempotent — kein Kommando-Retry" % op)
+                return None
+            log("WARN: genau ein Retry fuer seiteneffektfreien Op 0x%02X" % op)
     return None
 
 

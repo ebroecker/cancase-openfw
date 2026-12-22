@@ -514,11 +514,13 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         trace.polls = polls;
         trace.valid = 1u;
         can_tx_trace_copy(&ctx[ch].tx_trace, &trace);
-        if (rc == CAN_TX_ERR_COMPLETION_TIMEOUT &&
+        if ((rc == CAN_TX_ERR_COMPLETION_TIMEOUT ||
+             rc == CAN_TX_ERR_BUS) &&
             polls == CAN_TX_COMPLETION_POLLS) {
-            /* Nur nach abgelaufenem Completion-Fenster den Auto-Retry
-             * einmal abbrechen, damit die naechste TX wieder TBS bekommt.
-             * Der Trace oben bleibt bewusst der Stand VOR diesem Abort. */
+            /* TIMEOUT und BUS bei nie gesetztem TCS bedeuten jeweils,
+             * dass die Sendung noch im Auto-Retry haengt (BEI kommt vom
+             * Fehlerframe). Der einmalige Abort gibt die TXB fuer die
+             * naechste TX frei. Der Trace bleibt der Stand VOR dem Abort. */
             SJA_WRITE(ch, SJA_CMR, CMR_AT);
         }
         return rc;

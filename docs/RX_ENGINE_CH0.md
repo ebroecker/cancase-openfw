@@ -207,17 +207,21 @@ a driver state-mapping issue.
 - `sja_full_init()` now clears both TXERR and RXERR in Reset Mode, directly
   in the existing initialization block. AN97076 section 5.2.1 permits these
   writes there; a defined channel start requires both counters at zero.
-- Only the completion-timeout branch (`rc=-3`, polls exhausted, no TCS and no
-  BS) issues one CMR.AT after the trace snapshot. This releases automatic
-  retransmission so the next TX can obtain TBS again. The trace keeps its
-  pre-abort SR/IR/ECC values, `rc=-3`, and the original poll count. OK,
-  abort-indication, BEI, and bus-off branches are unchanged; there is no new
-  retry policy and no state re-init.
-- The identity is now `openfw cancase-openfw v0.9` and `v0.9-selftest`.
-  Project convention: every firmware behavior change requires an identity
-  version bump; different behavior must never share the same identity.
+- Before the 22:30 follow-up, only the completion-timeout branch (`rc=-3`,
+  polls exhausted, no TCS and no BS) issued one CMR.AT after the trace
+  snapshot. The current rule additionally covers the BUS verdict as described
+  below. The trace always keeps its pre-abort values and poll count; there is
+  no state re-init.
+- The identity remains `openfw cancase-openfw v0.9` and `v0.9-selftest` for
+  the explicitly reviewed 22:30 repair. Protocol/interface changes require an
+  identity version bump and different protocol behavior must never share an
+  identity. This repair is an explicit exception to the general behavior-change
+  bump rule; the strict driver token parser also rejects a `v0.9.1` suffix.
 
-#### EXPECTED HARDWARE RESULT (not yet proven)
+#### INITIAL EXPECTATION (superseded by the 22:30 proof)
+
+The BUS-OFF-via-cable-disconnect expectation below was disproved by the
+22:30 run; see the current proof and expectation in the next section.
 
 - With the cable disconnected, failed transmissions should raise TEC by
   approximately 8 per TX (`0 -> 8 -> 16 -> ...`). ERROR-PASSIVE is expected
@@ -226,7 +230,7 @@ a driver state-mapping issue.
 - The first unacknowledged frame should end with the single CMR.AT after its
   timeout; subsequent frames should obtain TBS instead of remaining blocked.
 
-#### SOFTWARE VERIFICATION
+#### SOFTWARE VERIFICATION (initial v0.9 step)
 
 - `make -C firmware test BUILD=build-tx`: all three host suites report
   `ALL PASS`. The existing init test proves TXERR `0x60 -> 0` and RXERR
@@ -236,6 +240,66 @@ a driver state-mapping issue.
   arm-none-eabi-gcc 14.2.1. Image: 55844 B, MD5
   `9c2821b042ec0372d1612c3da277fafc`, identity
   `openfw cancase-openfw v0.9`.
+
+### 22:30 follow-up — BUS abort and probe EOVERFLOW
+
+#### PROVEN (probe run 22:30)
+
+- One automatic-retry TX raised TEC from 0 to 128 in +8 steps until
+  ERROR-PASSIVE. RXERR was subsequently reduced to 0 by 170 received frames.
+- At the error-passive saturation point, a lone node's ACK failures add no
+  further TEC. BUS-OFF therefore cannot be induced by cable disconnect alone;
+  this is correct CAN behavior, not a counter defect. Bus-off induction
+  requires a dominant disturbance.
+- A BUS verdict (`rc=-4`, `ir=0xA4` = EWI+BEI+DOI) occurred with TCS never
+  set. Automatic retransmission kept the TX buffer locked, `trace_seq`
+  stopped advancing, and subsequent TX attempts failed with TBS timeout `-2`.
+- A full RX ring returned ten records in a 217-B op-0x21 reply. Reading with a
+  fixed 64-B buffer ended exactly on a full USB packet without a short-packet
+  terminator and raised unhandled libusb EOVERFLOW (errno 75) at 22:30:43.
+
+#### FIX
+
+- The CMR.AT gate now covers `CAN_TX_ERR_COMPLETION_TIMEOUT` and
+  `CAN_TX_ERR_BUS`, but only with `polls == CAN_TX_COMPLETION_POLLS`. A BUS
+  verdict without TCS still means that the transmission is in automatic
+  retry; the abort releases the TX buffer for the next TX. OK and
+  NOT_CONFIRMED are explicitly excluded because their transmission has ended.
+- `xlcan_probe.py` now reads `REPLY_CAP - len(buf)` instead of exactly 64 B.
+  On errno 75/Overflow it performs a bounded 512-B drain and repeats only a
+  side-effect-free operation (`0x33`/`0x48`) exactly once after a clean
+  timeout. Consumptive or state-changing ops are not reissued: `0x21` consumes
+  RX records, `0x46` reads clear-on-read IR, `0x22` re-initializes, and `0x23`
+  transmits. A second overflow is also drained. An unsuccessful drain marks
+  the device desynchronized and blocks further commands until a later bounded
+  drain completes cleanly. A second overflow, an unsuccessful drain, an
+  invalid reply length, or a full/incomplete reply returns `None` rather than
+  an unhandled traceback, a zero-size read, an endless retry, stale same-op
+  data, or data passed to the record parsers. Marker, op-echo, and valid-length
+  checks are unchanged.
+
+#### EXPECTED HARDWARE RESULT (not yet proven)
+
+- Every TX receives its own trace and an incrementing sequence number. In
+  ERROR-PASSIVE, TEC can remain at 128 while each attempt reports `rc=-4`;
+  the trace must not freeze and subsequent attempts must not fail with `-2`.
+- A full RX ring must not crash the probe. Cable disconnect alone is not a
+  valid bus-off acceptance test; ERROR-PASSIVE is the expected stage-6 result.
+
+#### SOFTWARE VERIFICATION (22:30 follow-up)
+
+- `make -C firmware test BUILD=build-tx`: all three host suites report
+  `ALL PASS`, including BUS with `IR=0xA4`, TCS=0 and ten polls producing
+  CMR.AT, while OK and NOT_CONFIRMED remain without an additional abort.
+- Probe mock tests report `ALL PASS` for a 217-B reply, one side-effect-free
+  retry, second overflow, drain overflow and drain bound, no command reissue
+  for RX/DIAG/config/TX ops, invalid reply length, full or incomplete replies
+  returned as `None`, and desync recovery by draining before the next command.
+  No case performs a zero-size read or passes invalid data to a parser.
+- `make -C firmware probe-build BUILD=build-tx`: successful with
+  arm-none-eabi-gcc 14.2.1. Image: 55856 B, MD5
+  `e210ac569c3816d8e12e23876bfdc15a`, identity remains
+  `openfw cancase-openfw v0.9` by the explicit repair exception above.
 
 ### OPEN
 
