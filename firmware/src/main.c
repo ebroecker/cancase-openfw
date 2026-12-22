@@ -13,10 +13,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.6";
+    "openfw cancase-openfw v0.7";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.6-selftest";
+    "openfw cancase-openfw v0.7-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */
@@ -28,17 +28,30 @@ typedef struct {
     uint16_t    elapsed;
 } task_t;
 
-static can_frame_t g_rx;
+static can_frame_t g_rx[2];
 static void task_can_rx(void) {
-    while (can_poll_frame(CAN_CH0, &g_rx))
-        usb_backend_slcan.on_rx(CAN_CH0, &g_rx);
+    /* can_poll_frame() ist fuer OFF-Kanaele bereits ohne SJA-Zugriff
+     * gesperrt. CH1 wird somit erst nach Host-0x22(ch=1) aktiv. */
+    for (unsigned ch = 0; ch < 2; ch++) {
+        while (can_poll_frame((can_channel_t)ch, &g_rx[ch]))
+            usb_backend_slcan.on_rx((can_channel_t)ch, &g_rx[ch]);
+    }
 }
 static void task_can_health(void) {
-    can_status_t st; can_get_status(CAN_CH0, &st);
-    if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80) &&
-        can_busoff_get_policy(CAN_CH0) == CAN_BUSOFF_AUTO)
-        can_busoff_recovery(CAN_CH0);          /* policy: AUTO (11.3) */
-    usb_backend_slcan.on_status(CAN_CH0, &st);
+    for (unsigned ch = 0; ch < 2; ch++) {
+        can_status_t st;
+
+        /* Erst RAM pruefen: fuer nie initialisierte Kanaele darf weder
+         * Health noch Bus-Off-Policy einen Hardware-Zugriff ausloesen. */
+        can_get_status_ram((can_channel_t)ch, &st);
+        if (st.state == CAN_ST_OFF)
+            continue;
+        can_get_status((can_channel_t)ch, &st);
+        if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80) &&
+            can_busoff_get_policy((can_channel_t)ch) == CAN_BUSOFF_AUTO)
+            can_busoff_recovery((can_channel_t)ch); /* AUTO (11.3) */
+        usb_backend_slcan.on_status((can_channel_t)ch, &st);
+    }
 }
 static void task_usb(void) { usb_backend_slcan.poll(); }
 

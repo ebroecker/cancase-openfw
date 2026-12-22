@@ -85,7 +85,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.6");
+MODULE_VERSION("0.7");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -181,22 +181,25 @@ MODULE_PARM_DESC(idle_poll_ms, "Worker-Pollintervall im Leerlauf (ms)");
 module_param(diag_interval_ms, uint, 0644);
 MODULE_PARM_DESC(diag_interval_ms, "0x46-Diagnosezyklus (ms)");
 
-struct xlcan_priv {
-	struct can_priv		can;		/* MUSS first: netdev_priv	*/
+struct xlcan_priv;
+
+/* Eine USB-Instanz fuer beide Kanaele: ein Bulk-Endpunktsatz, ein Lock,
+ * ein Worker und genau zwei preallocated RX-URBs. */
+struct xlcan_usb {
 	struct usb_device	*udev;
 	struct usb_interface	*intf;
-	struct net_device	*netdev;
-
-	struct mutex		cmd_lock;	/* serialisiert alle Ops	*/
+	struct mutex		cmd_lock;
+	/* Schuetzt worker/disconnecting gegen Netdev-Ops und Disconnect. */
+	struct mutex		worker_lock;
+	bool			disconnecting;
 
 	/* DMA-sichere Transferpuffer: usb_bulk_msg verbietet Stack-Puffer
 	 * (Kernel 7.0: "transfer buffer is on stack" WARN + -EAGAIN). Die
-	 * priv-Struktur liegt im Heap (alloc_candev), alle Nutzungen laufen
-	 * unter cmd_lock. */
+	 * usb-Struktur liegt im Heap (kzalloc), alle Nutzungen laufen unter
+	 * cmd_lock. */
 	u8			cmd_buf[XLCAN_CMD_HDR + XLCAN_TX_LINE_MAX];
 	u8			reply_buf[XLCAN_REPLY_CAP];
 	u8			drain_buf[XLCAN_CHUNK];
-	struct sk_buff_head	txq;
 	struct task_struct	*worker;
 
 	/* Nur 0x21: zwei wiederverwendbare URBs. Die Puffer bleiben in
@@ -208,9 +211,26 @@ struct xlcan_priv {
 	int			rx_urb_error;
 	u32			rx_urb_submitted;
 	u32			rx_urb_timeouts;
+	u32			rx_foreign_ch;
 
 	/* Transport-Resync (m-Wedge-Gedaechtnis: erst drainen, dann neu) */
 	bool			need_drain;
+	bool			fw_supports_v05;
+	bool			fw_supports_v06;
+	bool			fw_supports_v07;
+
+	struct xlcan_priv	*channels[2];
+	unsigned int		num_channels;
+};
+
+/* Pro Netdev nur kanalbezogener Zustand. can MUSS first bleiben, damit
+ * netdev_priv() weiterhin auf xlcan_priv zeigt. */
+struct xlcan_priv {
+	struct can_priv		can;		/* MUSS first: netdev_priv	*/
+	struct xlcan_usb	*usb;
+	struct net_device	*netdev;
+	u8			ch;
+	struct sk_buff_head	txq;
 
 	/* FW-Zaehler-Spiegel (Delta-basiert, siehe xlcan_diag_apply) */
 	u32			fw_tx, fw_rx, fw_busoff;
@@ -226,9 +246,8 @@ struct xlcan_priv {
 
 	u32			cur_bitrate;
 	bool			channel_up;	/* op 0x22 gelaufen		*/
-	bool			fw_supports_v05;	/* Ident >= 0.5		*/
-	bool			fw_supports_v06;	/* Ident >= 0.6		*/
 };
+
 
 /* ---- Protokoll-Primitiven ---------------------------------------------- */
 
@@ -239,15 +258,15 @@ static int xlcan_cmd_send(struct xlcan_priv *priv, u16 op,
 
 	if (plen > XLCAN_TX_LINE_MAX)
 		return -EMSGSIZE;
-	put_unaligned_le16(op, &priv->cmd_buf[0]);
-	put_unaligned_le16(0, &priv->cmd_buf[2]);
-	put_unaligned_le32((u32)plen, &priv->cmd_buf[4]);
+	put_unaligned_le16(op, &priv->usb->cmd_buf[0]);
+	put_unaligned_le16(0, &priv->usb->cmd_buf[2]);
+	put_unaligned_le32((u32)plen, &priv->usb->cmd_buf[4]);
 	if (plen)
-		memcpy(&priv->cmd_buf[XLCAN_CMD_HDR], payload, plen);
+		memcpy(&priv->usb->cmd_buf[XLCAN_CMD_HDR], payload, plen);
 
-	ret = usb_bulk_msg(priv->udev,
-			   usb_sndbulkpipe(priv->udev, XLCAN_EP_OUT),
-			   priv->cmd_buf, XLCAN_CMD_HDR + plen, &actual,
+	ret = usb_bulk_msg(priv->usb->udev,
+			   usb_sndbulkpipe(priv->usb->udev, XLCAN_EP_OUT),
+			   priv->usb->cmd_buf, XLCAN_CMD_HDR + plen, &actual,
 			   XLCAN_IO_TIMEOUT_MS);
 	if (ret)
 		return ret;
@@ -276,16 +295,16 @@ static int xlcan_reply_recv(struct xlcan_priv *priv, u16 op,
 	while (time_before(jiffies, deadline)) {
 		int actual = 0;
 
-		ret = usb_bulk_msg(priv->udev,
-				   usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
+		ret = usb_bulk_msg(priv->usb->udev,
+				   usb_rcvbulkpipe(priv->usb->udev, XLCAN_EP_IN),
 				   buf + got,
 				   cap - got,
 				   &actual, tmo_ms);
 		if (ret == -ETIMEDOUT)
 			break;			/* nichts mehr da		*/
 		if (ret == -EPIPE) {
-			usb_clear_halt(priv->udev,
-				       usb_rcvbulkpipe(priv->udev,
+			usb_clear_halt(priv->usb->udev,
+				       usb_rcvbulkpipe(priv->usb->udev,
 						       XLCAN_EP_IN));
 			continue;
 		}
@@ -296,17 +315,17 @@ static int xlcan_reply_recv(struct xlcan_priv *priv, u16 op,
 			u32 len;
 
 			if (buf[0] != XLCAN_REPLY_MAGIC) {
-				dev_err_ratelimited(&priv->intf->dev,
+				dev_err_ratelimited(&priv->usb->intf->dev,
 					"Desync (0x%02X statt 0x90), Resync\n",
 					buf[0]);
-				priv->need_drain = true;
+				priv->usb->need_drain = true;
 				return -EIO;
 			}
 			if (get_unaligned_le16(&buf[4]) != op) {
-				dev_err_ratelimited(&priv->intf->dev,
+				dev_err_ratelimited(&priv->usb->intf->dev,
 					"Op-Mismatch (0x%04X statt 0x%04X)\n",
 					get_unaligned_le16(&buf[4]), op);
-				priv->need_drain = true;
+				priv->usb->need_drain = true;
 				return -EIO;
 			}
 			len = get_unaligned_le32(&buf[12]);
@@ -328,23 +347,23 @@ static void xlcan_drain(struct xlcan_priv *priv)
 	while (idle < 2) {
 		int actual = 0;
 
-		ret = usb_bulk_msg(priv->udev,
-				   usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
-				   priv->drain_buf,
-				   sizeof(priv->drain_buf), &actual,
+		ret = usb_bulk_msg(priv->usb->udev,
+				   usb_rcvbulkpipe(priv->usb->udev, XLCAN_EP_IN),
+				   priv->usb->drain_buf,
+				   sizeof(priv->usb->drain_buf), &actual,
 				   XLCAN_RESYNC_IDLE_MS);
 		if (ret == -ETIMEDOUT || actual == 0)
 			idle++;
 		else if (ret == 0)
 			idle = 0;
 		else if (ret == -EPIPE)
-			usb_clear_halt(priv->udev,
-				       usb_rcvbulkpipe(priv->udev,
+			usb_clear_halt(priv->usb->udev,
+				       usb_rcvbulkpipe(priv->usb->udev,
 						       XLCAN_EP_IN));
 		else
 			break;
 	}
-	priv->need_drain = false;
+	priv->usb->need_drain = false;
 }
 
 /* Ein vollstaendiger Transfer: Kommando senden, Antwort lesen.
@@ -355,7 +374,7 @@ static int xlcan_xfer_tmo(struct xlcan_priv *priv, u16 op,
 {
 	int ret;
 
-	if (priv->need_drain)
+	if (priv->usb->need_drain)
 		xlcan_drain(priv);
 	ret = xlcan_cmd_send(priv, op, payload, plen);
 	if (ret)
@@ -381,8 +400,8 @@ static void xlcan_rx_urb_complete(struct urb *urb)
 	struct xlcan_priv *priv = urb->context;
 
 	/* Atomic context: absichtlich nur Fehler-Merker und Completion. */
-	priv->rx_urb_error = urb->status;
-	complete(&priv->rx_done);
+	priv->usb->rx_urb_error = urb->status;
+	complete(&priv->usb->rx_done);
 }
 
 static int xlcan_rx_urb_wait(struct xlcan_priv *priv, struct urb *urb,
@@ -391,24 +410,24 @@ static int xlcan_rx_urb_wait(struct xlcan_priv *priv, struct urb *urb,
 	unsigned long remaining;
 	int ret;
 
-	reinit_completion(&priv->rx_done);
-	priv->rx_urb_error = 0;
+	reinit_completion(&priv->usb->rx_done);
+	priv->usb->rx_urb_error = 0;
 	ret = usb_submit_urb(urb, GFP_KERNEL);
 	if (ret) {
 		usb_kill_urb(urb);
 		return ret;
 	}
-	priv->rx_urb_submitted++;
-	remaining = wait_for_completion_timeout(&priv->rx_done,
+	priv->usb->rx_urb_submitted++;
+	remaining = wait_for_completion_timeout(&priv->usb->rx_done,
 			msecs_to_jiffies(XLCAN_RX_POLL_TMO_MS));
 	if (!remaining) {
 		/* Kill synchronisiert auch einen spaeten Callback, bevor
 		 * Completion oder Puffer wiederverwendet werden. */
 		usb_kill_urb(urb);
-		priv->rx_urb_timeouts++;
+		priv->usb->rx_urb_timeouts++;
 		return -ETIMEDOUT;
 	}
-	ret = priv->rx_urb_error;
+	ret = priv->usb->rx_urb_error;
 	if (ret) {
 		usb_kill_urb(urb);
 		return ret;
@@ -422,14 +441,14 @@ static int xlcan_rx_cmd_submit(struct xlcan_priv *priv)
 	int actual = 0;
 	int ret;
 
-	put_unaligned_le16(XLCAN_OP_RX_POLL, &priv->cmd_buf[0]);
-	put_unaligned_le16(0, &priv->cmd_buf[2]);
-	put_unaligned_le32(0, &priv->cmd_buf[4]);
-	usb_fill_bulk_urb(priv->rx_cmd_urb, priv->udev,
-			  usb_sndbulkpipe(priv->udev, XLCAN_EP_OUT),
-			  priv->cmd_buf, XLCAN_CMD_HDR,
+	put_unaligned_le16(XLCAN_OP_RX_POLL, &priv->usb->cmd_buf[0]);
+	put_unaligned_le16(0, &priv->usb->cmd_buf[2]);
+	put_unaligned_le32(0, &priv->usb->cmd_buf[4]);
+	usb_fill_bulk_urb(priv->usb->rx_cmd_urb, priv->usb->udev,
+			  usb_sndbulkpipe(priv->usb->udev, XLCAN_EP_OUT),
+			  priv->usb->cmd_buf, XLCAN_CMD_HDR,
 			  xlcan_rx_urb_complete, priv);
-	ret = xlcan_rx_urb_wait(priv, priv->rx_cmd_urb, &actual);
+	ret = xlcan_rx_urb_wait(priv, priv->usb->rx_cmd_urb, &actual);
 	if (ret || actual != XLCAN_CMD_HDR) {
 		/* Wie xlcan_cmd_send(): Fehler unveraendert an den Worker
 		 * reichen; kein zusaetzlicher Drain und kein geaendertes
@@ -445,7 +464,7 @@ static int xlcan_rx_cmd_submit(struct xlcan_priv *priv)
  * bleiben wie bisher. */
 static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 {
-	u8 *buf = priv->reply_buf;
+	u8 *buf = priv->usb->reply_buf;
 	unsigned long deadline =
 		jiffies + msecs_to_jiffies(XLCAN_REPLY_BUDGET_MS);
 	int got = 0;
@@ -454,16 +473,16 @@ static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 		int actual = 0;
 		int ret;
 
-		usb_fill_bulk_urb(priv->rx_reply_urb, priv->udev,
-				  usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
+		usb_fill_bulk_urb(priv->usb->rx_reply_urb, priv->usb->udev,
+				  usb_rcvbulkpipe(priv->usb->udev, XLCAN_EP_IN),
 				  buf + got, XLCAN_REPLY_CAP - got,
 				  xlcan_rx_urb_complete, priv);
-		ret = xlcan_rx_urb_wait(priv, priv->rx_reply_urb, &actual);
+		ret = xlcan_rx_urb_wait(priv, priv->usb->rx_reply_urb, &actual);
 		if (ret == -ETIMEDOUT)
 			break;
 		if (ret == -EPIPE) {
-			usb_clear_halt(priv->udev,
-				       usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN));
+			usb_clear_halt(priv->usb->udev,
+				       usb_rcvbulkpipe(priv->usb->udev, XLCAN_EP_IN));
 			continue;
 		}
 		if (ret < 0)
@@ -473,18 +492,18 @@ static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 			u32 len;
 
 			if (buf[0] != XLCAN_REPLY_MAGIC) {
-				dev_err_ratelimited(&priv->intf->dev,
+				dev_err_ratelimited(&priv->usb->intf->dev,
 					"Desync (0x%02X statt 0x90), Resync\n",
 					buf[0]);
-				priv->need_drain = true;
+				priv->usb->need_drain = true;
 				return -EIO;
 			}
 			if (get_unaligned_le16(&buf[4]) != XLCAN_OP_RX_POLL) {
-				dev_err_ratelimited(&priv->intf->dev,
+				dev_err_ratelimited(&priv->usb->intf->dev,
 					"Op-Mismatch (0x%04X statt 0x%04X)\n",
 					get_unaligned_le16(&buf[4]),
 					XLCAN_OP_RX_POLL);
-				priv->need_drain = true;
+				priv->usb->need_drain = true;
 				return -EIO;
 			}
 			len = get_unaligned_le32(&buf[12]);
@@ -506,7 +525,7 @@ static int xlcan_rx_xfer(struct xlcan_priv *priv)
 {
 	int ret;
 
-	if (priv->need_drain)
+	if (priv->usb->need_drain)
 		xlcan_drain(priv);
 	ret = xlcan_rx_cmd_submit(priv);
 	if (ret)
@@ -514,26 +533,26 @@ static int xlcan_rx_xfer(struct xlcan_priv *priv)
 	return xlcan_rx_reply_recv(priv);
 }
 
-static void xlcan_rx_urb_kill(struct xlcan_priv *priv)
+static void xlcan_rx_urb_kill(struct xlcan_usb *usb)
 {
-	if (priv->rx_cmd_urb)
-		usb_kill_urb(priv->rx_cmd_urb);
-	if (priv->rx_reply_urb)
-		usb_kill_urb(priv->rx_reply_urb);
+	if (usb->rx_cmd_urb)
+		usb_kill_urb(usb->rx_cmd_urb);
+	if (usb->rx_reply_urb)
+		usb_kill_urb(usb->rx_reply_urb);
 }
 
-static void xlcan_rx_urb_free(struct xlcan_priv *priv)
+static void xlcan_rx_urb_free(struct xlcan_usb *usb)
 {
 	/* Erst beide URBs synchron killen, erst danach URB-Objekte und
-	 * schließlich die priv-Struktur freigeben (Completion-UAF-Schutz). */
-	xlcan_rx_urb_kill(priv);
-	if (priv->rx_cmd_urb) {
-		usb_free_urb(priv->rx_cmd_urb);
-		priv->rx_cmd_urb = NULL;
+	 * schließlich die usb-Struktur freigeben (Completion-UAF-Schutz). */
+	xlcan_rx_urb_kill(usb);
+	if (usb->rx_cmd_urb) {
+		usb_free_urb(usb->rx_cmd_urb);
+		usb->rx_cmd_urb = NULL;
 	}
-	if (priv->rx_reply_urb) {
-		usb_free_urb(priv->rx_reply_urb);
-		priv->rx_reply_urb = NULL;
+	if (usb->rx_reply_urb) {
+		usb_free_urb(usb->rx_reply_urb);
+		usb->rx_reply_urb = NULL;
 	}
 }
 
@@ -861,7 +880,7 @@ out:
 
 static int xlcan_fw_ident(struct xlcan_priv *priv, char *str, int cap)
 {
-	u8 *reply = priv->reply_buf;
+	u8 *reply = priv->usb->reply_buf;
 	int len, n;
 
 	len = xlcan_xfer(priv, XLCAN_OP_IDENT, NULL, 0, reply, XLCAN_REPLY_CAP);
@@ -877,7 +896,7 @@ static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 {
 	if ((priv->can.ctrlmode & (CAN_CTRLMODE_LOOPBACK |
 				   CAN_CTRLMODE_3_SAMPLES)) &&
-	    !priv->fw_supports_v05)
+	    !priv->usb->fw_supports_v05)
 		return -EOPNOTSUPP;
 	if ((priv->can.ctrlmode & CAN_CTRLMODE_3_SAMPLES) &&
 	    bitrate > 500000)
@@ -885,17 +904,18 @@ static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 	return 0;
 }
 
-/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode. Die FW
- * laeuft dabei den VOLLSTAENDIGEN bewaehrten Re-Init, ist also idempotent.
+/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
+ * Ab FW 0.7 wird das neunte Payload-Byte (cmd[16]) mit priv->ch gefuellt;
+ * aeltere FW bekommen weiterhin exakt die acht Byte ohne Kanalbyte.
  * Flags: Bit 0 = listen-only, Bit 1 = 0 (NOTIFY), Bit 2 = loopback,
- * Bit 3 = triple-sampling. LOOPBACK/3_SAMPLES werden erst ab FW 0.5
- * akzeptiert; SAM ist über 500 kbit/s nicht zulaessig. */
+ * Bit 3 = triple-sampling. Der Re-Init betrifft nur priv->ch. */
 static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 {
-	u8 payload[8];
-	u8 *reply = priv->reply_buf;
+	u8 payload[9] = { 0 };
+	u8 *reply = priv->usb->reply_buf;
 	u32 flags = (priv->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) ? 1u : 0u;
-	/* Bit 1 bleibt NOTIFY = 0. */
+	int plen = priv->usb->fw_supports_v07 ? 9 : 8;
+	/* Bit 1 bleibt NOTIFY = 0, fuer beide Kanaele. */
 	int len, ret;
 
 	ret = xlcan_validate_ctrlmode(priv, bitrate);
@@ -907,7 +927,9 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 		flags |= 8u;
 	put_unaligned_le32(bitrate, &payload[0]);
 	put_unaligned_le32(flags, &payload[4]);
-	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, sizeof(payload),
+	if (priv->usb->fw_supports_v07)
+		payload[8] = priv->ch;
+	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, plen,
 			 reply, XLCAN_REPLY_CAP);
 	if (len < 0)
 		return len;
@@ -954,13 +976,13 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 {
 	char line[XLCAN_TX_LINE_MAX + 1];
 	u8 bin[XLCAN_TX_BIN_LEN];
-	u8 *reply = priv->reply_buf;
+	u8 *reply = priv->usb->reply_buf;
 	const void *payload;
 	canid_t id;
 	u16 op;
 	int ret, len;
 
-	if (priv->fw_supports_v06) {
+	if (priv->usb->fw_supports_v06) {
 		/* Reine CAN-ID ohne EFF/RTR-Flags; die Flags stehen in
 		 * eigenen Bytes. data wird immer mit CAN_MAX_DLEN gepuffert,
 		 * dlc begrenzt die gueltigen Bytes in der FW. */
@@ -970,13 +992,19 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 		bin[0] = (cf->can_id & CAN_EFF_FLAG) ? 1u : 0u;
 		bin[1] = (cf->can_id & CAN_RTR_FLAG) ? 1u : 0u;
 		bin[2] = cf->can_dlc;
-		bin[3] = 0;
+		/* Seit FW 0.7 ist das fruehere Reserved-Byte der Kanal.
+		 * Fuer alte FW ist priv->ch immer 0 und damit kompatibel. */
+		bin[3] = priv->ch;
 		put_unaligned_le32(id, &bin[4]);
 		memcpy(&bin[8], cf->data, CAN_MAX_DLEN);
 		payload = bin;
 		op = XLCAN_OP_TX_BIN;
 		ret = XLCAN_TX_BIN_LEN;
 	} else {
+		/* op 0x20 ist Legacy und ausdrücklich CH0-only. CH1 existiert
+		 * nur mit FW >= 0.7 und nimmt daher immer den Binary-Pfad. */
+		if (priv->ch != 0)
+			return -EOPNOTSUPP;
 		/* Aeltere FW: bewährter ASCII-Pfad unveraendert. */
 		ret = xlcan_fmt_slcan(cf, line, sizeof(line));
 		if (ret < 0)
@@ -1006,9 +1034,11 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
  * Rueckgabe: gelieferte Frames oder -errno. */
 static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 {
-	u8 *reply = priv->reply_buf;
+	u8 *reply = priv->usb->reply_buf;
 	int len, k, n, delivered = 0;
 
+	/* priv ist der Transportkontext (CH0); die Records werden unten
+	 * unabhängig davon auf ihr jeweiliges Ziel-Netdev verteilt. */
 	len = xlcan_rx_xfer(priv);
 	if (len < 0)
 		return len;
@@ -1017,22 +1047,33 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 	n = reply[XLCAN_REPLY_HDR];
 	if (n > XLCAN_RXQ_SLOTS)
 		n = XLCAN_RXQ_SLOTS;
+	if (len < XLCAN_REPLY_HDR + 1 + n * XLCAN_REC_LEN)
+		return -EIO;
+
 	for (k = 0; k < n; k++) {
 		const u8 *rec = &reply[XLCAN_REPLY_HDR + 1 +
 				      k * XLCAN_REC_LEN];
+		struct xlcan_priv *target;
 		struct can_frame *cf;
 		struct sk_buff *skb;
 		u32 id = get_unaligned_le32(&rec[8]);
 		u8 ext = rec[5], rtr = rec[6], dlc = rec[7];
+		u8 ch = rec[4];
 
-		if (rec[4] != 0) {		/* nur KAN_CH0 in v0.1	*/
-			dev_warn_ratelimited(&priv->intf->dev,
-				"RX-Record mit ch=%u ignoriert\n", rec[4]);
+		if (ch >= priv->usb->num_channels || !priv->usb->channels[ch]) {
+			priv->usb->rx_foreign_ch++;
+			dev_warn_ratelimited(&priv->usb->intf->dev,
+				"RX-Record mit unbekanntem ch=%u verworfen\n", ch);
+			continue;
+		}
+		target = priv->usb->channels[ch];
+		if (!netif_running(target->netdev)) {
+			target->netdev->stats.rx_dropped++;
 			continue;
 		}
 		if (dlc > CAN_MAX_DLEN)
 			dlc = CAN_MAX_DLEN;
-		skb = alloc_can_skb(priv->netdev, &cf);
+		skb = alloc_can_skb(target->netdev, &cf);
 		if (!skb)
 			break;
 		cf->can_id = id;
@@ -1043,8 +1084,9 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 		cf->can_dlc = dlc;
 		memcpy(cf->data, &rec[12], CAN_MAX_DLEN);
 		netif_rx(skb);
-		priv->netdev->stats.rx_packets++;
-		priv->netdev->stats.rx_bytes += dlc;
+		target->netdev->stats.rx_packets++;
+		target->netdev->stats.rx_bytes += dlc;
+		target->delivered_since_diag++;
 		delivered++;
 	}
 	return delivered;
@@ -1201,16 +1243,25 @@ static void xlcan_diag_apply_v4(struct xlcan_priv *priv, u8 *reply, int len)
  * Frames), Bus-Off-Ereignisse, last_tx_rc-Fehlerzaehlung. */
 static void xlcan_diag_apply(struct xlcan_priv *priv)
 {
-	u8 *reply = priv->reply_buf;
+	u8 *reply = priv->usb->reply_buf;
 	struct can_frame *cf;
 	struct sk_buff *skb;
 	u32 tx, rx, busoff, lost;
 	s32 last_txrc, rx_delta, bo_delta;
-	int len;
+	u8 channel = priv->ch;
+	const void *payload = NULL;
+	int len, plen = 0;
 
-	dev_dbg(&priv->intf->dev, "RX-URB submitted=%u timeouts=%u\n",
-		priv->rx_urb_submitted, priv->rx_urb_timeouts);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply, XLCAN_REPLY_CAP);
+	if (priv->usb->fw_supports_v07) {
+		payload = &channel;
+		plen = 1;
+	}
+	dev_dbg(&priv->usb->intf->dev,
+		"RX-URB submitted=%u timeouts=%u foreign_ch=%u\n",
+		priv->usb->rx_urb_submitted, priv->usb->rx_urb_timeouts,
+		priv->usb->rx_foreign_ch);
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, payload, plen,
+			 reply, XLCAN_REPLY_CAP);
 	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
 		return;
 	if (reply[2] != 0)
@@ -1231,6 +1282,9 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		priv->fw_rx = rx;
 		priv->fw_busoff = busoff;
 		priv->fw_seen = true;
+		/* Frames vor dieser Baseline gehoeren nicht zum naechsten
+		 * Delta-Intervall und duerfen nicht mitgezaehlt werden. */
+		priv->delivered_since_diag = 0;
 		return;
 	}
 	rx_delta = (s32)(rx - priv->fw_rx);
@@ -1247,7 +1301,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		lost = (u32)rx_delta - priv->delivered_since_diag;
 		priv->netdev->stats.rx_dropped += lost;
 		if (lost > XLCAN_RXQ_SLOTS)
-			dev_warn_ratelimited(&priv->intf->dev,
+			dev_warn_ratelimited(&priv->usb->intf->dev,
 				"RX-Ring-Ueberlauf: %u verloren "
 				"(fw_rx +%d, geliefert %u, ring h/t/u %u/%u/%u)\n",
 				lost, rx_delta, priv->delivered_since_diag,
@@ -1257,7 +1311,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 	}
 	/* Traffic-Sichtbarkeit: eine Zeile je Diagnosezyklus mit Traffic */
 	if (rx_delta > 0)
-		dev_info_ratelimited(&priv->intf->dev,
+		dev_info_ratelimited(&priv->usb->intf->dev,
 			"STATS fw_rx=%u (+%d) geliefert=%u verloren=%u "
 			"ring h/t/u=%u/%u/%u\n",
 			rx, rx_delta, priv->delivered_since_diag,
@@ -1285,12 +1339,12 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		 * alte FW heilt vorher (State-Meldung dann konservativ). */
 		if (netif_running(priv->netdev) &&
 		    priv->can.state != CAN_STATE_BUS_OFF) {
-			dev_warn(&priv->intf->dev,
+			dev_warn(&priv->usb->intf->dev,
 				 "CAN Bus-Off (#%u) - Interface BUS_OFF, restart_ms=%d\n",
 				 busoff, priv->can.restart_ms);
 			can_bus_off(priv->netdev);
 		} else {
-			dev_warn_ratelimited(&priv->intf->dev,
+			dev_warn_ratelimited(&priv->usb->intf->dev,
 					     "CAN Bus-Off #%u\n", busoff);
 		}
 	}
@@ -1300,7 +1354,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 	if (last_txrc < 0 && last_txrc != XLCAN_FW_TXRC_NOTRUN &&
 	    last_txrc != priv->fw_last_txrc) {
 		priv->netdev->stats.tx_errors++;
-		dev_warn_ratelimited(&priv->intf->dev,
+		dev_warn_ratelimited(&priv->usb->intf->dev,
 			"FW meldet Sende-Fehler last_tx_rc=%d\n",
 			last_txrc);
 	}
@@ -1323,86 +1377,90 @@ static unsigned int xlcan_tx_gap_ms(struct xlcan_priv *priv)
 
 static int xlcan_worker(void *data)
 {
-	struct xlcan_priv *priv = data;
+	struct xlcan_priv *io = data;
+	struct xlcan_usb *usb = io->usb;
 	unsigned int idle_exp = 0;
 
 	while (!kthread_should_stop()) {
-		struct net_device *ndev = priv->netdev;
-		int tx = 0, rx = 0, budget, drains, ret2;
-		bool busy;
+		int tx = 0, rx = 0, drains, ret2;
+		unsigned int tx_gap = fast_poll_ms;
+		bool any_running = false, busy, tx_failed = false;
 
-		if (!netif_running(ndev)) {
+		for (unsigned int i = 0; i < usb->num_channels; i++) {
+			struct xlcan_priv *priv = usb->channels[i];
+			if (priv && netif_running(priv->netdev))
+				any_running = true;
+		}
+		if (!any_running) {
 			msleep_interruptible(100);
 			continue;
 		}
-		mutex_lock(&priv->cmd_lock);
 
-	/* TX: bis zu XLCAN_TX_PER_CYCLE Frames aus der Queue */
-		budget = XLCAN_TX_PER_CYCLE;
-		while (budget-- > 0) {
-			struct sk_buff *skb = skb_dequeue(&priv->txq);
-			struct can_frame *cf;
-			unsigned char *tries;
-			int ret;
+		mutex_lock(&usb->cmd_lock);
 
-			if (!skb)
-				break;
-			cf = (struct can_frame *)skb->data;
-			tries = (unsigned char *)skb->cb;
-			ret = xlcan_fw_tx(priv, cf);
-			if (ret == 0) {
-				ndev->stats.tx_packets++;
-				ndev->stats.tx_bytes += cf->can_dlc;
-				/* Ohne FW-Loopback Echo lokal erzeugen. Mit
-				 * CAN_CTRLMODE_LOOPBACK kommt das Frame über
-				 * 0x21 zurück; ein zweites Echo waere doppelt. */
-				if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
+		/* Beide TX-Queues werden pro Zyklus bedient. Die Kanaele
+		 * teilen sich diesen Worker und seine Poll-Zyklen; es gibt
+		 * weiterhin nur eine USB-Serialisierung. */
+		for (unsigned int i = 0; i < usb->num_channels && !tx_failed; i++) {
+			struct xlcan_priv *priv = usb->channels[i];
+			struct net_device *ndev;
+			int budget;
+
+			if (!priv || !netif_running(priv->netdev))
+				continue;
+			ndev = priv->netdev;
+			budget = XLCAN_TX_PER_CYCLE;
+			while (budget-- > 0) {
+				struct sk_buff *skb = skb_dequeue(&priv->txq);
+				struct can_frame *cf;
+				unsigned char *tries;
+				int ret;
+
+				if (!skb)
+					break;
+				cf = (struct can_frame *)skb->data;
+				tries = (unsigned char *)skb->cb;
+				ret = xlcan_fw_tx(priv, cf);
+				if (ret == 0) {
+					ndev->stats.tx_packets++;
+					ndev->stats.tx_bytes += cf->can_dlc;
+					/* Ohne FW-Loopback Echo lokal erzeugen. Mit
+					 * CAN_CTRLMODE_LOOPBACK kommt das Frame über
+					 * 0x21 zurück; ein zweites Echo waere doppelt. */
+					if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
+						dev_kfree_skb(skb);
+					else
+						netif_rx(skb);
+					tx++;
+					tx_gap = xlcan_tx_gap_ms(priv);
+				} else if (ret == -EPROTO) {
+					ndev->stats.tx_dropped++;
 					dev_kfree_skb(skb);
-				else
-					netif_rx(skb);
-				tx++;
-			} else if (ret == -EPROTO) {
-				/* FW hat die Zeile abgelehnt (Status 2):
-				 * Frame ist unbrauchbar, wegwerfen. */
-				ndev->stats.tx_dropped++;
-				dev_kfree_skb(skb);
-			} else {
-				/* Transportfehler (transient): Frame
-				 * zurueckstellen, endliche Retry-Kette,
-				 * dann Verwerfen (kein ewiges
-				 * Hammern auf totem Transport). */
-				if (++(*tries) < 5) {
-					skb_queue_head(&priv->txq, skb);
 				} else {
-					ndev->stats.tx_errors++;
-					dev_kfree_skb(skb);
+					/* Wie bisher: endliche Transport-Retry-Kette. */
+					if (++(*tries) < 5)
+						skb_queue_head(&priv->txq, skb);
+					else {
+						ndev->stats.tx_errors++;
+						dev_kfree_skb(skb);
+					}
+					ndev->stats.tx_fifo_errors++;
+					tx_failed = true;
+					break;
 				}
-				ndev->stats.tx_fifo_errors++;
-				break;	/* Zyklus beenden, Resync	*/
 			}
 		}
 
-		/* RX-Poll (immer, auch nach TX). Der Idle-Wartezyklus wartet
-		 * hier auf rx_done statt auf ein synchrones usb_bulk_msg;
-		 * preallocated URBs vermeiden URB-Allokationen je Poll und
-		 * senken den Kernel-Overhead. Protokoll, 20-ms-Timeout,
-		 * adaptive Mehrfach-Drains bis 4 und Idle-Wake-Cap 10 ms
-		 * bleiben unveraendert. Ein voller Ring (16) kann weitere
-		 * Frames bedeuten; Fehler werden laut geloggt. */
+		/* Genau ein gemeinsamer RX-Strom pro Drain-Runde. Die Funktion
+		 * verteilt die Records und erhöht delivered_since_diag jeweils
+		 * am Ziel-Netdev, nicht am Transportkontext CH0. */
 		rx = 0;
 		for (drains = 0; drains < 4; drains++) {
-			ret2 = xlcan_fw_rx_poll(priv);
-			if (ret2 == -ETIMEDOUT) {
-				/* Bewiesen (2026-12-22): FW antwortet
-				 * auf 0x21 bei leerem Ring GAR NICHT.
-				 * -110 = "leer", KEIN Fehler (neben
-				 * solchen Reads stand verloren=0).
-				 * Still weiter, Overflow-Detektor
-				 * (0x46) ueberwacht trotzdem. */
+			ret2 = xlcan_fw_rx_poll(io);
+			if (ret2 == -ETIMEDOUT)
 				break;
-			}
 			if (ret2 < 0) {
-				dev_err_ratelimited(&priv->intf->dev,
+				dev_err_ratelimited(&usb->intf->dev,
 					"RX-Poll-Fehler: %d\n", ret2);
 				break;
 			}
@@ -1410,32 +1468,34 @@ static int xlcan_worker(void *data)
 			if (ret2 < XLCAN_RXQ_SLOTS)
 				break;
 		}
-		if (rx > 0)
-			priv->delivered_since_diag += rx;
 
-		/* Diagnosezyklus */
-		if (time_after(jiffies, priv->next_diag)) {
-			priv->next_diag = jiffies +
-				msecs_to_jiffies(diag_interval_ms);
-			xlcan_diag_apply(priv);
+		/* Jeder aktive Kanal hat eigene Baselines und einen eigenen
+		 * Diagzyklus; die USB-Anfrage selbst bleibt serialisiert. */
+		for (unsigned int i = 0; i < usb->num_channels; i++) {
+			struct xlcan_priv *priv = usb->channels[i];
+
+			if (!priv || !netif_running(priv->netdev))
+				continue;
+			if (time_after(jiffies, priv->next_diag)) {
+				priv->next_diag = jiffies +
+					msecs_to_jiffies(diag_interval_ms);
+				xlcan_diag_apply(priv);
+			}
 		}
-		mutex_unlock(&priv->cmd_lock);
+		mutex_unlock(&usb->cmd_lock);
 
-		busy = tx > 0 || rx > 0 || !skb_queue_empty(&priv->txq);
+		busy = tx > 0 || rx > 0;
+		for (unsigned int i = 0; i < usb->num_channels; i++) {
+			struct xlcan_priv *priv = usb->channels[i];
+			if (priv && netif_running(priv->netdev) &&
+			    !skb_queue_empty(&priv->txq))
+				busy = true;
+		}
 		if (busy) {
 			idle_exp = 0;
-			/* nach TX: mindestens eine Framezeit warten,
-			 * sonst Fast-Poll */
-			msleep_interruptible(tx > 0 ?
-				xlcan_tx_gap_ms(priv) : fast_poll_ms);
+			msleep_interruptible(tx > 0 ? tx_gap : fast_poll_ms);
 		} else {
-			/* Idle-Backoff mit Deckel (v0.1m): Zunaechst wie
-			 * bisher exponentiell Richtung idle_poll_ms, aber
-			 * die Schlafzeit ist auf XLCAN_IDLE_WAKE_CAP_MS
-			 * gedeckelt. Grund: D5-Rerun kostete 1 Frame im
-			 * Burst-Start-Uebergang (Backoff 50 ms, Ring nur
-			 * 80 ms @200 fps). Ein Leer-Poll blockt ohnehin
-			 * bis 20 ms, der Deckel kostet also fast nichts. */
+			/* Idle-Backoff und 10-ms-Deckel bleiben unveraendert. */
 			if (idle_exp < idle_poll_ms)
 				idle_exp = idle_exp ? idle_exp * 2 : 1;
 			msleep_interruptible(min(idle_exp,
@@ -1450,14 +1510,24 @@ static int xlcan_worker(void *data)
 static int xlcan_ndo_open(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
+	struct xlcan_usb *usb = priv->usb;
 	int ret;
 
+	/* open_candev() bleibt in worker_lock: Disconnect kann waehrend der
+	 * FW-Config weder den Worker stoppen noch usb/priv freigeben. Der
+	 * Worker ist durch cmd_lock waehrend dieser Config ohnehin serialisiert. */
+	mutex_lock(&usb->worker_lock);
+	if (usb->disconnecting || !usb->worker) {
+		mutex_unlock(&usb->worker_lock);
+		return -ENODEV;
+	}
 	ret = open_candev(ndev);	/* ruft can_start → MODE_START */
-	if (ret)
-		return ret;
-	netif_start_queue(ndev);
-	wake_up_process(priv->worker);
-	return 0;
+	if (!ret) {
+		netif_start_queue(ndev);
+		wake_up_process(usb->worker);
+	}
+	mutex_unlock(&usb->worker_lock);
+	return ret;
 }
 
 static int xlcan_ndo_stop(struct net_device *ndev)
@@ -1476,6 +1546,7 @@ static netdev_tx_t xlcan_ndo_start_xmit(struct sk_buff *skb,
 					struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
+	struct xlcan_usb *usb = priv->usb;
 
 	if (can_dropped_invalid_skb(ndev, skb))
 		return NETDEV_TX_OK;
@@ -1484,13 +1555,21 @@ static netdev_tx_t xlcan_ndo_start_xmit(struct sk_buff *skb,
 		ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
-	if (skb_queue_len(&priv->txq) >= XLCAN_TXQ_MAX) {
+
+	/* Queue und Wakeup sind gegen xlcan_worker_stop() serialisiert:
+	 * nach dem Stop kann kein Frame mehr auf einen toten Worker warten
+	 * und kein wake_up_process() einen freigegebenen task_struct treffen. */
+	mutex_lock(&usb->worker_lock);
+	if (usb->disconnecting || !usb->worker ||
+	    skb_queue_len(&priv->txq) >= XLCAN_TXQ_MAX) {
+		mutex_unlock(&usb->worker_lock);
 		dev_kfree_skb(skb);
 		ndev->stats.tx_dropped++;
 		return NETDEV_TX_OK;
 	}
 	skb_queue_tail(&priv->txq, skb);
-	wake_up_process(priv->worker);
+	wake_up_process(usb->worker);
+	mutex_unlock(&usb->worker_lock);
 	return NETDEV_TX_OK;
 }
 
@@ -1504,9 +1583,9 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		ret = xlcan_validate_ctrlmode(priv, priv->cur_bitrate ?: 500000);
 		if (ret)
 			return ret;
-		mutex_lock(&priv->cmd_lock);
+		mutex_lock(&priv->usb->cmd_lock);
 		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000);
-		mutex_unlock(&priv->cmd_lock);
+		mutex_unlock(&priv->usb->cmd_lock);
 		if (ret) {
 			netdev_err(ndev,
 				   "op 0x22 (START) fehlgeschlagen: %d\n",
@@ -1546,9 +1625,9 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	 * Phase 2 vorgesehen (can_config_t hat die Felder bereits). */
 	priv->cur_bitrate = bitrate;
 	if (priv->channel_up && netif_running(ndev)) {
-		mutex_lock(&priv->cmd_lock);
+		mutex_lock(&priv->usb->cmd_lock);
 		ret = xlcan_fw_config(priv, bitrate);
-		mutex_unlock(&priv->cmd_lock);
+		mutex_unlock(&priv->usb->cmd_lock);
 	}
 	return ret;
 }
@@ -1559,23 +1638,33 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
 			    u8 *txerr, u8 *rxerr)
 {
-	u8 *reply = priv->reply_buf;
-	int len;
+	u8 *reply = priv->usb->reply_buf;
+	u8 channel = priv->ch;
+	const void *payload = NULL;
+	int len, plen = 0;
 
+	if (priv->usb->fw_supports_v07) {
+		payload = &channel;
+		plen = 1;
+	}
 	*txerr = 0;
 	*rxerr = 0;
 	*fw_state = 0;
-	mutex_lock(&priv->cmd_lock);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply,
+	mutex_lock(&priv->usb->cmd_lock);
+	len = xlcan_xfer(priv, XLCAN_OP_DIAG, payload, plen, reply,
 			 XLCAN_REPLY_CAP);
-	mutex_unlock(&priv->cmd_lock);
-	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
+	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN) {
+		mutex_unlock(&priv->usb->cmd_lock);
 		return len < 0 ? len : -EIO;
+	}
+	/* reply_buf ist geteilt: erst nach dem Kopieren aller Werte
+	 * entsperren, sonst kann ein anderer Kanal die Antwort ueberschreiben. */
 	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
 	if (len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V3) {
 		*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
 		*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
 	}
+	mutex_unlock(&priv->usb->cmd_lock);
 	return 0;
 }
 
@@ -1672,15 +1761,35 @@ static int xlcan_attach_endpoints(struct usb_interface *intf)
 	return (n_out == 1 && n_in == 1) ? 0 : -ENODEV;
 }
 
+/* Neu-Ops und TX-Wakeups sehen ab hier disconnecting/NULL. Da jedes
+ * wake_up_process() unter worker_lock erfolgt, kann kein Aufrufer den
+ * alten task_struct noch benutzen, waehrend kthread_stop() ihn freigibt.
+ * Der Lock wird vor dem Warten auf den Worker bewusst wieder geloest. */
+static void xlcan_worker_stop(struct xlcan_usb *usb)
+{
+	struct task_struct *worker;
+
+	mutex_lock(&usb->worker_lock);
+	usb->disconnecting = true;
+	worker = usb->worker;
+	usb->worker = NULL;
+	mutex_unlock(&usb->worker_lock);
+	if (worker)
+		kthread_stop(worker);
+}
+
 static int xlcan_probe(struct usb_interface *intf,
 		       const struct usb_device_id *id)
 {
 	struct usb_device *udev = interface_to_usbdev(intf);
 	struct net_device *ndev;
 	struct xlcan_priv *priv;
+	struct xlcan_usb *usb;
 	char ident[80];
 	unsigned fw_major = 0, fw_minor = 0;
+	unsigned int i;
 	int ident_fields;
+	unsigned int registered = 0;
 	int ret;
 
 	if (intf->cur_altsetting->desc.bInterfaceNumber != XLCAN_IFACE)
@@ -1753,46 +1862,52 @@ static int xlcan_probe(struct usb_interface *intf,
 		return ret;
 	}
 
-	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
-	if (!ndev)
+	usb = kzalloc(sizeof(*usb), GFP_KERNEL);
+	if (!usb)
 		return -ENOMEM;
+	usb->udev = udev;
+	usb->intf = intf;
+	usb->num_channels = 1;
+	mutex_init(&usb->cmd_lock);
+	mutex_init(&usb->worker_lock);
+	init_completion(&usb->rx_done);
+	usb->rx_cmd_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!usb->rx_cmd_urb) {
+		ret = -ENOMEM;
+		goto err_usb;
+	}
+	usb->rx_reply_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!usb->rx_reply_urb) {
+		ret = -ENOMEM;
+		goto err_usb;
+	}
 
+	/* CH0 wird vor dem Ident-Dialog als Transportkontext benoetigt.
+	 * CH1 wird erst nach dem v0.7-Gate alloziert. */
+	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
+	if (!ndev) {
+		ret = -ENOMEM;
+		goto err_usb;
+	}
 	priv = netdev_priv(ndev);
-	priv->udev = udev;
-	priv->intf = intf;
+	priv->usb = usb;
 	priv->netdev = ndev;
-	mutex_init(&priv->cmd_lock);
-	skb_queue_head_init(&priv->txq);
-	priv->cur_bitrate = 0;
+	priv->ch = 0;
 	priv->fw_last_txrc = XLCAN_FW_TXRC_NOTRUN;
-	priv->rx_cmd_urb = NULL;
-	priv->rx_reply_urb = NULL;
-	priv->rx_urb_error = 0;
-	priv->rx_urb_submitted = 0;
-	priv->rx_urb_timeouts = 0;
-	init_completion(&priv->rx_done);
-	priv->rx_cmd_urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!priv->rx_cmd_urb) {
-		ret = -ENOMEM;
-		goto err_ident;
-	}
-	priv->rx_reply_urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!priv->rx_reply_urb) {
-		ret = -ENOMEM;
-		goto err_ident;
-	}
-	usb_set_intfdata(intf, priv);
+	skb_queue_head_init(&priv->txq);
+	usb->channels[0] = priv;
+	usb_set_intfdata(intf, usb);
 
 	/* GATE 2: Ident-Dialog (op 0x33). Gleiche VID/PID fuer Bootcode
 	 * und FW - nur binden, wenn UNSERE FW antwortet. Mit Retry:
 	 * direkt nach dem FW-Start kann das erste Exchange verloren
 	 * gehen (USB-Neuinit, Toggle-Paritaet; fwloader requery 4x). */
 	for (int ident_try = 0; ; ident_try++) {
-		mutex_lock(&priv->cmd_lock);
-		if (priv->need_drain)
+		mutex_lock(&usb->cmd_lock);
+		if (usb->need_drain)
 			xlcan_drain(priv);
 		ret = xlcan_fw_ident(priv, ident, sizeof(ident));
-		mutex_unlock(&priv->cmd_lock);
+		mutex_unlock(&usb->cmd_lock);
 		if (ret == 0 || ident_try >= 3)
 			break;
 		msleep(250);
@@ -1802,95 +1917,146 @@ static int xlcan_probe(struct usb_interface *intf,
 			 "op 0x33 ohne gueltige Antwort (%d) - kein Bind\n",
 			 ret);
 		ret = -ENODEV;
-		goto err_ident;
+		goto err_usb;
 	}
 	if (strncmp(ident, XLCAN_IDENT_PREFIX, XLCAN_IDENT_PREFIX_LEN)) {
 		dev_info(&intf->dev,
 			 "Ident '%s' ist nicht openfw - kein Bind\n",
 			 ident);
 		ret = -ENODEV;
-		goto err_ident;
+		goto err_usb;
 	}
 
 	/* Versions-Gates wie bei den Diag-Laengen: LOOPBACK/3_SAMPLES
-	 * ab FW 0.5, Binaer-TX ab FW 0.6. Der Prefix-Gate und damit die
-	 * Bindung älterer FW bleiben unveraendert. */
+	 * ab FW 0.5, Binaer-TX ab FW 0.6, zweiter Kanal ab FW 0.7. */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
-	priv->fw_supports_v05 = ident_fields == 2 &&
+	usb->fw_supports_v05 = ident_fields == 2 &&
 		(fw_major > 0 || (fw_major == 0 && fw_minor >= 5));
-	priv->fw_supports_v06 = ident_fields == 2 &&
+	usb->fw_supports_v06 = ident_fields == 2 &&
 		(fw_major > 0 || (fw_major == 0 && fw_minor >= 6));
+	usb->fw_supports_v07 = ident_fields == 2 &&
+		(fw_major > 0 || (fw_major == 0 && fw_minor >= 7));
 	if (ident_fields != 2)
 		dev_warn(&intf->dev,
 			 "Ident '%s' ohne parsebare Version; neue Features aus\n",
 			 ident);
+	if (usb->fw_supports_v07)
+		usb->num_channels = 2;
 	dev_info(&intf->dev, "TX-Modus: %s (op 0x%02X)\n",
-		 priv->fw_supports_v06 ? "bin-TX" : "ASCII-TX",
-		 priv->fw_supports_v06 ? XLCAN_OP_TX_BIN : XLCAN_OP_TX_SLCAN);
+		 usb->fw_supports_v06 ? "bin-TX" : "ASCII-TX",
+		 usb->fw_supports_v06 ? XLCAN_OP_TX_BIN : XLCAN_OP_TX_SLCAN);
+	if (usb->num_channels == 2)
+		dev_info(&intf->dev, "2 Kanaele (FW >= v0.7)\n");
+	else
+		dev_info(&intf->dev, "1 Kanal\n");
 
-	ndev->netdev_ops = &xlcan_netdev_ops;
-	priv->can.bittiming_const = &xlcan_bittiming_const;
-	priv->can.do_set_bittiming = xlcan_do_set_bittiming;
-	priv->can.do_set_mode = xlcan_do_set_mode;
-	priv->can.do_get_state = xlcan_do_get_state;
-	priv->can.do_get_berr_counter = xlcan_do_get_berr_counter;
-	priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY |
-				       CAN_CTRLMODE_BERR_REPORTING;
-	if (priv->fw_supports_v05)
-		priv->can.ctrlmode_supported |= CAN_CTRLMODE_LOOPBACK |
-						CAN_CTRLMODE_3_SAMPLES;
-	/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
-	 * geworden (gruppiertes struct can_clock). */
-	priv->can.clock.freq = 8000000;
-
-	SET_NETDEV_DEV(ndev, &intf->dev);
-
-	priv->worker = kthread_run(xlcan_worker, priv, "xlcan-worker");
-	if (IS_ERR(priv->worker)) {
-		ret = PTR_ERR(priv->worker);
-		goto err_ident;
+	for (i = 0; i < usb->num_channels; i++) {
+		if (i > 0) {
+			ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
+			if (!ndev) {
+				ret = -ENOMEM;
+				goto err_usb;
+			}
+			priv = netdev_priv(ndev);
+			priv->usb = usb;
+			priv->netdev = ndev;
+			priv->ch = i;
+			priv->fw_last_txrc = XLCAN_FW_TXRC_NOTRUN;
+			skb_queue_head_init(&priv->txq);
+			usb->channels[i] = priv;
+		}
+		priv = usb->channels[i];
+		ndev = priv->netdev;
+		ndev->netdev_ops = &xlcan_netdev_ops;
+		priv->can.bittiming_const = &xlcan_bittiming_const;
+		priv->can.do_set_bittiming = xlcan_do_set_bittiming;
+		priv->can.do_set_mode = xlcan_do_set_mode;
+		priv->can.do_get_state = xlcan_do_get_state;
+		priv->can.do_get_berr_counter = xlcan_do_get_berr_counter;
+		priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY |
+					       CAN_CTRLMODE_BERR_REPORTING;
+		if (usb->fw_supports_v05)
+			priv->can.ctrlmode_supported |= CAN_CTRLMODE_LOOPBACK |
+							CAN_CTRLMODE_3_SAMPLES;
+		/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
+		 * geworden (gruppiertes struct can_clock). */
+		priv->can.clock.freq = 8000000;
+		SET_NETDEV_DEV(ndev, &intf->dev);
 	}
 
-	ret = register_candev(ndev);
-	if (ret) {
-		dev_err(&intf->dev, "register_candev: %d\n", ret);
-		goto err_kthread;
+	/* Genau ein Worker fuer beide Netdevs; CH0 bleibt als
+	 * Transportkontext bis nach kthread_stop() alloziert. */
+	usb->worker = kthread_run(xlcan_worker, usb->channels[0],
+				   "xlcan-worker");
+	if (IS_ERR(usb->worker)) {
+		ret = PTR_ERR(usb->worker);
+		usb->worker = NULL;
+		goto err_usb;
 	}
 
-	netdev_info(ndev, "CANcase XL netdev (FW-Ident: %s)\n", ident);
+	for (i = 0; i < usb->num_channels; i++) {
+		ndev = usb->channels[i]->netdev;
+		ret = register_candev(ndev);
+		if (ret) {
+			dev_err(&intf->dev, "register_candev ch%u: %d\n", i, ret);
+			goto err_usb;
+		}
+		registered++;
+		netdev_info(ndev, "CANcase XL netdev ch%u (FW-Ident: %s)\n",
+			    i, ident);
+	}
 	return 0;
 
-err_kthread:
-	kthread_stop(priv->worker);
-err_ident:
-	xlcan_rx_urb_free(priv);
+err_usb:
+	xlcan_worker_stop(usb);
+	for (i = 0; i < registered; i++)
+		unregister_candev(usb->channels[i]->netdev);
+	xlcan_rx_urb_free(usb);
+	for (i = 0; i < 2; i++) {
+		if (usb->channels[i]) {
+			skb_queue_purge(&usb->channels[i]->txq);
+			free_candev(usb->channels[i]->netdev);
+			usb->channels[i] = NULL;
+		}
+	}
 	usb_set_intfdata(intf, NULL);
-	free_candev(ndev);
+	kfree(usb);
 	return ret;
 }
 
 static void xlcan_disconnect(struct usb_interface *intf)
 {
-	struct xlcan_priv *priv = usb_get_intfdata(intf);
-	struct net_device *ndev;
+	struct xlcan_usb *usb = usb_get_intfdata(intf);
+	unsigned int i;
 
-	if (!priv)
+	if (!usb)
 		return;
-	ndev = priv->netdev;
 	/* Sofort aktive RX-URBs abbrechen, damit ein wartender Worker
 	 * nicht bis zum Timeout in einer Completion haengt. */
-	xlcan_rx_urb_kill(priv);
-	unregister_candev(ndev);
-	kthread_stop(priv->worker);
+	xlcan_rx_urb_kill(usb);
+	/* Zuerst neue Ops/TX sperren und den einzigen Producer von TX/RX/
+	 * Error-Frames stoppen, erst danach die Netdevs abmelden. Der
+	 * Worker-Pointer ist dabei bereits unter worker_lock genullt. */
+	xlcan_worker_stop(usb);
+	for (i = 0; i < usb->num_channels; i++) {
+		if (usb->channels[i])
+			unregister_candev(usb->channels[i]->netdev);
+	}
 	/* Der Worker ist jetzt der letzte mögliche Submit-Producer. Der
 	 * erneute Kill im Free-Pfad schliesst einen Submit-Race waehrend
-	 * des Stopps aus; erst danach duerfen URB und priv freigegeben
+	 * des Stopps aus; erst danach duerfen URB und usb freigegeben
 	 * werden (kein Completion nach free = UAF). */
-	xlcan_rx_urb_free(priv);
-	skb_queue_purge(&priv->txq);
+	xlcan_rx_urb_free(usb);
+	for (i = 0; i < usb->num_channels; i++) {
+		if (usb->channels[i]) {
+			skb_queue_purge(&usb->channels[i]->txq);
+			free_candev(usb->channels[i]->netdev);
+			usb->channels[i] = NULL;
+		}
+	}
 	usb_set_intfdata(intf, NULL);
-	free_candev(ndev);
+	kfree(usb);
 }
 
 static const struct usb_device_id xlcan_usb_ids[] = {

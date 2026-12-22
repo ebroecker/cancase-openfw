@@ -11,15 +11,16 @@
  *   op 0x33 identity        -> payload = ASCII fw_ident
  *   op 0x20 slcan TX        -> payload = ASCII line ("t100855AA..."),
  *                              reply = 1 B (0 = ok, 1 = busy, 2 = reject)
- *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, 0,
+ *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, channel,
  *                              u32 id LE, data[8]}, reply wie op 0x20
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
  *                              bit1 busoff-policy (v0.3: 1 = AUTO
  *                              default, 0 = NOTIFY/host-controlled),
- *                              bit2 loopback, bit3 triple-sampling (v0.5);
- *                              runs the full proven re-init
+ *                              bit2 loopback, bit3 triple-sampling (v0.5),
+ *                              optional payload byte 8 = channel (v0.7);
+ *                              runs the full proven re-init for that channel
  *   op 0x66 soft reboot     -> WDT off, jump to boot code (no reply)
  */
 #include "cancase/usb_backend.h"
@@ -39,13 +40,19 @@ extern hal_status_t hal_init_step(unsigned step);
 /* Phase B diagnostics (op 0x46, read-only) */
 static int      g_hal_rc = -1000;   /* hal_init() rc; -1000 = not run    */
 static uint8_t  g_restore_err = 0xFF;
-static int      g_can_init_rc = -1000;
-static int      g_last_tx_rc = -1000;   /* last can_send_frame() rc      */
+static int      g_can_init_rc[2] = { -1000, -1000 };
+static int      g_last_tx_rc[2] = { -1000, -1000 };
 
 void usb_backend_diag_set_init(int hal_rc, uint8_t restore_err) {
     g_hal_rc = hal_rc; g_restore_err = restore_err;
 }
-void usb_backend_diag_set_can_init(int rc) { g_can_init_rc = rc; }
+void usb_backend_diag_set_can_init(int rc) {
+    g_can_init_rc[CAN_CH0] = rc;
+}
+void usb_backend_diag_set_can_init_ch(can_channel_t ch, int rc) {
+    if (ch == CAN_CH0 || ch == CAN_CH1)
+        g_can_init_rc[ch] = rc;
+}
 
 static void slcan_put_le32(uint8_t *p, uint32_t value)
 {
@@ -57,13 +64,14 @@ static void slcan_put_le32(uint8_t *p, uint32_t value)
 
 /* Baut genau den produktiven op-0x46-Reply. Der Host-Test ruft diese
  * Funktion mit gemockten SJA-Registern auf, ohne USB-Transport zu benoetigen. */
-int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
+int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
 {
     can_status_t s;
     uint8_t rh46, rt46, used46;
 
-    if (!r || cap < SLCAN_DIAG_REPLY_LEN) return -1;
-    can_get_status(CAN_CH0, &s);       /* zentrale IR-/ECC-/ALC-Dekodierung */
+    if (!r || cap < SLCAN_DIAG_REPLY_LEN ||
+        (ch != CAN_CH0 && ch != CAN_CH1)) return -1;
+    can_get_status(ch, &s);            /* zentrale IR-/ECC-/ALC-Dekodierung */
     usb_transport_rxq_state(&rh46, &rt46, &used46);
     usb_transport_reply_hdr(r, 0x46u, 0u, SLCAN_DIAG_PAYLOAD_LEN);
 
@@ -79,13 +87,14 @@ int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
      */
     r[16] = (uint8_t)(g_hal_rc == -1000 ? 0x7F : (int8_t)g_hal_rc);
     r[17] = g_restore_err;
-    r[18] = (uint8_t)(g_can_init_rc == -1000 ? 0x7F : (int8_t)g_can_init_rc);
+    r[18] = (uint8_t)(g_can_init_rc[ch] == -1000 ? 0x7F :
+                       (int8_t)g_can_init_rc[ch]);
     r[19] = (uint8_t)s.state;
     slcan_put_le32(&r[20], s.tx_count);
     slcan_put_le32(&r[24], s.rx_count);
     slcan_put_le32(&r[28], s.busoff_count);
     r[32] = rh46; r[33] = rt46; r[34] = used46;
-    slcan_put_le32(&r[35], (uint32_t)g_last_tx_rc);
+    slcan_put_le32(&r[35], (uint32_t)g_last_tx_rc[ch]);
     r[39] = (uint8_t)(g_hal_rc == -1000 ? 0xFFu : (uint8_t)g_hal_rc);
     r[40] = (uint8_t)s.state;
 #ifdef CANCASE_NO_SELFTEST
@@ -101,6 +110,28 @@ int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
     slcan_put_le32(&r[50], s.arb_lost_count);
     slcan_put_le32(&r[54], s.overrun_count);
     return (int)SLCAN_DIAG_REPLY_LEN;
+}
+
+/* Alter Host-/Testaufruf bleibt ausdrücklich CH0. */
+int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
+{
+    return slcan_build_diag_reply_ch(r, cap, CAN_CH0);
+}
+
+int slcan_config_channel(const uint8_t *payload, uint32_t pl2)
+{
+    /* Alte 8-B-Payloads haben kein Kanalbyte und bleiben CH0. */
+    if (pl2 < 9u) return CAN_CH0;
+    if (!payload || payload[8] > (uint8_t)CAN_CH1) return -1;
+    return payload[8];
+}
+
+int slcan_diag_channel(const uint8_t *payload, uint32_t pl2)
+{
+    /* 0x46 ohne optionales Kanalbyte bleibt CH0. */
+    if (pl2 < 1u) return CAN_CH0;
+    if (!payload || payload[0] > (uint8_t)CAN_CH1) return -1;
+    return payload[0];
 }
 
 /* ---- pure helpers (host-testable) ---------------------------------------- */
@@ -146,6 +177,7 @@ int slcan_parse_tx(const char *cmd, int len, can_frame_t *f) {
 }
 
 /* op 0x23: kompaktes Binaerformat, unabhaengig vom ASCII-Parser.
+ * Byte 3 ist seit v0.7 der Kanal (0/1); alte Treiber senden dort 0.
  * Die acht Datenbytes werden immer vollstaendig uebernommen; dlc begrenzt
  * spaeter im bewährten Sende-Pfad die tatsaechlich gueltigen Bytes. */
 int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
@@ -154,8 +186,8 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
 
     if (!payload || !f || pl2 < SLCAN_BIN_TX_PAYLOAD_LEN)
         return -3;
-    if (payload[0] > 1u || payload[1] > 1u || payload[3] != 0u ||
-        payload[2] > 8u)
+    if (payload[0] > 1u || payload[1] > 1u ||
+        payload[3] > (uint8_t)CAN_CH1 || payload[2] > 8u)
         return -3;
 
     id = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) |
@@ -273,31 +305,40 @@ static void slc_poll(void) {
         int used = slcan_parse_tx((const char *)(cmd + 8), (int)pl2, &f);
         int rc = (used > 0) ? 0 : -3;
         r[16] = (rc == 0) ? 0u : 2u;
-        g_last_tx_rc = rc;
+        g_last_tx_rc[CAN_CH0] = rc;
         usb_transport_reply_hdr(r, op, 0u, 1u);
         usb_transport_send(r, 17u);
         if (used > 0) {
             int trc = can_send_frame(CAN_CH0, &f);  /* deferred: nach Reply */
-            g_last_tx_rc = trc;
+            g_last_tx_rc[CAN_CH0] = trc;
         }
         return;
     }
     if (op == 0x23u) {                       /* binary TX, 16 B payload */
         /* Wie op 0x20: Reply zuerst, echtes TX-Result erst danach in
-         * g_last_tx_rc. op 0x20 (ASCII) bleibt voll funktionsfaehig;
-         * 0x23 ist die performante Alternative, beide duerfen gemischt
-         * werden. */
+         * g_last_tx_rc[ch]. Byte 3 der Payload (cmd[11]) ist seit v0.7
+         * der Kanal; alte Treiber senden 0. op 0x20 (ASCII) bleibt
+         * ausdruecklich CH0-only, beide TX-Ops duerfen gemischt werden. */
         uint8_t r[17];
         can_frame_t f;
+        int ch = (pl2 >= 4u && cmd[11] <= (uint8_t)CAN_CH1) ?
+                 (int)cmd[11] : -1;
         int used = slcan_parse_bin_tx(cmd + 8, pl2, &f);
         int rc = (used > 0) ? 0 : -3;
+
+        if (ch < 0) {                   /* ungueltiger Kanal: kein CH0-Update */
+            r[16] = 2u;
+            usb_transport_reply_hdr(r, op, 0u, 1u);
+            usb_transport_send(r, 17u);
+            return;
+        }
         r[16] = (rc == 0) ? 0u : 2u;
-        g_last_tx_rc = rc;
+        g_last_tx_rc[ch] = rc;
         usb_transport_reply_hdr(r, op, 0u, 1u);
         usb_transport_send(r, 17u);
         if (used > 0) {
-            int trc = can_send_frame(CAN_CH0, &f);  /* deferred: nach Reply */
-            g_last_tx_rc = trc;
+            int trc = can_send_frame((can_channel_t)ch, &f); /* nach Reply */
+            g_last_tx_rc[ch] = trc;
         }
         return;
     }
@@ -313,13 +354,22 @@ static void slc_poll(void) {
         usb_transport_send(r, 16u + 1u + (uint32_t)n * 20u);
         return;
     }
-    if (op == 0x22u) {                       /* config: a=bitrate, b=flags (bit0..3) */
+    if (op == 0x22u) {                       /* config: a=bitrate, b=flags, ch */
         uint32_t a = (uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8) |
                      ((uint32_t)cmd[10] << 16) | ((uint32_t)cmd[11] << 24);
         uint32_t b = (uint32_t)cmd[12] | ((uint32_t)cmd[13] << 8) |
                      ((uint32_t)cmd[14] << 16) | ((uint32_t)cmd[15] << 24);
+        int ch = slcan_config_channel(cmd + 8, pl2);
         uint8_t r[17];
         can_config_t cfg;
+        int init_rc;
+
+        if (ch < 0) {                       /* ungueltiger Kanal: reject */
+            r[16] = 2u;
+            usb_transport_reply_hdr(r, op, 0u, 1u);
+            usb_transport_send(r, 17u);
+            return;
+        }
         cfg.bitrate = a ? a : 500000u;
         cfg.acceptance_mask = 0xFFFFFFFFu;
         cfg.listen_only = (b & 1u) != 0u;
@@ -332,8 +382,13 @@ static void slc_poll(void) {
         /* v0.3 M2: b bit1 = busoff-policy. 1 = AUTO (FW-Default,
          * abwaertskompatibel), 0 = NOTIFY (Host entscheidet per
          * restart_ms / restart; Kernel-Treiber fordert 0 an). */
-        r[16] = (can_init_channel(CAN_CH0, &cfg) == 0) ? 0u : 1u;
-        can_busoff_set_policy(CAN_CH0,
+        /* v0.7: cmd[16] bzw. Payload-Offset 8 waehlt den Kanal. Fehlendes
+         * Byte (alte 8-B-Payload) bedeutet CH0; nur dieser Kanal wird
+         * re-initialisiert. */
+        init_rc = can_init_channel((can_channel_t)ch, &cfg);
+        g_can_init_rc[ch] = init_rc;
+        r[16] = (init_rc == 0) ? 0u : 1u;
+        can_busoff_set_policy((can_channel_t)ch,
                               (b & 2u) ? CAN_BUSOFF_AUTO
                                        : CAN_BUSOFF_NOTIFY);
         usb_transport_reply_hdr(r, op, 0u, 1u);
@@ -372,8 +427,10 @@ static void slc_poll(void) {
             r9[47] = (uint8_t)(s.rx_count >> 16); r9[48] = (uint8_t)(s.rx_count >> 24);
             r9[49] = (uint8_t)(s.busoff_count); r9[50] = (uint8_t)(s.busoff_count >> 8);
             r9[51] = (uint8_t)(s.busoff_count >> 16); r9[52] = (uint8_t)(s.busoff_count >> 24);
-            r9[53] = (uint8_t)(g_last_tx_rc); r9[54] = (uint8_t)(g_last_tx_rc >> 8);
-            r9[55] = (uint8_t)(g_last_tx_rc >> 16); r9[56] = (uint8_t)(g_last_tx_rc >> 24);
+            r9[53] = (uint8_t)(g_last_tx_rc[CAN_CH0]);
+            r9[54] = (uint8_t)(g_last_tx_rc[CAN_CH0] >> 8);
+            r9[55] = (uint8_t)(g_last_tx_rc[CAN_CH0] >> 16);
+            r9[56] = (uint8_t)(g_last_tx_rc[CAN_CH0] >> 24);
             usb_transport_reply_hdr(r9, op, 0u, 44u);
             usb_transport_send(r9, 16u + 44u);
         }
@@ -421,10 +478,20 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x46u) {
-        /* v0.4: 42 B Payload + 16 B Header = 58 B, ein USB-Chunk.
-         * Details und Host-Test: slcan_build_diag_reply(). */
+        /* v0.7: optionales ein Byte Kanal-Payload (cmd[8]); ohne Byte
+         * bleibt die Abfrage CH0. Die 42-B-Antwort und ihr Layout bleiben
+         * unveraendert, aber Status und last_tx_rc kommen vom Kanal. */
+        int ch = slcan_diag_channel(cmd + 8, pl2);
         uint8_t r7[SLCAN_DIAG_REPLY_LEN];
-        int len = slcan_build_diag_reply(r7, sizeof r7);
+        int len;
+
+        if (ch < 0) {
+            r7[16] = 2u;
+            usb_transport_reply_hdr(r7, op, 0u, 1u);
+            usb_transport_send(r7, 17u);
+            return;
+        }
+        len = slcan_build_diag_reply_ch(r7, sizeof r7, (can_channel_t)ch);
         if (len > 0)
             usb_transport_send(r7, (uint32_t)len);
         return;
@@ -454,7 +521,7 @@ static void slc_poll(void) {
 
 static void slc_on_rx(can_channel_t ch, const can_frame_t *f) {
     uint8_t rec[USB_TRANSPORT_RXQ_REC];
-    if (ch != CAN_CH0) return;
+    if (ch != CAN_CH0 && ch != CAN_CH1) return;
     rec[0] = (uint8_t)f->ltick; rec[1] = (uint8_t)(f->ltick >> 8);
     rec[2] = (uint8_t)(f->ltick >> 16); rec[3] = (uint8_t)(f->ltick >> 24);
     rec[4] = (uint8_t)ch;

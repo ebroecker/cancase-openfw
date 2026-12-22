@@ -4,7 +4,7 @@ Linux kernel module: turns a CANcase XL running the openfw firmware
 into a regular SocketCAN interface (`can0`). `candump`, `cansend`,
 `ip -details link show` — all standard tooling.
 
-**Basis:** firmware v0.6 (openfw) with xlcan v0.6; the driver speaks
+**Basis:** firmware v0.7 (openfw) with xlcan v0.7; the driver speaks
 the proven bulk command protocol (see docs/PROTOCOL.md) and remains
 compatible with older firmware versions. Not a gs_usb fork: EP0-OUT data stages
 are proven impossible in the running mode of the USB engine (m53-m58)
@@ -52,7 +52,7 @@ bitrate), `--interval` (send spacing), `--listen SECONDS`,
 
 ## Firmware loading (automatic since v0.1n)
 
-Firmware v0.6 runs RAM-resident: every replug discards it —
+Firmware v0.7 runs RAM-resident: every replug discards it —
 afterwards the **boot code** runs (USB config 1). Since v0.1n the
 driver reloads it by itself: the probe detects config 1, fetches the
 image via `request_firmware()` from `/lib/firmware/cancase-openfw.bin`,
@@ -65,8 +65,8 @@ One-time setup:
 
 ```
 sudo cp fw/cancase-openfw.bin /lib/firmware/
-#   (image: openfw cancase-openfw v0.6, 53624 B,
-#    md5 82a4afa68a59ec83f38c7bc99c4807fc)
+#   (image: openfw cancase-openfw v0.7, 55164 B,
+#    md5 490c73b4fbc1d824a3968d3b2cd61923)
 ```
 
 What a replug looks like (fully automatic, watch only):
@@ -76,7 +76,7 @@ sudo dmesg -w
 #  xlcan 1-2:1.0: Boot code in config 1: switch to config 2
 #              requested, firmware load follows
 #  xlcan 1-2:2.0: Boot code in config 2: loading openfw
-#  xlcan 1-2:2.0: openfw (53624 B) loaded to RAM and started -
+#  xlcan 1-2:2.0: openfw (55164 B) loaded to RAM and started -
 #              identity bind follows
 #  xlcan 1-2:2.0 can0: CANcase XL netdev (FW ident: openfw ...)
 sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
@@ -145,11 +145,11 @@ second enrollment reboot:
 sudo apt install dkms
 sudo install -D -m 600 MOK.priv MOK.der /var/lib/shim-signed/mok/
 
-sudo cp -a . /usr/src/xlcan-0.6
+sudo cp -a . /usr/src/xlcan-0.7
 sudo install -D -m 644 fw/cancase-openfw.bin /lib/firmware/
-sudo dkms add -m xlcan/0.6
-sudo dkms build -m xlcan/0.6            # signs automatically (MOK present)
-sudo dkms install -m xlcan/0.6
+sudo dkms add -m xlcan/0.7
+sudo dkms build -m xlcan/0.7            # signs automatically (MOK present)
+sudo dkms install -m xlcan/0.7
 
 sudo modprobe xlcan                    # from now on without the insmod path
 ```
@@ -230,6 +230,34 @@ bitrate 250000 && sudo ip link set can0 up`.
 Listen-only: `sudo ip link set can0 down && sudo ip link set can0
 type can bitrate 500000 listen-only on && sudo ip link set can0 up`.
 
+### Dual CAN channels (firmware v0.7 and xlcan v0.7)
+
+With firmware v0.7 or newer, one USB interface provides two independent
+SocketCAN netdevs, normally `can0` and `can1`. Older firmware keeps the
+previous single-`can0` behavior. The bind log reports either `1 Kanal` or
+`2 Kanaele (FW >= v0.7)`.
+
+```bash
+sudo ip link set can0 type can bitrate 500000
+sudo ip link set can0 up
+sudo ip link set can1 type can bitrate 500000
+sudo ip link set can1 up
+
+candump can0 can1
+cansend can1 123#DEADBEEF
+```
+
+Both netdevs share the single bulk endpoint pair, command lock, RX worker,
+and firmware RX ring. TX queues, bitrate/ctrlmode configuration, diagnostics,
+error counters, and bus-off state are per channel. Op 0x23 routes TX by its
+channel byte, op 0x21 routes received records by their existing channel byte,
+and each op 0x46 diagnostic request selects its channel explicitly. ASCII
+op 0x20 remains CH0-only and is used only as the fallback for older firmware.
+
+The CH1 engine-init values that are direct analogies to the proven CH0
+sequence are marked `INTERPRETATION` in the firmware source. Software builds
+and host tests pass; CH1 hardware validation remains a separate pending step.
+
 ### Binary TX (automatic with firmware v0.6)
 
 Since xlcan v0.5, the driver uses the compact 16-byte binary payload of
@@ -287,11 +315,11 @@ firmware returns the frame through the normal RX path; this prevents
 duplicate frames in `candump`. Triple-sampling uses BTR1.SAM and is
 rejected with `-EOPNOTSUPP` above 500 kbit/s.
 
-### Bus-off recovery and error counters (xlcan v0.6 / firmware v0.6)
+### Bus-off recovery and error counters (xlcan v0.7 / firmware v0.7)
 
-xlcan v0.6 requests the firmware **NOTIFY** policy through op 0x22
-flags bit 1 = 0. With firmware v0.6, a bus-off delta therefore puts
-the netdev into `CAN_STATE_BUS_OFF`, stops its TX queue, and leaves
+xlcan v0.7 requests the firmware **NOTIFY** policy through op 0x22
+flags bit 1 = 0. With firmware v0.7, a bus-off delta therefore puts
+the corresponding netdev into `CAN_STATE_BUS_OFF`, stops its TX queue, and leaves
 recovery under host control. Use the standard SocketCAN netlink
 operations:
 
@@ -314,7 +342,7 @@ op 0x46 payload bytes `[26]`/`[27]`, exposed as `berr-counter` by
 AUTO policy, so its automatic recovery continues to work. The driver
 accepts 26-byte (v0.2), 28-byte (v0.3), and 42-byte (v0.4 and later)
 op-0x46 replies. TXERR/RXERR require at least 28 bytes; ECC/ALC and the
-M4 counters are read only from a 42-byte reply. The v0.6 image in this
+M4 counters are read only from a 42-byte reply. The v0.7 image in this
 branch has passed host tests and `probe-build`; hardware validation is
 a separate, pending step.
 
@@ -384,18 +412,18 @@ xlcan/
 ├── Makefile          out-of-tree Kbuild, signs automatically if an MOK is present
 ├── sign-module.sh    Secure-Boot signing (MOK init/enroll/sign/status)
 ├── dkms.conf          DKMS auto-build on kernel updates (README: DKMS)
-├── xlcan.c            driver v0.6 (async URB RX, binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
+├── xlcan.c            driver v0.7 (dual-channel, async URB RX, binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
 ├── README.md          this file
 ├── docs/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
 │   └── PROTOCOL.md    wire format (proven facts with sources)
 ├── fw/
-│   └── cancase-openfw.bin   openfw v0.6 (53624 B,
-│                            md5 82a4afa68a59ec83f38c7bc99c4807fc)
+│   └── cancase-openfw.bin   openfw v0.7 (55164 B,
+│                            md5 490c73b4fbc1d824a3968d3b2cd61923)
 └── test/
     ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
     ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)
     └── xlcan_smoketest.sh  D0-D2, staged
 ```
 
-Version: xlcan v0.6 with openfw v0.6 (asynchronous URB RX transport without firmware push, binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
+Version: xlcan v0.7 with openfw v0.7 (dual CAN channels with firmware version gating, asynchronous URB RX transport without firmware push, binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0

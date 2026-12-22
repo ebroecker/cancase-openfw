@@ -248,20 +248,33 @@ static int engine_channel_start(can_channel_t ch)
      * GCH strobe, warm values, 0x2596c flow, channel doorbell, dances,
      * masks, GCH+0x06 strobe, SJA start, AIC clear, e6 lid. */
     volatile uint8_t *can = (volatile uint8_t *)(uintptr_t)SJA_BASE(ch);
+    bool preserve_other = ctx[ch == CAN_CH0 ? CAN_CH1 : CAN_CH0].state !=
+                          CAN_ST_OFF;
 
-    /* line mode nibble ch0 = 0 (GLUE+0x0A &= 0xFFF0) */
-    *eng16(0x0400000AUL) = (uint16_t)(*eng16(0x0400000AUL) & 0xFFF0u);
+    /* Line-Mode-Nibble: ch0 = low, ch1 = high. Der ch0-Zugriff ist
+     * bewährt und bleibt exakt unveraendert. */
+    if (ch == CAN_CH0) {
+        *eng16(0x0400000AUL) =
+            (uint16_t)(*eng16(0x0400000AUL) & 0xFFF0u);
+    } else {
+        /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
+         * High-Nibble auf 0 klarieren, low-Nibble (ch0) unangetastet. */
+        *eng16(0x0400000AUL) =
+            (uint16_t)(*eng16(0x0400000AUL) & 0xF0FFu);
+    }
     hal_e0_cleanup();                              /* e0 &= ~0x400       */
     /* e6-Enable + 5 x 1 ms readbacks (proven poll block) */
     hal_transceiver_enable(ch);
     for (unsigned k = 0; k < 5u; k++) hal_busy_wait_ms(1);
     hal_pio_can_pins(ch);                          /* PIO_PDR 0x200<<ch  */
-    *eng16(GCH(0) + 0x06) = 0x0004u;               /* strobe (v0.76)     */
-    hal_engine_warm_values();                      /* stage-8 mirror     */
+    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
+     * ch0 verwendet weiterhin exakt GCH(0)+0x06/0x0004. */
+    *eng16(GCH(ch) + 0x06) = 0x0004u;              /* strobe (v0.76)     */
+    hal_engine_warm_values(ch, preserve_other);       /* stage-8 mirror     */
     hal_engine_channel_flow(ch);                   /* 0x2596c mirror     */
     hal_doorbell_channel(ch);                      /* DB |= 0x100<<ch    */
     hal_engine_doorbell_dances();                  /* 0x2899c            */
-    hal_engine_dir_masks(ch);                      /* masks + GCH+6      */
+    hal_engine_dir_masks(ch, preserve_other);      /* masks + GCH+6      */
     /* SJA start sequence (0x2d284 mirror) */
     can[SJA_CMR] = 0x04;
     can[SJA_CMR] = 0x08;
@@ -276,6 +289,7 @@ static int engine_channel_start(can_channel_t ch)
 /* ---- public lifecycle --------------------------------------------------- */
 int can_init_channel(can_channel_t ch, const can_config_t *cfg)
 {
+    if (ch != CAN_CH0 && ch != CAN_CH1) return -1;
     if (sja_full_init(ch, cfg)) return -1;
     if (engine_channel_start(ch)) return -1;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;

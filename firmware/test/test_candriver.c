@@ -144,6 +144,31 @@ static void test_ctrlmode(void)
     CHECK(can_send_frame(CAN_CH0, &frame) == 0);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01);
 }
+
+static void test_ch1_path(void)
+{
+    can_frame_t frame = { .id = 0x321, .dlc = 1, .data = { 0x5A } };
+    can_status_t status;
+    can_config_t cfg = { .bitrate = 500000 };
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH1, CAN_ST_OPERATIONAL);
+    host_sja_regs[1][TEST_SJA_SR] = 0x04; /* TBS */
+    CHECK(can_send_frame(CAN_CH1, &frame) == 0);
+    CHECK(host_sja_regs[1][TEST_SJA_CMR] == 0x01);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0);
+
+    host_sja_regs[1][TEST_SJA_IR] = 0;
+    can_get_status(CAN_CH1, &status);
+    CHECK(status.tx_count == 1);
+    CHECK(status.state == CAN_ST_OPERATIONAL);
+    for (unsigned i = 0; i < host_sja_read_count; i++)
+        CHECK((host_sja_read_log[i] >> 8) == CAN_CH1);
+
+    /* Ungültige Kanäle werden vor SJA-/Engine-Zugriffen abgelehnt. */
+    CHECK(can_init_channel((can_channel_t)2, &cfg) == -1);
+}
 #endif
 
 int main(void)
@@ -193,6 +218,7 @@ int main(void)
     test_error_decode();
     test_error_decode_individual_bits();
     test_ctrlmode();
+    test_ch1_path();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

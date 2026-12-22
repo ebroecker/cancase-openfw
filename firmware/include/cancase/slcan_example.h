@@ -24,11 +24,18 @@ extern const usb_backend_t usb_backend_slcan;
  * visible to the host even if the channel stays dead. */
 void usb_backend_diag_set_init(int hal_rc, uint8_t restore_err);
 void usb_backend_diag_set_can_init(int rc);
+void usb_backend_diag_set_can_init_ch(can_channel_t ch, int rc);
 
 /* op 0x46: 42 B Nutzdaten + 16 B Header = 58 B (ein USB-Chunk). */
 #define SLCAN_DIAG_PAYLOAD_LEN 42u
 #define SLCAN_DIAG_REPLY_LEN   (16u + SLCAN_DIAG_PAYLOAD_LEN)
 int slcan_build_diag_reply(uint8_t *r, uint32_t cap);
+int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch);
+
+/* Optionale Kanalbytes: 0x22 ab Payload-Offset 8, 0x46 ab Offset 0.
+ * Fehlende Bytes bedeuten aus Kompatibilitaetsgruenden CAN_CH0. */
+int slcan_config_channel(const uint8_t *payload, uint32_t pl2);
+int slcan_diag_channel(const uint8_t *payload, uint32_t pl2);
 
 
 /* ---- pure helpers (host-testbar) ----------------------------------------- */
@@ -36,8 +43,9 @@ int slcan_build_diag_reply(uint8_t *r, uint32_t cap);
  * -> can_frame_t. Returns consumed length incl. command char, or -1. */
 int slcan_parse_tx(const char *cmd, int len, can_frame_t *f);
 
-/* op 0x23: feste 16 B, id u32 LE ab Byte 4, data[8] ab Byte 8.
- * Returns 16 verbrauchte Bytes oder -3 bei ungueltiger Payload. */
+/* op 0x23: feste 16 B, Byte 3 = Kanal 0/1, id u32 LE ab Byte 4,
+ * data[8] ab Byte 8. Returns 16 verbrauchte Bytes oder -3 bei ungueltiger
+ * Payload. */
 #define SLCAN_BIN_TX_PAYLOAD_LEN 16u
 int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f);
 

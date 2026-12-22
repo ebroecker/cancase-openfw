@@ -84,15 +84,28 @@ hal_status_t hal_doorbell_channel(unsigned ch) {
 hal_status_t hal_engine_channel_flow(unsigned ch) {
     /* 0x2596c mirror (proven "bare" variant): e6 bic 0x10, 1 ms,
      * GCH(0)+0x00 = 0, GCH+0x0C enable bits (ch0: 0x0001, ch1: 0x0010).
-     * The bare variant configures BOTH channel-enable bits at once,
-     * hence ch is unused (kept for API symmetry). */
-    (void)ch;
-    { uint16_t v = *eng16(ENGINE_E6); v &= (uint16_t)~0x10u;
+     * Der ch0-Zweig bleibt die bewährte Originalsequenz. */
+    if (ch == 0) {
+        { uint16_t v = *eng16(ENGINE_E6); v &= (uint16_t)~0x10u;
+          *eng16(ENGINE_E6) = v; }
+        hal_busy_wait_ms(1);
+        *eng16(GCH(0) + 0x00) = 0;
+        hal_busy_wait_ms(1);
+        *eng16(GCH_CH_EN(0)) |= 0x0001u;
+        *eng16(GCH_CH_EN(1)) |= 0x0010u;
+        return HAL_OK;
+    }
+    if (ch != 1)
+        return HAL_BAD_STATE;
+
+    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
+     * Nur die ch1-Bank und ihr belegtes Enable-Bit 0x0010 verwenden;
+     * die ch0-Bank wird in diesem Zweig nicht neu initialisiert. */
+    { uint16_t v = *eng16(ENGINE_E6); v &= (uint16_t)~0x20u;
       *eng16(ENGINE_E6) = v; }
     hal_busy_wait_ms(1);
-    *eng16(GCH(0) + 0x00) = 0;
+    *eng16(GCH(1) + 0x00) = 0;
     hal_busy_wait_ms(1);
-    *eng16(GCH_CH_EN(0)) |= 0x0001u;
     *eng16(GCH_CH_EN(1)) |= 0x0010u;
     return HAL_OK;
 }
@@ -108,21 +121,56 @@ hal_status_t hal_engine_doorbell_dances(void) {
     return HAL_OK;
 }
 
-hal_status_t hal_engine_dir_masks(unsigned ch) {
-    *eng16(GCH(0) + 0x00) = 0x000f;   /* TX direction -> ch0 */
-    *eng16(GCH(1) + 0x00) = 0x0000;
-    *eng16(GCH(ch) + 0x06) = 0x0004;  /* 0x2d774 tail: BEFORE SJA start   */
+hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other) {
+    if (ch == 0) {
+        /* Bewährte ch0-Werte und Schreibreihenfolge unveraendert. Ist CH1
+         * aktiv, darf dessen TX-Direction nicht durch eine CH0-Reinit
+         * geloescht werden; der CH0-Start mit CH1 OFF bleibt exakt gleich. */
+        *eng16(GCH(0) + 0x00) = 0x000f;   /* TX direction -> ch0 */
+        if (!preserve_other)
+            *eng16(GCH(1) + 0x00) = 0x0000;
+        *eng16(GCH(0) + 0x06) = 0x0004;  /* 0x2d774 tail: BEFORE SJA start */
+        return HAL_OK;
+    }
+    if (ch != 1)
+        return HAL_BAD_STATE;
+
+    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
+     * TX-Direction 0x000f und Strobe 0x0004 auf der ch1-Bank; ch0 wird
+     * hier nicht ueberschrieben. */
+    *eng16(GCH(1) + 0x00) = 0x000f;
+    *eng16(GCH(1) + 0x06) = 0x0004;
     return HAL_OK;
 }
 
-hal_status_t hal_engine_warm_values(void) {
+hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other) {
     /* stage-8 mirror: the values the engine materializes in warm state */
+    if (ch == 0) {
+        /* Bewährte ch0-Werte und Reihenfolge. Bei aktivem CH1 werden nur
+         * die Schreibzugriffe auf dessen Bank ausgelassen, damit eine
+         * CH0-Reinit nicht CH1s Direction/Warmwerte ueberschreibt. */
+        if (!preserve_other)
+            *eng16(GCH(1) + 0x00) = 0x000Eu;
+        *eng16(GCH(0) + 0x02) = 0x0011u;
+        if (!preserve_other)
+            *eng16(GCH(1) + 0x02) = 0x0011u;
+        { uint16_t fv = *eng16(FPGA_WINDOW);
+          *eng16(FPGA_WINDOW) = (uint16_t)(fv | 0x10u); }
+        *eng16(GCH(0) + 0x02) = 0x0011u; /* LAST step before first TX (v0.83) */
+        return HAL_OK;
+    }
+    if (ch != 1)
+        return HAL_BAD_STATE;
+
+    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
+     * 0x000e an GCH(1)+0x00 ist bereits im HAL-Spiegel belegt; die
+     * ausgewählten +0x02-Schreibzugriffe und ihre Reihenfolge sind die
+     * ch1-Analogie. Der FPGA-Schritt ist gemeinsam und bleibt gleich. */
     *eng16(GCH(1) + 0x00) = 0x000Eu;
-    *eng16(GCH(0) + 0x02) = 0x0011u;
     *eng16(GCH(1) + 0x02) = 0x0011u;
     { uint16_t fv = *eng16(FPGA_WINDOW);
       *eng16(FPGA_WINDOW) = (uint16_t)(fv | 0x10u); }
-    *eng16(GCH(0) + 0x02) = 0x0011u;  /* LAST step before first TX (v0.83) */
+    *eng16(GCH(1) + 0x02) = 0x0011u;
     return HAL_OK;
 }
 

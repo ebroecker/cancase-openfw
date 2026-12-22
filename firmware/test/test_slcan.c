@@ -10,6 +10,7 @@
 #include <string.h>
 #include "cancase/candriver.h"
 #include "cancase/slcan_example.h"
+#include "cancase/usb_transport.h"
 
 int slcan_parse_tx(const char *cmd, int len, can_frame_t *f);
 int slcan_format_rx(const can_frame_t *f, char *out, int cap);
@@ -195,11 +196,15 @@ static void t_bin_tx(void)
     p[2] = 9;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 
-    /* Auch reservierte Bytes, Flag-Werte und ID-Bereiche werden
-     * validiert. */
+    /* Byte 3 ist seit v0.7 der Kanal: CH1 ist gueltig, CH2 nicht. */
     memset(p, 0, sizeof p);
     p[3] = 1;
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
+          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+    p[3] = 2;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
+
+    /* Flag-Werte und ID-Bereiche werden weiterhin validiert. */
     memset(p, 0, sizeof p);
     p[4] = 0x00; p[5] = 0x08;       /* Standard-ID 0x800 */
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
@@ -209,6 +214,66 @@ static uint32_t test_get_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void t_channel_selectors(void)
+{
+    uint8_t p[9] = {0};
+
+    /* Alte 0x22-Payloads ohne neuntes Byte und 0x46 ohne Kanalbyte. */
+    CHECK(slcan_config_channel(p, 8) == CAN_CH0);
+    CHECK(slcan_diag_channel(p, 0) == CAN_CH0);
+
+    p[8] = 1;
+    CHECK(slcan_config_channel(p, 9) == CAN_CH1);
+    p[8] = 2;
+    CHECK(slcan_config_channel(p, 9) == -1);
+
+    memset(p, 0, sizeof p);
+    p[0] = 1;
+    CHECK(slcan_diag_channel(p, 1) == CAN_CH1);
+    p[0] = 2;
+    CHECK(slcan_diag_channel(p, 1) == -1);
+}
+
+static void t_diag_ch1(void)
+{
+    uint8_t reply[SLCAN_DIAG_REPLY_LEN];
+    const uint8_t *p = reply + 16;
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH1, CAN_ST_OPERATIONAL);
+    host_sja_regs[1][0x0B] = 0x33;       /* ALC */
+    host_sja_regs[1][0x0C] = 0x44;       /* ECC */
+    host_sja_regs[1][0x03] = 0x20;       /* BEI */
+    host_sja_regs[1][0x0F] = 0x11;       /* TXERR */
+    host_sja_regs[1][0x0E] = 0x22;       /* RXERR */
+
+    CHECK(slcan_build_diag_reply_ch(reply, sizeof reply, CAN_CH1) ==
+          (int)SLCAN_DIAG_REPLY_LEN);
+    CHECK(p[3] == CAN_ST_OPERATIONAL);
+    CHECK(p[26] == 0x11 && p[27] == 0x22);
+    CHECK(p[28] == 0x44 && p[29] == 0x33);
+    CHECK(test_get_le32(&p[30]) == 1);
+    CHECK(host_sja_read_log[0] == ((1u << 8) | 0x0B));
+    CHECK(slcan_build_diag_reply_ch(reply, sizeof reply,
+                                    (can_channel_t)2) == -1);
+}
+
+static void t_rx_channel_tags(void)
+{
+    can_frame_t f = { .id = 0x100, .dlc = 1, .data = { 0xAA } };
+    uint8_t recs[2 * USB_TRANSPORT_RXQ_REC];
+
+    usb_transport_rxq_reset();
+    usb_backend_slcan.on_rx(CAN_CH0, &f);
+    f.id = 0x101;
+    usb_backend_slcan.on_rx(CAN_CH1, &f);
+    CHECK(usb_transport_rxq_drain(recs, 2) == 2);
+    CHECK(recs[4] == CAN_CH0 && recs[USB_TRANSPORT_RXQ_REC + 4] == CAN_CH1);
+    CHECK(recs[8] == 0x00 && recs[USB_TRANSPORT_RXQ_REC + 8] == 0x01);
+    usb_transport_rxq_reset();
 }
 
 static void t_diag_v4_layout(void)
@@ -268,8 +333,11 @@ int main(void)
     t_overlong_and_garbage_tail();
     t_format_rx();
 #ifdef HOST_TESTS
+    t_channel_selectors();
     t_bin_tx();
+    t_diag_ch1();
     t_diag_v4_layout();
+    t_rx_channel_tags();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 53624 B |
-| md5 | `82a4afa68a59ec83f38c7bc99c4807fc` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.6` |
-| ELF | text 53548 / data 76 / bss 792 |
+| Size | 55164 B |
+| md5 | `490c73b4fbc1d824a3968d3b2cd61923` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.7` |
+| ELF | text 55080 / data 84 / bss 812 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -44,12 +44,19 @@ loopback (MOD.STM plus CMR.SRR for transmission, with returned frames
 available through op 0x21) and bit 3 for triple-sampling (BTR1.SAM,
 only at bitrates up to 500 kbit/s). The existing command layout and
 bits 0/1 are unchanged. Firmware v0.6 adds op 0x23 binary TX with a
-fixed 16-byte payload (`ext`, `rtr`, `dlc`, reserved, little-endian ID,
-and eight data bytes). It uses the same deferred reply/status discipline
+fixed 16-byte payload (`ext`, `rtr`, `dlc`, channel/reserved, little-endian
+ID, and eight data bytes). It uses the same deferred reply/status discipline
 as op 0x20; the ASCII op 0x20 remains fully functional and both ops may
-be mixed. The image above has passed the host tests and `probe-build`;
-hardware validation is intentionally not part of this software-only
-update.
+be mixed. Firmware v0.7 adds dual-channel support: op 0x22 accepts an
+optional ninth payload byte, op 0x23 uses byte 3, and op 0x46 accepts an
+optional one-byte channel payload (0 = CH0, 1 = CH1). Missing channel bytes
+retain the CH0 behavior of older hosts. Op 0x21 polls both initialized
+channels and tags records with their source channel; its record layout and
+shared 16-slot ring are unchanged. Op 0x20 remains CH0-only. CH1 engine-init
+values derived by analogy to CH0 are marked `INTERPRETATION` in the source.
+The image above has passed the host tests and `probe-build`; hardware
+validation, especially for CH1, is intentionally not part of this
+software-only update.
 
 ## Deploying
 

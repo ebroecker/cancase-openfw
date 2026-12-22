@@ -87,8 +87,8 @@ hal_status_t hal_aic_sja_clear(unsigned ch); /* ICCR 0x10000<<ch @0x128  */
 hal_status_t hal_doorbell_channel(unsigned ch); /* DB-RMW (e0&0x33E)|... */
 hal_status_t hal_engine_channel_flow(unsigned ch);   /* 0x2596c mirror    */
 hal_status_t hal_engine_doorbell_dances(void);        /* |=0x300,0x0e,0x80 */
-hal_status_t hal_engine_dir_masks(unsigned ch);       /* GCH masks 0x000f  */
-hal_status_t hal_engine_warm_values(void);   /* GCH(1)+0=0x000e, +0x02, FPGA */
+hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other); /* GCH masks 0x000f  */
+hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other); /* GCH-Warmwerte, FPGA */
 hal_status_t hal_e0_cleanup(void);           /* e0 &= ~0x400             */
 
 /* e6 transceiver control: RMW only; enable AFTER channel start (proven!) */
@@ -126,6 +126,6 @@ uint32_t hal_heartbeat_count(void);
 /* ---- engine channel-context writes (bring-up recipe, proven) ----------- */
 hal_status_t hal_engine_channel_flow(unsigned ch);   /* 0x2596c mirror    */
 hal_status_t hal_engine_doorbell_dances(void);        /* |=2, |=0x300,...  */
-hal_status_t hal_engine_dir_masks(unsigned ch);       /* GCH+0x00         */
+hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other); /* GCH+0x00 */
 
 #endif /* CANCASE_BOARD_HAL_H */
