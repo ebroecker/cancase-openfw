@@ -153,6 +153,58 @@ static void t_format_rx(void)
 }
 
 #ifdef HOST_TESTS
+static void t_bin_tx(void)
+{
+    uint8_t p[SLCAN_BIN_TX_PAYLOAD_LEN] = {0};
+    static const uint8_t expected[8] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77
+    };
+    can_frame_t f;
+
+    /* Standardframe, DLC 8: ID little-endian und alle Datenbytes exakt. */
+    p[2] = 8;
+    p[4] = 0x23; p[5] = 0x01;       /* 0x123 LE */
+    memcpy(&p[8], expected, sizeof expected);
+    memset(&f, 0, sizeof f);
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
+          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+    CHECK(!f.extended && !f.rtr && f.dlc == 8 && f.id == 0x123);
+    CHECK(memcmp(f.data, expected, sizeof expected) == 0);
+
+    /* Standardframe mit DLC 0; die vollen acht Bytes bleiben im Frame. */
+    memset(p, 0, sizeof p);
+    p[4] = 0xFF; p[5] = 0x07;       /* 0x7FF LE */
+    memcpy(&p[8], expected, sizeof expected);
+    memset(&f, 0, sizeof f);
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
+          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+    CHECK(!f.extended && !f.rtr && f.dlc == 0 && f.id == 0x7FF);
+    CHECK(memcmp(f.data, expected, sizeof expected) == 0);
+
+    /* Extended-RTR-Frame mit 29-Bit-ID und DLC 0. */
+    memset(p, 0, sizeof p);
+    p[0] = 1; p[1] = 1;
+    p[4] = 0xDE; p[5] = 0xBC; p[6] = 0x1A;  /* 0x1ABCDE LE */
+    memset(&f, 0, sizeof f);
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
+          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+    CHECK(f.extended && f.rtr && f.dlc == 0 && f.id == 0x1ABCDE);
+
+    /* Ungueltige Laengen und DLC werden mit -3 abgelehnt. */
+    CHECK(slcan_parse_bin_tx(p, SLCAN_BIN_TX_PAYLOAD_LEN - 1u, &f) == -3);
+    p[2] = 9;
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
+
+    /* Auch reservierte Bytes, Flag-Werte und ID-Bereiche werden
+     * validiert. */
+    memset(p, 0, sizeof p);
+    p[3] = 1;
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
+    memset(p, 0, sizeof p);
+    p[4] = 0x00; p[5] = 0x08;       /* Standard-ID 0x800 */
+    CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
+}
+
 static uint32_t test_get_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -216,6 +268,7 @@ int main(void)
     t_overlong_and_garbage_tail();
     t_format_rx();
 #ifdef HOST_TESTS
+    t_bin_tx();
     t_diag_v4_layout();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);

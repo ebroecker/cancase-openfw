@@ -1,4 +1,4 @@
-/* slcan_example.c, Layer 3: slcan example app (ops 0x33/20/21/22/46/47/50) over usb_transport.
+/* slcan_example.c, Layer 3: slcan example app (ops 0x33/20/21/22/23/46/47/50) over usb_transport.
  *
  * Der Bootcode-Transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx-Adressen,
  * Framing/Chunking/Drain-Gate) lebt in usb_transport.c/.h — diese Datei
@@ -11,6 +11,8 @@
  *   op 0x33 identity        -> payload = ASCII fw_ident
  *   op 0x20 slcan TX        -> payload = ASCII line ("t100855AA..."),
  *                              reply = 1 B (0 = ok, 1 = busy, 2 = reject)
+ *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, 0,
+ *                              u32 id LE, data[8]}, reply wie op 0x20
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
@@ -143,6 +145,35 @@ int slcan_parse_tx(const char *cmd, int len, can_frame_t *f) {
     return total;
 }
 
+/* op 0x23: kompaktes Binaerformat, unabhaengig vom ASCII-Parser.
+ * Die acht Datenbytes werden immer vollstaendig uebernommen; dlc begrenzt
+ * spaeter im bewährten Sende-Pfad die tatsaechlich gueltigen Bytes. */
+int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
+{
+    uint32_t id;
+
+    if (!payload || !f || pl2 < SLCAN_BIN_TX_PAYLOAD_LEN)
+        return -3;
+    if (payload[0] > 1u || payload[1] > 1u || payload[3] != 0u ||
+        payload[2] > 8u)
+        return -3;
+
+    id = (uint32_t)payload[4] | ((uint32_t)payload[5] << 8) |
+         ((uint32_t)payload[6] << 16) | ((uint32_t)payload[7] << 24);
+    if ((!payload[0] && id > 0x7FFu) ||
+        (payload[0] && id > 0x1FFFFFFFu))
+        return -3;
+
+    f->extended = payload[0] != 0u;
+    f->rtr = payload[1] != 0u;
+    f->dlc = payload[2];
+    f->id = id;
+    for (int i = 0; i < 8; i++)
+        f->data[i] = payload[8 + i];
+    f->ltick = hal_ltick();
+    return (int)SLCAN_BIN_TX_PAYLOAD_LEN;
+}
+
 int slcan_format_rx(const can_frame_t *f, char *out, int cap) {
     static const char hx[] = "0123456789ABCDEF";
     if (!f || !out || cap < 3) return -1;
@@ -240,6 +271,25 @@ static void slc_poll(void) {
         uint8_t r[17];
         can_frame_t f;
         int used = slcan_parse_tx((const char *)(cmd + 8), (int)pl2, &f);
+        int rc = (used > 0) ? 0 : -3;
+        r[16] = (rc == 0) ? 0u : 2u;
+        g_last_tx_rc = rc;
+        usb_transport_reply_hdr(r, op, 0u, 1u);
+        usb_transport_send(r, 17u);
+        if (used > 0) {
+            int trc = can_send_frame(CAN_CH0, &f);  /* deferred: nach Reply */
+            g_last_tx_rc = trc;
+        }
+        return;
+    }
+    if (op == 0x23u) {                       /* binary TX, 16 B payload */
+        /* Wie op 0x20: Reply zuerst, echtes TX-Result erst danach in
+         * g_last_tx_rc. op 0x20 (ASCII) bleibt voll funktionsfaehig;
+         * 0x23 ist die performante Alternative, beide duerfen gemischt
+         * werden. */
+        uint8_t r[17];
+        can_frame_t f;
+        int used = slcan_parse_bin_tx(cmd + 8, pl2, &f);
         int rc = (used > 0) ? 0 : -3;
         r[16] = (rc == 0) ? 0u : 2u;
         g_last_tx_rc = rc;

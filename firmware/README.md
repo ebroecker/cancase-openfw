@@ -2,7 +2,7 @@
 
 Free CAN firmware (RAM-resident) for the CANcase XL: cooperative
 superloop, slcan-style bulk command protocol (ops 0x20/0x21/0x22/
-0x33/0x46), SJA1000 @ 8 MHz, configurable bus-off recovery
+0x23/0x33/0x46), SJA1000 @ 8 MHz, configurable bus-off recovery
 (AUTO or host-controlled NOTIFY).
 
 ## Building
@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 52916 B |
-| md5 | `aadbd2c49d96ae013018f6d8e78f8215` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.5` |
-| ELF | text 52840 / data 76 / bss 792 |
+| Size | 53624 B |
+| md5 | `82a4afa68a59ec83f38c7bc99c4807fc` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.6` |
+| ELF | text 53548 / data 76 / bss 792 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -43,9 +43,13 @@ fits in one USB chunk. Firmware v0.5 adds op-0x22 flags bit 2 for
 loopback (MOD.STM plus CMR.SRR for transmission, with returned frames
 available through op 0x21) and bit 3 for triple-sampling (BTR1.SAM,
 only at bitrates up to 500 kbit/s). The existing command layout and
-bits 0/1 are unchanged. The image above has passed the host tests and
-`probe-build`; hardware validation is intentionally not part of this
-software-only update.
+bits 0/1 are unchanged. Firmware v0.6 adds op 0x23 binary TX with a
+fixed 16-byte payload (`ext`, `rtr`, `dlc`, reserved, little-endian ID,
+and eight data bytes). It uses the same deferred reply/status discipline
+as op 0x20; the ASCII op 0x20 remains fully functional and both ops may
+be mixed. The image above has passed the host tests and `probe-build`;
+hardware validation is intentionally not part of this software-only
+update.
 
 ## Deploying
 

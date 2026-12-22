@@ -1,12 +1,12 @@
-# xlcan — wire protocol of the openfw firmware v0.5
+# xlcan — wire protocol of the openfw firmware v0.6
 
 This document describes the wire protocol implemented by the openfw
 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). The USB
 transport facts are the proven v0.2 facts (end-to-end chain green
-2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4/v0.5
-op-0x22/op-0x46 extensions are documented from the firmware source;
-the host test suite and `probe-build` pass, while hardware validation
-is pending.
+2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4/v0.5/v0.6
+op-0x22/op-0x23/op-0x46 extensions are documented from the firmware
+source; the host test suite and `probe-build` pass, while hardware
+validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 
 ## 1. USB basics
@@ -67,7 +67,7 @@ reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.5`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.6`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver.
 
@@ -81,6 +81,36 @@ reply length <= 512 B.
   AFTER the reply, deferred; result only visible in op 0x46
   `last_tx_rc`), `2` = reject (invalid line). There is no busy status
   in fw v0.2.
+
+### op 0x23 — binary TX (firmware v0.6 and later)
+- Command payload: exactly 16 B; with the existing 8-byte command header
+  the complete command is 8 + 16 = 24 B and therefore fits in one 64 B
+  USB packet. (The separate reply header is 16 B.) All multi-byte fields
+  are little-endian:
+
+```
+[0]     u8 ext       0 = standard 11-bit ID, 1 = extended 29-bit ID
+[1]     u8 rtr       0 = data frame, 1 = RTR frame
+[2]     u8 dlc       0..8; values above 8 are rejected with status 2
+[3]     u8 reserved  0
+[4..7]  u32 id       pure CAN ID, without EFF/RTR flag bits
+[8..15] u8 data[8]   all eight bytes are present; dlc limits valid bytes
+```
+
+- Example payload for a standard frame with ID `0x123`, DLC 3 and data
+  `DE AD BE` (the remaining five data bytes are zero):
+
+```
+00 00 03 00  23 01 00 00  DE AD BE 00 00 00 00 00
+```
+
+- Reply payload: 1 status byte at reply offset 16, exactly as for op
+  0x20: `0` = parsed/accepted, `2` = reject. The reply is sent before
+  `can_send_frame()`; the real transmission result is reported through
+  op 0x46 `last_tx_rc`.
+- op 0x20 remains unchanged and fully functional. Hosts may mix ASCII
+  op 0x20 and binary op 0x23; xlcan v0.5 selects op 0x23 automatically
+  only for firmware v0.6 or newer and uses op 0x20 for older firmware.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.
@@ -110,7 +140,7 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 - The firmware then runs the FULL proven re-init (SJA1000 8 MHz,
   BTR0/BTR1 derivation, acceptance mask 0xFFFFFFFF, ring reset,
   bus-off recovery according to the selected policy) — idempotent.
-  Bitrate 0 -> firmware default 500000. xlcan v0.4 requests NOTIFY
+  Bitrate 0 -> firmware default 500000. xlcan v0.5 requests NOTIFY
   by clearing bit 1.
 - Reply payload: 1 init-result byte: `0` = ok,
   `1` = can_init_channel failed (header status stays 0).

@@ -15,7 +15,8 @@
  *              Drain-Gate-Pacing ~0.3 ms).
  *
  *   op 0x33 Ident, 0x20 slcan-TX (ASCII-Zeile, Status im Payload),
- *   0x21 RX-Poll (20-B-Records), 0x22 Konfig (Bitrate/Listen-Only,
+ *   0x23 Binaer-TX (16-B-Payload, FW >= v0.6), 0x21 RX-Poll
+ *   (20-B-Records), 0x22 Konfig (Bitrate/Listen-Only,
  *   voller Re-Init), 0x46 Diagnose (State + Zaehler + Ring +
  *   last_tx_rc).
  *
@@ -50,6 +51,10 @@
  * v0.4 (M4b): FW >= v0.5 bietet LOOPBACK und 3_SAMPLES über op 0x22
  * Flags Bit 2/3 an. Loopback-Echos kommen dann über den FW-RX-Pfad;
  * der lokale TX-Echo wird unterdrückt. SAM wird über 500 kbit/s abgelehnt.
+ *
+ * v0.5 (M5): FW >= v0.6 bekommt kompakten Binaer-TX ueber op 0x23
+ * (16 B Payload). Aeltere FW bleibt auf dem unbeaenderten ASCII-Pfad
+ * op 0x20; Reply-Status, Pacing und Transport-Retry sind gemeinsam.
  */
 
 #include <linux/module.h>
@@ -75,7 +80,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.4");
+MODULE_VERSION("0.5");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -113,9 +118,11 @@ MODULE_VERSION("0.4");
 #define XLCAN_OP_TX_SLCAN		0x20
 #define XLCAN_OP_RX_POLL		0x21
 #define XLCAN_OP_CONFIG			0x22
+#define XLCAN_OP_TX_BIN			0x23
 #define XLCAN_OP_DIAG			0x46
 
 #define XLCAN_TX_LINE_MAX		32	/* FW-Grenze: plen 1..32	*/
+#define XLCAN_TX_BIN_LEN		16	/* op 0x23: feste Payload	*/
 #define XLCAN_REC_LEN			20	/* RX-Record (FW rxq)		*/
 #define XLCAN_RXQ_SLOTS			16	/* FW-Ring (ueberschreibt alt)	*/
 #define XLCAN_DIAG_LEN			26	/* op-0x46-Nutzdaten		*/
@@ -205,6 +212,7 @@ struct xlcan_priv {
 	u32			cur_bitrate;
 	bool			channel_up;	/* op 0x22 gelaufen		*/
 	bool			fw_supports_v05;	/* Ident >= 0.5		*/
+	bool			fw_supports_v06;	/* Ident >= 0.6		*/
 };
 
 /* ---- Protokoll-Primitiven ---------------------------------------------- */
@@ -764,21 +772,46 @@ static int xlcan_fmt_slcan(const struct can_frame *cf, char *out, int cap)
 static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 {
 	char line[XLCAN_TX_LINE_MAX + 1];
+	u8 bin[XLCAN_TX_BIN_LEN];
 	u8 *reply = priv->reply_buf;
+	const void *payload;
+	canid_t id;
+	u16 op;
 	int ret, len;
 
-	ret = xlcan_fmt_slcan(cf, line, sizeof(line));
-	if (ret < 0)
-		return ret;
-	len = xlcan_xfer(priv, XLCAN_OP_TX_SLCAN, line, ret,
-			 reply, XLCAN_REPLY_CAP);
+	if (priv->fw_supports_v06) {
+		/* Reine CAN-ID ohne EFF/RTR-Flags; die Flags stehen in
+		 * eigenen Bytes. data wird immer mit CAN_MAX_DLEN gepuffert,
+		 * dlc begrenzt die gueltigen Bytes in der FW. */
+		id = cf->can_id & (cf->can_id & CAN_EFF_FLAG ?
+				  CAN_EFF_MASK : CAN_SFF_MASK);
+		memset(bin, 0, sizeof(bin));
+		bin[0] = (cf->can_id & CAN_EFF_FLAG) ? 1u : 0u;
+		bin[1] = (cf->can_id & CAN_RTR_FLAG) ? 1u : 0u;
+		bin[2] = cf->can_dlc;
+		bin[3] = 0;
+		put_unaligned_le32(id, &bin[4]);
+		memcpy(&bin[8], cf->data, CAN_MAX_DLEN);
+		payload = bin;
+		op = XLCAN_OP_TX_BIN;
+		ret = XLCAN_TX_BIN_LEN;
+	} else {
+		/* Aeltere FW: bewährter ASCII-Pfad unveraendert. */
+		ret = xlcan_fmt_slcan(cf, line, sizeof(line));
+		if (ret < 0)
+			return ret;
+		payload = line;
+		op = XLCAN_OP_TX_SLCAN;
+	}
+
+	len = xlcan_xfer(priv, op, payload, ret, reply, XLCAN_REPLY_CAP);
 	if (len < 0)
 		return len;
 	if (len < XLCAN_REPLY_HDR + 1)
 		return -EIO;
-	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x20):
-	 * 0 = geparst (CAN-Senden erfolgt NACH der Reply, deferred,
-	 * Ergebnis nur in 0x46 last_tx_rc), 2 = reject (Zeile ungueltig).
+	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op
+	 * 0x20/0x23): 0 = geparst (CAN-Senden erfolgt NACH der Reply,
+	 * deferred, Ergebnis nur in 0x46 last_tx_rc), 2 = reject.
 	 * Ein busy-Status existiert in der FW v0.2 nicht. */
 	ret = reply[XLCAN_REPLY_HDR];
 	if (ret == 0)
@@ -1577,17 +1610,22 @@ static int xlcan_probe(struct usb_interface *intf,
 		goto err_ident;
 	}
 
-	/* Versions-Gate wie bei den Diag-Laengen: nur FW >= 0.5 darf
-	 * LOOPBACK und 3_SAMPLES anbieten/bekommen. Der Prefix-Gate
-	 * und damit die Bindung älterer FW bleiben unveraendert. */
+	/* Versions-Gates wie bei den Diag-Laengen: LOOPBACK/3_SAMPLES
+	 * ab FW 0.5, Binaer-TX ab FW 0.6. Der Prefix-Gate und damit die
+	 * Bindung älterer FW bleiben unveraendert. */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
 	priv->fw_supports_v05 = ident_fields == 2 &&
 		(fw_major > 0 || (fw_major == 0 && fw_minor >= 5));
+	priv->fw_supports_v06 = ident_fields == 2 &&
+		(fw_major > 0 || (fw_major == 0 && fw_minor >= 6));
 	if (ident_fields != 2)
 		dev_warn(&intf->dev,
-			 "Ident '%s' ohne parsebare Version; LOOPBACK/3_SAMPLES aus\n",
+			 "Ident '%s' ohne parsebare Version; neue Features aus\n",
 			 ident);
+	dev_info(&intf->dev, "TX-Modus: %s (op 0x%02X)\n",
+		 priv->fw_supports_v06 ? "bin-TX" : "ASCII-TX",
+		 priv->fw_supports_v06 ? XLCAN_OP_TX_BIN : XLCAN_OP_TX_SLCAN);
 
 	ndev->netdev_ops = &xlcan_netdev_ops;
 	priv->can.bittiming_const = &xlcan_bittiming_const;
