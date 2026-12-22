@@ -4,7 +4,7 @@ Linux kernel module: turns a CANcase XL running the openfw firmware
 into a regular SocketCAN interface (`can0`). `candump`, `cansend`,
 `ip -details link show` — all standard tooling.
 
-**Basis:** firmware v0.6 (openfw) with xlcan v0.5; the driver speaks
+**Basis:** firmware v0.6 (openfw) with xlcan v0.6; the driver speaks
 the proven bulk command protocol (see docs/PROTOCOL.md) and remains
 compatible with older firmware versions. Not a gs_usb fork: EP0-OUT data stages
 are proven impossible in the running mode of the USB engine (m53-m58)
@@ -145,11 +145,11 @@ second enrollment reboot:
 sudo apt install dkms
 sudo install -D -m 600 MOK.priv MOK.der /var/lib/shim-signed/mok/
 
-sudo cp -a . /usr/src/xlcan-0.5
+sudo cp -a . /usr/src/xlcan-0.6
 sudo install -D -m 644 fw/cancase-openfw.bin /lib/firmware/
-sudo dkms add -m xlcan/0.5
-sudo dkms build -m xlcan/0.5            # signs automatically (MOK present)
-sudo dkms install -m xlcan/0.5
+sudo dkms add -m xlcan/0.6
+sudo dkms build -m xlcan/0.6            # signs automatically (MOK present)
+sudo dkms install -m xlcan/0.6
 
 sudo modprobe xlcan                    # from now on without the insmod path
 ```
@@ -232,19 +232,36 @@ type can bitrate 500000 listen-only on && sudo ip link set can0 up`.
 
 ### Binary TX (automatic with firmware v0.6)
 
-xlcan v0.5 uses the compact 16-byte binary payload of op 0x23
-automatically when the bound firmware identifies itself as v0.6 or
-newer. Older firmware continues to use the proven ASCII slcan op 0x20;
+Since xlcan v0.5, the driver uses the compact 16-byte binary payload of
+op 0x23 automatically when the bound firmware identifies itself as v0.6
+or newer. Older firmware continues to use the proven ASCII slcan op 0x20;
 no user configuration is required. Both paths have the same TX pacing,
 reply-status handling, and transport retry behavior. The selected path
 is logged at bind time as `TX-Modus: bin-TX (op 0x23)` or
 `TX-Modus: ASCII-TX (op 0x20)` in `dmesg`.
 
+### RX transport
+
+xlcan v0.6 uses two preallocated bulk URBs and completion waits for the
+hot op 0x21 round-trip: one OUT command URB and one IN reply URB, both
+using heap buffers owned by the driver. This reduces per-poll URB
+allocation overhead without changing the 20 ms RX timeout, adaptive
+drains, or the 10 ms idle-wake cap. All other operations, including op
+0x46 diagnostics, remain synchronous `usb_bulk_msg` transfers.
+
+This is **not firmware push**: the engine exposes only bulk endpoints
+0x01/0x81, and every 0x21 exchange remains command followed by reply.
+The VN16xx RxEvtData-EP analysis is the reference for this engine
+boundary; there is no unsolicited RxEvtData/push endpoint to consume.
+The 0x21 record layout is unchanged. Each diagnostic cycle emits a
+`dev_dbg` line with cumulative `RX-URB submitted=... timeouts=...`
+counters for transport behavior checks in `dmesg`.
+
 ### Ctrlmode: loopback, listen-only and triple-sampling
 
-xlcan v0.5 offers `LOOPBACK` and `3_SAMPLES` only when the firmware
-identity is version 0.5 or newer. `LISTENONLY` and `BERR_REPORTING`
-remain available with older firmware. The modes are configured through
+Since xlcan v0.5, `LOOPBACK` and `3_SAMPLES` are offered only when the
+firmware identity is version 0.5 or newer. `LISTENONLY` and
+`BERR_REPORTING` remain available with older firmware. The modes are configured through
 the standard SocketCAN netlink interface:
 
 ```bash
@@ -270,9 +287,9 @@ firmware returns the frame through the normal RX path; this prevents
 duplicate frames in `candump`. Triple-sampling uses BTR1.SAM and is
 rejected with `-EOPNOTSUPP` above 500 kbit/s.
 
-### Bus-off recovery and error counters (xlcan v0.5 / firmware v0.6)
+### Bus-off recovery and error counters (xlcan v0.6 / firmware v0.6)
 
-xlcan v0.5 requests the firmware **NOTIFY** policy through op 0x22
+xlcan v0.6 requests the firmware **NOTIFY** policy through op 0x22
 flags bit 1 = 0. With firmware v0.6, a bus-off delta therefore puts
 the netdev into `CAN_STATE_BUS_OFF`, stops its TX queue, and leaves
 recovery under host control. Use the standard SocketCAN netlink
@@ -367,7 +384,7 @@ xlcan/
 ├── Makefile          out-of-tree Kbuild, signs automatically if an MOK is present
 ├── sign-module.sh    Secure-Boot signing (MOK init/enroll/sign/status)
 ├── dkms.conf          DKMS auto-build on kernel updates (README: DKMS)
-├── xlcan.c            driver v0.5 (binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
+├── xlcan.c            driver v0.6 (async URB RX, binary/ASCII TX, ctrlmode, bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
 ├── README.md          this file
 ├── docs/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
@@ -381,4 +398,4 @@ xlcan/
     └── xlcan_smoketest.sh  D0-D2, staged
 ```
 
-Version: xlcan v0.5 with openfw v0.6 (binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
+Version: xlcan v0.6 with openfw v0.6 (asynchronous URB RX transport without firmware push, binary TX with ASCII fallback, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0

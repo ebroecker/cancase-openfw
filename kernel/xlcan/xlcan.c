@@ -55,9 +55,14 @@
  * v0.5 (M5): FW >= v0.6 bekommt kompakten Binaer-TX ueber op 0x23
  * (16 B Payload). Aeltere FW bleibt auf dem unbeaenderten ASCII-Pfad
  * op 0x20; Reply-Status, Pacing und Transport-Retry sind gemeinsam.
+ *
+ * v0.6 (M5-URB): nur der 0x21-RX-Round-Trip verwendet zwei preallocated
+ * URBs und Completion-Waits. Alle anderen Ops bleiben synchron; die FW
+ * sendet weiterhin ausschließlich Antworten auf Kommandos, kein Push.
  */
 
 #include <linux/module.h>
+#include <linux/completion.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/usb.h>
@@ -80,7 +85,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.5");
+MODULE_VERSION("0.6");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -193,6 +198,16 @@ struct xlcan_priv {
 	u8			drain_buf[XLCAN_CHUNK];
 	struct sk_buff_head	txq;
 	struct task_struct	*worker;
+
+	/* Nur 0x21: zwei wiederverwendbare URBs. Die Puffer bleiben in
+	 * dieser Heap-Struktur; der Callback schreibt nur Status und
+	 * complete(), niemals skb/netif_rx/Logging. */
+	struct urb		*rx_cmd_urb;
+	struct urb		*rx_reply_urb;
+	struct completion	rx_done;
+	int			rx_urb_error;
+	u32			rx_urb_submitted;
+	u32			rx_urb_timeouts;
 
 	/* Transport-Resync (m-Wedge-Gedaechtnis: erst drainen, dann neu) */
 	bool			need_drain;
@@ -354,6 +369,172 @@ static int xlcan_xfer(struct xlcan_priv *priv, u16 op,
 {
 	return xlcan_xfer_tmo(priv, op, payload, plen, reply, cap,
 			      XLCAN_IO_TIMEOUT_MS);
+}
+
+/* ---- Asynchroner 0x21-Round-Trip ---------------------------------------
+ * Die FW hat keinen Push-Endpunkt: OUT und IN bleiben ein cmd->reply-
+ * Paar. Nur das Warten wird durch preallocated URBs ersetzt. Der Aufrufer
+ * haelt cmd_lock; dadurch kann kein synchroner Op denselben Puffer
+ * waehrend eines aktiven RX-URBs benutzen. */
+static void xlcan_rx_urb_complete(struct urb *urb)
+{
+	struct xlcan_priv *priv = urb->context;
+
+	/* Atomic context: absichtlich nur Fehler-Merker und Completion. */
+	priv->rx_urb_error = urb->status;
+	complete(&priv->rx_done);
+}
+
+static int xlcan_rx_urb_wait(struct xlcan_priv *priv, struct urb *urb,
+			     int *actual)
+{
+	unsigned long remaining;
+	int ret;
+
+	reinit_completion(&priv->rx_done);
+	priv->rx_urb_error = 0;
+	ret = usb_submit_urb(urb, GFP_KERNEL);
+	if (ret) {
+		usb_kill_urb(urb);
+		return ret;
+	}
+	priv->rx_urb_submitted++;
+	remaining = wait_for_completion_timeout(&priv->rx_done,
+			msecs_to_jiffies(XLCAN_RX_POLL_TMO_MS));
+	if (!remaining) {
+		/* Kill synchronisiert auch einen spaeten Callback, bevor
+		 * Completion oder Puffer wiederverwendet werden. */
+		usb_kill_urb(urb);
+		priv->rx_urb_timeouts++;
+		return -ETIMEDOUT;
+	}
+	ret = priv->rx_urb_error;
+	if (ret) {
+		usb_kill_urb(urb);
+		return ret;
+	}
+	*actual = urb->actual_length;
+	return 0;
+}
+
+static int xlcan_rx_cmd_submit(struct xlcan_priv *priv)
+{
+	int actual = 0;
+	int ret;
+
+	put_unaligned_le16(XLCAN_OP_RX_POLL, &priv->cmd_buf[0]);
+	put_unaligned_le16(0, &priv->cmd_buf[2]);
+	put_unaligned_le32(0, &priv->cmd_buf[4]);
+	usb_fill_bulk_urb(priv->rx_cmd_urb, priv->udev,
+			  usb_sndbulkpipe(priv->udev, XLCAN_EP_OUT),
+			  priv->cmd_buf, XLCAN_CMD_HDR,
+			  xlcan_rx_urb_complete, priv);
+	ret = xlcan_rx_urb_wait(priv, priv->rx_cmd_urb, &actual);
+	if (ret || actual != XLCAN_CMD_HDR) {
+		/* Wie xlcan_cmd_send(): Fehler unveraendert an den Worker
+		 * reichen; kein zusaetzlicher Drain und kein geaendertes
+		 * Retry-/Timing-Verhalten. */
+		return ret ? ret : -EIO;
+	}
+	return 0;
+}
+
+/* Wie xlcan_reply_recv(), aber mit dem einen preallocated IN-URB. Die
+ * erste Submission nutzt den vollen Reply-Puffer; weitere Chunk-Reads
+ * verwenden den Rest. Das 500-ms-Gesamtbudget und 20-ms-Einzel-Timeout
+ * bleiben wie bisher. */
+static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
+{
+	u8 *buf = priv->reply_buf;
+	unsigned long deadline =
+		jiffies + msecs_to_jiffies(XLCAN_REPLY_BUDGET_MS);
+	int got = 0;
+
+	while (time_before(jiffies, deadline)) {
+		int actual = 0;
+		int ret;
+
+		usb_fill_bulk_urb(priv->rx_reply_urb, priv->udev,
+				  usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN),
+				  buf + got, XLCAN_REPLY_CAP - got,
+				  xlcan_rx_urb_complete, priv);
+		ret = xlcan_rx_urb_wait(priv, priv->rx_reply_urb, &actual);
+		if (ret == -ETIMEDOUT)
+			break;
+		if (ret == -EPIPE) {
+			usb_clear_halt(priv->udev,
+				       usb_rcvbulkpipe(priv->udev, XLCAN_EP_IN));
+			continue;
+		}
+		if (ret < 0)
+			return ret;
+		got += actual;
+		if (got >= XLCAN_REPLY_HDR) {
+			u32 len;
+
+			if (buf[0] != XLCAN_REPLY_MAGIC) {
+				dev_err_ratelimited(&priv->intf->dev,
+					"Desync (0x%02X statt 0x90), Resync\n",
+					buf[0]);
+				priv->need_drain = true;
+				return -EIO;
+			}
+			if (get_unaligned_le16(&buf[4]) != XLCAN_OP_RX_POLL) {
+				dev_err_ratelimited(&priv->intf->dev,
+					"Op-Mismatch (0x%04X statt 0x%04X)\n",
+					get_unaligned_le16(&buf[4]),
+					XLCAN_OP_RX_POLL);
+				priv->need_drain = true;
+				return -EIO;
+			}
+			len = get_unaligned_le32(&buf[12]);
+			if (len > (u32)(XLCAN_REPLY_CAP - XLCAN_REPLY_HDR))
+				return -EMSGSIZE;
+			if (got >= XLCAN_REPLY_HDR + (int)len)
+				return got;
+		}
+	}
+
+	/* Wie xlcan_reply_recv(): leerer Ring und Timeouts werden
+	 * unveraendert zurueckgegeben. Nur die Desync-/Op-Mismatch-Pfade
+	 * oben setzen need_drain; so bleiben Retry-, Drain- und
+	 * Toggle-Timing wie bisher. */
+	return got >= XLCAN_REPLY_HDR ? got : -ETIMEDOUT;
+}
+
+static int xlcan_rx_xfer(struct xlcan_priv *priv)
+{
+	int ret;
+
+	if (priv->need_drain)
+		xlcan_drain(priv);
+	ret = xlcan_rx_cmd_submit(priv);
+	if (ret)
+		return ret;
+	return xlcan_rx_reply_recv(priv);
+}
+
+static void xlcan_rx_urb_kill(struct xlcan_priv *priv)
+{
+	if (priv->rx_cmd_urb)
+		usb_kill_urb(priv->rx_cmd_urb);
+	if (priv->rx_reply_urb)
+		usb_kill_urb(priv->rx_reply_urb);
+}
+
+static void xlcan_rx_urb_free(struct xlcan_priv *priv)
+{
+	/* Erst beide URBs synchron killen, erst danach URB-Objekte und
+	 * schließlich die priv-Struktur freigeben (Completion-UAF-Schutz). */
+	xlcan_rx_urb_kill(priv);
+	if (priv->rx_cmd_urb) {
+		usb_free_urb(priv->rx_cmd_urb);
+		priv->rx_cmd_urb = NULL;
+	}
+	if (priv->rx_reply_urb) {
+		usb_free_urb(priv->rx_reply_urb);
+		priv->rx_reply_urb = NULL;
+	}
 }
 
 /* v0.1q: async Config-Wechsel aus der Probe heraus braucht den
@@ -828,8 +1009,7 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 	u8 *reply = priv->reply_buf;
 	int len, k, n, delivered = 0;
 
-	len = xlcan_xfer_tmo(priv, XLCAN_OP_RX_POLL, NULL, 0, reply,
-			    XLCAN_REPLY_CAP, XLCAN_RX_POLL_TMO_MS);
+	len = xlcan_rx_xfer(priv);
 	if (len < 0)
 		return len;
 	if (len < XLCAN_REPLY_HDR + 1)
@@ -1028,6 +1208,8 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 	s32 last_txrc, rx_delta, bo_delta;
 	int len;
 
+	dev_dbg(&priv->intf->dev, "RX-URB submitted=%u timeouts=%u\n",
+		priv->rx_urb_submitted, priv->rx_urb_timeouts);
 	len = xlcan_xfer(priv, XLCAN_OP_DIAG, NULL, 0, reply, XLCAN_REPLY_CAP);
 	if (len < XLCAN_REPLY_HDR + XLCAN_DIAG_LEN)
 		return;
@@ -1200,9 +1382,13 @@ static int xlcan_worker(void *data)
 			}
 		}
 
-		/* RX-Poll (immer, auch nach TX). Adaptives Mehrfach-Drain:
-		 * kam ein VOLLER Ring (16), stehen vermutlich weitere an.
-		 * Fehler werden laut geloggt (frueher stumm). */
+		/* RX-Poll (immer, auch nach TX). Der Idle-Wartezyklus wartet
+		 * hier auf rx_done statt auf ein synchrones usb_bulk_msg;
+		 * preallocated URBs vermeiden URB-Allokationen je Poll und
+		 * senken den Kernel-Overhead. Protokoll, 20-ms-Timeout,
+		 * adaptive Mehrfach-Drains bis 4 und Idle-Wake-Cap 10 ms
+		 * bleiben unveraendert. Ein voller Ring (16) kann weitere
+		 * Frames bedeuten; Fehler werden laut geloggt. */
 		rx = 0;
 		for (drains = 0; drains < 4; drains++) {
 			ret2 = xlcan_fw_rx_poll(priv);
@@ -1579,6 +1765,22 @@ static int xlcan_probe(struct usb_interface *intf,
 	skb_queue_head_init(&priv->txq);
 	priv->cur_bitrate = 0;
 	priv->fw_last_txrc = XLCAN_FW_TXRC_NOTRUN;
+	priv->rx_cmd_urb = NULL;
+	priv->rx_reply_urb = NULL;
+	priv->rx_urb_error = 0;
+	priv->rx_urb_submitted = 0;
+	priv->rx_urb_timeouts = 0;
+	init_completion(&priv->rx_done);
+	priv->rx_cmd_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!priv->rx_cmd_urb) {
+		ret = -ENOMEM;
+		goto err_ident;
+	}
+	priv->rx_reply_urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!priv->rx_reply_urb) {
+		ret = -ENOMEM;
+		goto err_ident;
+	}
 	usb_set_intfdata(intf, priv);
 
 	/* GATE 2: Ident-Dialog (op 0x33). Gleiche VID/PID fuer Bootcode
@@ -1662,6 +1864,7 @@ static int xlcan_probe(struct usb_interface *intf,
 err_kthread:
 	kthread_stop(priv->worker);
 err_ident:
+	xlcan_rx_urb_free(priv);
 	usb_set_intfdata(intf, NULL);
 	free_candev(ndev);
 	return ret;
@@ -1675,8 +1878,16 @@ static void xlcan_disconnect(struct usb_interface *intf)
 	if (!priv)
 		return;
 	ndev = priv->netdev;
+	/* Sofort aktive RX-URBs abbrechen, damit ein wartender Worker
+	 * nicht bis zum Timeout in einer Completion haengt. */
+	xlcan_rx_urb_kill(priv);
 	unregister_candev(ndev);
 	kthread_stop(priv->worker);
+	/* Der Worker ist jetzt der letzte mögliche Submit-Producer. Der
+	 * erneute Kill im Free-Pfad schliesst einen Submit-Race waehrend
+	 * des Stopps aus; erst danach duerfen URB und priv freigegeben
+	 * werden (kein Completion nach free = UAF). */
+	xlcan_rx_urb_free(priv);
 	skb_queue_purge(&priv->txq);
 	usb_set_intfdata(intf, NULL);
 	free_candev(ndev);
