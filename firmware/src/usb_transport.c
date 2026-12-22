@@ -50,7 +50,6 @@ void usb_transport_send(const uint8_t *data, const uint32_t len) {
  * Wird von usb_transport_poll() am Anfang aufgerufen (vor BC_RECV). */
 static void usb_send_service(void) {
     uint32_t c = ctx_ptr();
-    volatile uint32_t *off_p = (volatile uint32_t *)(uintptr_t)(c + 0x724);
     volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
     if (*act_p != 1u) return;

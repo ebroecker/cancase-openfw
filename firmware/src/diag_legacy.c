@@ -41,7 +41,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
     volatile uint8_t *can = (volatile uint8_t *)(uintptr_t)SJA_BASE(0);
     const uint32_t flags = mt_r32((uint32_t)(uintptr_t)cmd + 12u);
     uint8_t st[400];
-    uint32_t round, rounds = 0, i;
+    uint32_t i;
     const uint16_t fstat = mt_r16(0x02000000UL + 0x30u);
     const uint16_t winfo = mt_r16(0x04000000UL + 0x104u);
     uint8_t mod;

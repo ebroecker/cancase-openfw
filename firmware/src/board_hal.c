@@ -35,7 +35,9 @@ void hal_wdt_read_state(uint16_t *omr, uint16_t *cmr, uint16_t *cr) {
     if (cmr) *cmr = *(volatile uint16_t *)WD_CMR;
     if (cr)  *cr  = *(volatile uint16_t *)WD_CR;
 #else
-    if (omr) *omr = 0; if (cmr) *cmr = 0; if (cr) *cr = 0;
+    if (omr) *omr = 0;
+    if (cmr) *cmr = 0;
+    if (cr) *cr = 0;
 #endif
 }
 void hal_wdt_disarm(void) {
@@ -288,7 +290,6 @@ hal_status_t hal_init_step(unsigned step)
     uint16_t w[3];
     uint8_t ip1;
     unsigned i, iter;
-    hal_status_t st;
 
     switch (step) {
     case 0:                                  /* H0: no-op transport check */

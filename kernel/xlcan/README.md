@@ -65,8 +65,8 @@ One-time setup:
 
 ```
 sudo cp fw/cancase-openfw.bin /lib/firmware/
-#   (image: openfw cancase-openfw v0.4, 52680 B,
-#    md5 23ad7da016c5dcf78726a66643a6a3db)
+#   (image: openfw cancase-openfw v0.4, 52656 B,
+#    md5 71e733f4da25fbb763f90e54e3e6a5e7)
 ```
 
 What a replug looks like (fully automatic, watch only):
@@ -76,7 +76,7 @@ sudo dmesg -w
 #  xlcan 1-2:1.0: Boot code in config 1: switch to config 2
 #              requested, firmware load follows
 #  xlcan 1-2:2.0: Boot code in config 2: loading openfw
-#  xlcan 1-2:2.0: openfw (52680 B) loaded to RAM and started -
+#  xlcan 1-2:2.0: openfw (52656 B) loaded to RAM and started -
 #              identity bind follows
 #  xlcan 1-2:2.0 can0: CANcase XL netdev (FW ident: openfw ...)
 sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
@@ -332,8 +332,8 @@ xlcan/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
 │   └── PROTOCOL.md    wire format (proven facts with sources)
 ├── fw/
-│   └── cancase-openfw.bin   openfw v0.4 (52680 B,
-│                            md5 23ad7da016c5dcf78726a66643a6a3db)
+│   └── cancase-openfw.bin   openfw v0.4 (52656 B,
+│                            md5 71e733f4da25fbb763f90e54e3e6a5e7)
 └── test/
     ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
     ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)

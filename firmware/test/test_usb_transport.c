@@ -39,7 +39,7 @@ int main(void)
     /* Vollstand (charakterisiertes Legacy-Verhalten, 1:1 aus dem alten
      * slc_on_rx uebernommen): Head-Write + Tail-Advance bei Vollstand ->
      * max. USB_TRANSPORT_RXQ_N - 1 Records nutzbar (ein wasted Slot). */
-    for (int k = 0; k < USB_TRANSPORT_RXQ_N + 2; k++) {
+    for (unsigned k = 0; k < USB_TRANSPORT_RXQ_N + 2u; k++) {
         memset(rec, 0, sizeof rec);
         rec[0] = (uint8_t)k;
         usb_transport_rxq_push(rec);
