@@ -59,6 +59,8 @@ typedef struct {
     bool     use_raw_btr;
     uint32_t acceptance_id, acceptance_mask;
     bool     listen_only;
+    bool     loopback;
+    bool     triple_sampling;
 } can_config_t;
 
 /* ---- lifecycle ---------------------------------------------------------- */
@@ -103,6 +105,7 @@ can_error_state_t can_error_state_from(uint8_t txerr);
 /* Host-only Testhooks, siehe candriver.c. */
 void can_test_reset(void);
 void can_test_set_state(can_channel_t ch, can_state_t state);
+void can_test_set_loopback(can_channel_t ch, bool loopback);
 #endif
 
 #endif /* CANCASE_CANDRIVER_H */

@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 52656 B |
-| md5 | `71e733f4da25fbb763f90e54e3e6a5e7` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.4` |
-| ELF | text 52580 / data 76 / bss 792 |
+| Size | 52916 B |
+| md5 | `aadbd2c49d96ae013018f6d8e78f8215` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.5` |
+| ELF | text 52840 / data 76 / bss 792 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -39,7 +39,11 @@ bytes `[26]`/`[27]`. Firmware v0.4 extends that payload to 42 bytes:
 `[28]`/`[29]` contain the last ECC/ALC error snapshots, followed by
 little-endian bus-error, arbitration-lost, and overrun counters at
 `[30..33]`, `[34..37]`, and `[38..41]`. The complete 58-byte reply
-fits in one USB chunk. The image above has passed the host tests and
+fits in one USB chunk. Firmware v0.5 adds op-0x22 flags bit 2 for
+loopback (MOD.STM plus CMR.SRR for transmission, with returned frames
+available through op 0x21) and bit 3 for triple-sampling (BTR1.SAM,
+only at bitrates up to 500 kbit/s). The existing command layout and
+bits 0/1 are unchanged. The image above has passed the host tests and
 `probe-build`; hardware validation is intentionally not part of this
 software-only update.
 

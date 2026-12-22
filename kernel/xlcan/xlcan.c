@@ -46,6 +46,10 @@
  * v0.3 (M4): FW >= v0.4 liefert zusaetzlich ECC/ALC und Error-Zaehler
  * in 0x46[28..41]. Deltas werden als SocketCAN-Error-Frames gemeldet
  * (Bus_Error, Arbitration Lost, Overrun sowie Warning/Passive).
+ *
+ * v0.4 (M4b): FW >= v0.5 bietet LOOPBACK und 3_SAMPLES über op 0x22
+ * Flags Bit 2/3 an. Loopback-Echos kommen dann über den FW-RX-Pfad;
+ * der lokale TX-Echo wird unterdrückt. SAM wird über 500 kbit/s abgelehnt.
  */
 
 #include <linux/module.h>
@@ -71,7 +75,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.3");
+MODULE_VERSION("0.4");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -199,8 +203,8 @@ struct xlcan_priv {
 	unsigned long		next_diag;
 
 	u32			cur_bitrate;
-	bool			listen_only;
 	bool			channel_up;	/* op 0x22 gelaufen		*/
+	bool			fw_supports_v05;	/* Ident >= 0.5		*/
 };
 
 /* ---- Protokoll-Primitiven ---------------------------------------------- */
@@ -680,21 +684,40 @@ static int xlcan_fw_ident(struct xlcan_priv *priv, char *str, int cap)
 	return 0;
 }
 
-/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy. Die FW laeuft dabei den
- * VOLLSTAENDIGEN bewaehrten Re-Init (can_init_channel), ist also idempotent.
- * Flags: Bit 0 = listen-only, Bit 1 = Bus-Off-Policy (FW >= v0.3):
- *   0 = NOTIFY (Host entscheidet, restart_ms/restart), 1 = AUTO (FW-Default).
- * Wir fordern IMMER NOTIFY an; alte FW (v0.2) ignoriert das Bit und bleibt
- * bei AUTO (FW heilt selbst, State-Meldung bleibt informativ). */
-static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate,
-			   bool listen_only)
+static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
+{
+	if ((priv->can.ctrlmode & (CAN_CTRLMODE_LOOPBACK |
+				   CAN_CTRLMODE_3_SAMPLES)) &&
+	    !priv->fw_supports_v05)
+		return -EOPNOTSUPP;
+	if ((priv->can.ctrlmode & CAN_CTRLMODE_3_SAMPLES) &&
+	    bitrate > 500000)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode. Die FW
+ * laeuft dabei den VOLLSTAENDIGEN bewaehrten Re-Init, ist also idempotent.
+ * Flags: Bit 0 = listen-only, Bit 1 = 0 (NOTIFY), Bit 2 = loopback,
+ * Bit 3 = triple-sampling. LOOPBACK/3_SAMPLES werden erst ab FW 0.5
+ * akzeptiert; SAM ist über 500 kbit/s nicht zulaessig. */
+static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 {
 	u8 payload[8];
 	u8 *reply = priv->reply_buf;
-	int len;
+	u32 flags = (priv->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) ? 1u : 0u;
+	/* Bit 1 bleibt NOTIFY = 0. */
+	int len, ret;
 
+	ret = xlcan_validate_ctrlmode(priv, bitrate);
+	if (ret)
+		return ret;
+	if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
+		flags |= 4u;
+	if (priv->can.ctrlmode & CAN_CTRLMODE_3_SAMPLES)
+		flags |= 8u;
 	put_unaligned_le32(bitrate, &payload[0]);
-	put_unaligned_le32(listen_only ? 1u : 0u, &payload[4]);
+	put_unaligned_le32(flags, &payload[4]);
 	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, sizeof(payload),
 			 reply, XLCAN_REPLY_CAP);
 	if (len < 0)
@@ -1115,9 +1138,13 @@ static int xlcan_worker(void *data)
 			if (ret == 0) {
 				ndev->stats.tx_packets++;
 				ndev->stats.tx_bytes += cf->can_dlc;
-				/* Echo: eigene TX-Frames lokal sichtbar
-				 * machen (candump zeigt sie dann). */
-				netif_rx(skb);
+				/* Ohne FW-Loopback Echo lokal erzeugen. Mit
+				 * CAN_CTRLMODE_LOOPBACK kommt das Frame über
+				 * 0x21 zurück; ein zweites Echo waere doppelt. */
+				if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
+					dev_kfree_skb(skb);
+				else
+					netif_rx(skb);
 				tx++;
 			} else if (ret == -EPROTO) {
 				/* FW hat die Zeile abgelehnt (Status 2):
@@ -1255,11 +1282,11 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 
 	switch (mode) {
 	case CAN_MODE_START:
-		priv->listen_only = !!(priv->can.ctrlmode &
-				       CAN_CTRLMODE_LISTENONLY);
+		ret = xlcan_validate_ctrlmode(priv, priv->cur_bitrate ?: 500000);
+		if (ret)
+			return ret;
 		mutex_lock(&priv->cmd_lock);
-		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000,
-				      priv->listen_only);
+		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000);
 		mutex_unlock(&priv->cmd_lock);
 		if (ret) {
 			netdev_err(ndev,
@@ -1289,6 +1316,10 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	u32 bitrate = priv->can.bittiming.bitrate;
 	int ret = 0;
 
+	ret = xlcan_validate_ctrlmode(priv, bitrate);
+	if (ret)
+		return ret;
+
 	/* v0.1: Wir reichen die NOMINALE Bitrate an die FW weiter, die
 	 * ihrerseits BTR0/BTR1 aus 8 MHz ableitet (can_init_channel).
 	 * Gleiche Bitrate, evtl. abweichender Sample-Point (FW-Wahl) -
@@ -1297,7 +1328,7 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	priv->cur_bitrate = bitrate;
 	if (priv->channel_up && netif_running(ndev)) {
 		mutex_lock(&priv->cmd_lock);
-		ret = xlcan_fw_config(priv, bitrate, priv->listen_only);
+		ret = xlcan_fw_config(priv, bitrate);
 		mutex_unlock(&priv->cmd_lock);
 	}
 	return ret;
@@ -1429,6 +1460,8 @@ static int xlcan_probe(struct usb_interface *intf,
 	struct net_device *ndev;
 	struct xlcan_priv *priv;
 	char ident[80];
+	unsigned fw_major = 0, fw_minor = 0;
+	int ident_fields;
 	int ret;
 
 	if (intf->cur_altsetting->desc.bInterfaceNumber != XLCAN_IFACE)
@@ -1512,7 +1545,6 @@ static int xlcan_probe(struct usb_interface *intf,
 	mutex_init(&priv->cmd_lock);
 	skb_queue_head_init(&priv->txq);
 	priv->cur_bitrate = 0;
-	priv->listen_only = false;
 	priv->fw_last_txrc = XLCAN_FW_TXRC_NOTRUN;
 	usb_set_intfdata(intf, priv);
 
@@ -1545,13 +1577,29 @@ static int xlcan_probe(struct usb_interface *intf,
 		goto err_ident;
 	}
 
+	/* Versions-Gate wie bei den Diag-Laengen: nur FW >= 0.5 darf
+	 * LOOPBACK und 3_SAMPLES anbieten/bekommen. Der Prefix-Gate
+	 * und damit die Bindung älterer FW bleiben unveraendert. */
+	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
+			      &fw_major, &fw_minor);
+	priv->fw_supports_v05 = ident_fields == 2 &&
+		(fw_major > 0 || (fw_major == 0 && fw_minor >= 5));
+	if (ident_fields != 2)
+		dev_warn(&intf->dev,
+			 "Ident '%s' ohne parsebare Version; LOOPBACK/3_SAMPLES aus\n",
+			 ident);
+
 	ndev->netdev_ops = &xlcan_netdev_ops;
 	priv->can.bittiming_const = &xlcan_bittiming_const;
 	priv->can.do_set_bittiming = xlcan_do_set_bittiming;
 	priv->can.do_set_mode = xlcan_do_set_mode;
 	priv->can.do_get_state = xlcan_do_get_state;
 	priv->can.do_get_berr_counter = xlcan_do_get_berr_counter;
-	priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY;
+	priv->can.ctrlmode_supported = CAN_CTRLMODE_LISTENONLY |
+				       CAN_CTRLMODE_BERR_REPORTING;
+	if (priv->fw_supports_v05)
+		priv->can.ctrlmode_supported |= CAN_CTRLMODE_LOOPBACK |
+						CAN_CTRLMODE_3_SAMPLES;
 	/* Kernel ~7.0: can_priv.clock_freq ist zu can.clock.freq
 	 * geworden (gruppiertes struct can_clock). */
 	priv->can.clock.freq = 8000000;

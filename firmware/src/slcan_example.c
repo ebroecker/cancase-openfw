@@ -15,7 +15,8 @@
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
  *                              bit1 busoff-policy (v0.3: 1 = AUTO
- *                              default, 0 = NOTIFY/host-controlled);
+ *                              default, 0 = NOTIFY/host-controlled),
+ *                              bit2 loopback, bit3 triple-sampling (v0.5);
  *                              runs the full proven re-init
  *   op 0x66 soft reboot     -> WDT off, jump to boot code (no reply)
  */
@@ -262,7 +263,7 @@ static void slc_poll(void) {
         usb_transport_send(r, 16u + 1u + (uint32_t)n * 20u);
         return;
     }
-    if (op == 0x22u) {                       /* config: a=bitrate, b=flags (bit1 = busoff-policy) */
+    if (op == 0x22u) {                       /* config: a=bitrate, b=flags (bit0..3) */
         uint32_t a = (uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8) |
                      ((uint32_t)cmd[10] << 16) | ((uint32_t)cmd[11] << 24);
         uint32_t b = (uint32_t)cmd[12] | ((uint32_t)cmd[13] << 8) |
@@ -272,7 +273,12 @@ static void slc_poll(void) {
         cfg.bitrate = a ? a : 500000u;
         cfg.acceptance_mask = 0xFFFFFFFFu;
         cfg.listen_only = (b & 1u) != 0u;
+        cfg.loopback = (b & 4u) != 0u;
+        cfg.triple_sampling = (b & 8u) != 0u;
         cfg.use_raw_btr = false; cfg.btr0 = cfg.btr1 = 0;
+        /* v0.5: bit2 = loopback (STM + SRR), bit3 = triple-sampling
+         * (BTR1.SAM, nur bis 500 kbit/s). Das bestehende
+         * Command-/Payload-Layout und die Bits 0/1 bleiben unveraendert. */
         /* v0.3 M2: b bit1 = busoff-policy. 1 = AUTO (FW-Default,
          * abwaertskompatibel), 0 = NOTIFY (Host entscheidet per
          * restart_ms / restart; Kernel-Treiber fordert 0 an). */

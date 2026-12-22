@@ -51,6 +51,7 @@
 #define CMR_RRB   0x04   /* release RX buffer: ALWAYS after RX */
 #define CMR_CDO   0x08   /* clear data overrun                 */
 #define CMR_AT    0x02   /* abort transmit                     */
+#define CMR_SRR   0x10   /* self reception request (loopback)  */
 /* SR bits */
 #define SR_RBS    0x01
 #define SR_DOS    0x02
@@ -104,6 +105,7 @@ static void hal_read_pace(void) {
 typedef struct {
     can_state_t           state;
     can_busoff_policy_t   busoff_policy;
+    bool                  loopback;
     uint32_t              rx_count, tx_count, busoff_count;
     uint32_t              bus_error_count, arb_lost_count, overrun_count;
     uint32_t              err_passive_count, err_warning_count;
@@ -124,6 +126,11 @@ void can_test_reset(void)
 void can_test_set_state(can_channel_t ch, can_state_t state)
 {
     ctx[ch].state = state;
+}
+
+void can_test_set_loopback(can_channel_t ch, bool loopback)
+{
+    ctx[ch].loopback = loopback;
 }
 #endif
 
@@ -189,6 +196,10 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     unsigned k;
     if (cfg->use_raw_btr) { btr0 = cfg->btr0; btr1 = cfg->btr1; }
     else if (can_btr_for_bitrate(cfg->bitrate, &btr0, &btr1)) return -1;
+    /* Triple-Sampling ist BTR1.SAM (Bit 7), nicht MOD. SAM ist nur
+     * bis einschliesslich 500 kbit/s zulaessig. */
+    if (cfg->triple_sampling && cfg->bitrate <= 500000u)
+        btr1 |= 0x80u;
 
     /* RM entry WITH poll (proven: write |1, read back, 10 x 1 ms) */
     for (k = 0; k < 10u; k++) {
@@ -214,6 +225,10 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_AFM);   /* single filter*/
     if (cfg->listen_only)
         can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_LOM);
+    /* STM allein ist kein Loopback: zum Selbst-Empfang wird beim TX
+     * zusaetzlich CMR.SRR (self reception request) benoetigt. */
+    if (cfg->loopback)
+        can[SJA_MOD] = (uint8_t)(can[SJA_MOD] | MOD_STM);
 
     /* RM leave WITH poll (0x62) */
     can[SJA_MOD] = (uint8_t)(can[SJA_MOD] & (uint8_t)~MOD_RM);
@@ -264,6 +279,7 @@ int can_init_channel(can_channel_t ch, const can_config_t *cfg)
     if (sja_full_init(ch, cfg)) return -1;
     if (engine_channel_start(ch)) return -1;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
+    ctx[ch].loopback = cfg->loopback;
     ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
     return 0;
 }
@@ -346,7 +362,9 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         win[1] = (uint8_t)(v >> 8); win[2] = (uint8_t)v;
         if (!f->rtr) for (int i = 0; i < f->dlc; i++) win[3 + i] = f->data[i];
     }
-    SJA_WRITE(ch, SJA_CMR, CMR_TR);    /* production mode, auto-retry */
+    /* Loopback benötigt STM + SRR; die zurückkommenden Frames laufen
+     * über can_poll_frame() in den normalen RX-Pfad (op 0x21). */
+    SJA_WRITE(ch, SJA_CMR, ctx[ch].loopback ? CMR_SRR : CMR_TR);
     ctx[ch].tx_count++;
     /* NOTE: do NOT "verify" via TXB readback (stale mirror). Success is
      * observed at the next can_get_status(): SR/IR/TXERR. */

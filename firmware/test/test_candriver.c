@@ -8,7 +8,8 @@ static int failures;
     printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
 #ifdef HOST_TESTS
-enum { TEST_SJA_IR = 0x03, TEST_SJA_SR = 0x02, TEST_SJA_ALC = 0x0B,
+enum { TEST_SJA_MOD = 0x00, TEST_SJA_CMR = 0x01, TEST_SJA_SR = 0x02,
+       TEST_SJA_IR = 0x03, TEST_SJA_BTR1 = 0x07, TEST_SJA_ALC = 0x0B,
        TEST_SJA_ECC = 0x0C, TEST_SJA_RXERR = 0x0E, TEST_SJA_TXERR = 0x0F };
 
 static void test_error_decode(void)
@@ -94,6 +95,55 @@ static void test_error_decode_individual_bits(void)
         CHECK(s.last_ecc == 0x34 && s.last_alc == 0x12);
     }
 }
+
+static void test_ctrlmode(void)
+{
+    can_config_t cfg = {0};
+    can_frame_t frame = { .id = 0x123, .dlc = 0 };
+
+    /* Loopback: STM wird vor dem RM-Leave gesetzt. */
+    host_sja_mock_reset();
+    cfg.bitrate = 500000;
+    cfg.loopback = true;
+    CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
+    CHECK((host_sja_regs[0][TEST_SJA_MOD] & 0x04u) != 0);
+
+    /* SAM bei 500 kbit/s: BTR1.Bit7 wird gesetzt. */
+    host_sja_mock_reset();
+    cfg = (can_config_t){ .bitrate = 500000, .triple_sampling = true };
+    CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_BTR1] == 0x9C);
+
+    /* SAM-Gate bei 1 Mbit/s: kein zusaetzliches Bit7. */
+    host_sja_mock_reset();
+    cfg = (can_config_t){ .bitrate = 1000000, .triple_sampling = true };
+    CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_BTR1] == 0x14);
+    CHECK((host_sja_regs[0][TEST_SJA_BTR1] & 0x80u) == 0);
+
+    /* Ohne Triple-Sampling bleibt der bewährte 500k-BTR1-Wert. */
+    host_sja_mock_reset();
+    cfg = (can_config_t){ .bitrate = 500000 };
+    CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_BTR1] == 0x1C);
+
+    /* Loopback-TX verwendet SRR statt TR; Normal-TX bleibt TR. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    can_test_set_loopback(CAN_CH0, true);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS */
+    CHECK(can_send_frame(CAN_CH0, &frame) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x10);
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    can_test_set_loopback(CAN_CH0, false);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    CHECK(can_send_frame(CAN_CH0, &frame) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01);
+}
 #endif
 
 int main(void)
@@ -142,6 +192,7 @@ int main(void)
 #ifdef HOST_TESTS
     test_error_decode();
     test_error_decode_individual_bits();
+    test_ctrlmode();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

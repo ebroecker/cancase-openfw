@@ -1,11 +1,12 @@
-# xlcan — wire protocol of the openfw firmware v0.4
+# xlcan — wire protocol of the openfw firmware v0.5
 
 This document describes the wire protocol implemented by the openfw
 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). The USB
 transport facts are the proven v0.2 facts (end-to-end chain green
-2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4 op-0x22/op-0x46
-extensions are documented from the firmware source; the host test
-suite and `probe-build` pass, while hardware validation is pending.
+2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4/v0.5
+op-0x22/op-0x46 extensions are documented from the firmware source;
+the host test suite and `probe-build` pass, while hardware validation
+is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 
 ## 1. USB basics
@@ -66,7 +67,7 @@ reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.4`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.5`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver.
 
@@ -102,19 +103,22 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   `u32 flags LE`: bit 0 = listen-only; bit 1 = bus-off policy in
   firmware v0.3: `1` = AUTO (firmware default), `0` = NOTIFY
   (host-controlled recovery via `restart-ms`/`restart`). Firmware
-  v0.2 ignores bit 1 and remains in AUTO policy.
+  v0.2 ignores bit 1 and remains in AUTO policy. In firmware v0.5,
+  bit 2 = loopback (MOD.STM plus CMR.SRR) and bit 3 = triple-sampling
+  (BTR1.SAM, only at bitrates up to 500 kbit/s). The existing command
+  layout and bits 0/1 are unchanged.
 - The firmware then runs the FULL proven re-init (SJA1000 8 MHz,
   BTR0/BTR1 derivation, acceptance mask 0xFFFFFFFF, ring reset,
   bus-off recovery according to the selected policy) — idempotent.
-  Bitrate 0 -> firmware default 500000. xlcan v0.3 requests NOTIFY
+  Bitrate 0 -> firmware default 500000. xlcan v0.4 requests NOTIFY
   by clearing bit 1.
 - Reply payload: 1 init-result byte: `0` = ok,
   `1` = can_init_channel failed (header status stays 0).
 
 ### op 0x46 — diagnostics
 - Command: plen = 0.
-- Reply payload: 42 B for firmware v0.4, 28 B for v0.3, or 26 B for
-  v0.2; offsets are relative to the payload start:
+- Reply payload: 42 B for firmware v0.4 and later, 28 B for v0.3, or
+  26 B for v0.2; offsets are relative to the payload start:
 
 ```
 [0]  hal_rc          [1]  restore_err     [2]  can_init_rc
@@ -131,8 +135,8 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 [38..41] u32 overrun_count LE            (v0.4+)
 ```
 
-For v0.4 the header length and actual transfer are both 42 B payload
-bytes, so the complete reply is 58 B and fits in one 64 B USB chunk.
+For v0.4 and later the payload length is 42 B, so the complete reply is
+58 B and fits in one 64 B USB chunk.
 The ECC/ALC values are snapshots taken when an error IR flag is
 decoded; the counters are cumulative. Hosts must length-gate each
 extension so that 26-byte v0.2 and 28-byte v0.3 replies remain readable.
