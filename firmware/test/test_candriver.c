@@ -152,6 +152,60 @@ static void test_ctrlmode(void)
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01);
 }
 
+static unsigned mock_write_count;
+static unsigned mock_non_mod_write_count;
+
+static void host_reject_rm(unsigned ch, unsigned reg, uint8_t value)
+{
+    mock_write_count++;
+    if (reg != TEST_SJA_MOD) mock_non_mod_write_count++;
+    if (reg == TEST_SJA_MOD && (value & 0x01u))
+        host_sja_regs[ch][TEST_SJA_MOD] = value & (uint8_t)~0x01u;
+}
+
+static void test_clear_error_counters(void)
+{
+    can_status_t status;
+
+    /* Erfolg: beide Zaehler auf 0, RM verlassen und RAM-Fehlerstand aktiv. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_TXERR] = 0x60;
+    host_sja_regs[0][TEST_SJA_RXERR] = 0x81;
+    CHECK(can_clear_error_counters(CAN_CH0) == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_RXERR] == 0);
+    CHECK((host_sja_regs[0][TEST_SJA_MOD] & 0x01u) == 0);
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.err == CAN_ERR_ACTIVE);
+
+    /* RM-Readback verweigert: zehn MOD-Versuche, aber kein anderer Write. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_TXERR] = 0x60;
+    host_sja_regs[0][TEST_SJA_RXERR] = 0x81;
+    mock_write_count = 0;
+    mock_non_mod_write_count = 0;
+    host_sja_write_hook = host_reject_rm;
+    CHECK(can_clear_error_counters(CAN_CH0) == -1);
+    CHECK(mock_write_count == 10);
+    CHECK(mock_non_mod_write_count == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 0x60);
+    CHECK(host_sja_regs[0][TEST_SJA_RXERR] == 0x81);
+
+    /* OFF-Gate: weder Register-Reads noch Writes. */
+    can_test_reset();
+    host_sja_mock_reset();
+    mock_write_count = 0;
+    mock_non_mod_write_count = 0;
+    host_sja_write_hook = host_reject_rm;
+    CHECK(can_clear_error_counters(CAN_CH0) == -1);
+    CHECK(host_sja_read_count == 0);
+    CHECK(mock_write_count == 0);
+}
+
 static void host_tx_bus_error(unsigned ch, unsigned reg, uint8_t value)
 {
     if (reg == TEST_SJA_CMR && (value == 0x01u || value == 0x10u)) {
@@ -369,6 +423,7 @@ int main(void)
     test_error_decode();
     test_error_decode_individual_bits();
     test_ctrlmode();
+    test_clear_error_counters();
     test_tx_completion();
     test_ch1_path();
 #endif

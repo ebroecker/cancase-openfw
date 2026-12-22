@@ -13,10 +13,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.9";
+    "openfw cancase-openfw v0.10";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.9-selftest";
+    "openfw cancase-openfw v0.10-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */

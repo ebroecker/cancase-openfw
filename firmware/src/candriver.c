@@ -255,6 +255,39 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     return 0;
 }
 
+int can_clear_error_counters(can_channel_t ch)
+{
+    unsigned k;
+
+    if (ch != CAN_CH0 && ch != CAN_CH1) return -1;
+    if (ctx[ch].state == CAN_ST_OFF) return -1;  /* kein SJA-Zugriff */
+
+    /* Nur MOD und TEC/REC: keine BTR-/Filter-/IER-/CDR- oder Engine-
+     * Zugriffe. Die Makros bilden dieselben Readback-Gates wie 0x61/0x62
+     * und lassen den Host-Mock einen verweigerten RM-Eintritt simulieren. */
+    for (k = 0; k < 10u; k++) {
+        SJA_WRITE(ch, SJA_MOD,
+                  (uint8_t)(SJA_READ(ch, SJA_MOD) | MOD_RM));
+        hal_busy_wait_ms(1);
+        if (SJA_READ(ch, SJA_MOD) & MOD_RM) break;
+    }
+    if (!(SJA_READ(ch, SJA_MOD) & MOD_RM)) return -1;
+
+    SJA_WRITE(ch, SJA_TXERR, 0x00);
+    SJA_WRITE(ch, SJA_RXERR, 0x00);
+
+    SJA_WRITE(ch, SJA_MOD,
+              (uint8_t)(SJA_READ(ch, SJA_MOD) & (uint8_t)~MOD_RM));
+    for (k = 0; k < 10u; k++) {
+        hal_busy_wait_ms(5);
+        if (!(SJA_READ(ch, SJA_MOD) & MOD_RM)) break;
+    }
+    if (SJA_READ(ch, SJA_MOD) & MOD_RM) return -1;
+
+    ctx[ch].err = CAN_ERR_ACTIVE;
+    return 0;
+}
+
 /* ---- engine-side channel start (stage-29 chain, proven order) ----------- */
 static int engine_channel_start(can_channel_t ch)
 {

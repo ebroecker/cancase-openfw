@@ -11,6 +11,7 @@
  *   op 0x33 identity        -> payload = ASCII fw_ident
  *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, channel,
  *                              u32 id LE, data[8]}, reply = 1 B Status
+ *   op 0x24 counter reset   -> payload = 1 B Kanal, reply = 1 B rc
  *   op 0x48 TX trace        -> payload = 16 B Completion-Snapshot
  *                              (SR/IR/ECC/TEC vorher/nachher/RC), RAM-only
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
@@ -285,6 +286,24 @@ static void slc_poll(void) {
             int trc = can_send_frame((can_channel_t)ch, &f); /* nach Reply */
             g_last_tx_rc[ch] = trc;
         }
+        return;
+    }
+    if (op == 0x24u) {                       /* TEC/REC reset, 1 B channel */
+        uint8_t r[17];
+        int ch = (pl2 == 1u && cmd[8] <= (uint8_t)CAN_CH1) ?
+                 (int)cmd[8] : -1;
+        int rc;
+
+        if (ch < 0) {                   /* Payload/Kanal ungueltig */
+            r[16] = 2u;
+            usb_transport_reply_hdr(r, op, 0u, 1u);
+            usb_transport_send(r, 17u);
+            return;
+        }
+        rc = can_clear_error_counters((can_channel_t)ch);
+        r[16] = (rc == 0) ? 0u : 1u;
+        usb_transport_reply_hdr(r, op, 0u, 1u);
+        usb_transport_send(r, 17u);
         return;
     }
     if (op == 0x21u) {                       /* RX poll: drain ring, 20 B/slot */

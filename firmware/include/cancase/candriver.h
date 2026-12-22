@@ -91,6 +91,7 @@ typedef struct {
 /* ---- lifecycle ---------------------------------------------------------- */
 int  can_init_channel(can_channel_t ch, const can_config_t *cfg);
 int  sja_full_init(can_channel_t ch, const can_config_t *cfg);
+int  can_clear_error_counters(can_channel_t ch); /* nur RM + TEC/REC */
 int  can_set_state(can_channel_t ch, can_state_t st);
 int  can_set_baudrate(can_channel_t ch, uint32_t bitrate); /* only in STOPPED/RM */
 int  can_set_btr(can_channel_t ch, uint8_t btr0, uint8_t btr1);   /* ditto */

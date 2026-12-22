@@ -2,7 +2,7 @@
 """xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW >= 0.8.
 
 PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x22/
-0x23/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
+0x23/0x24/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
 Kernelbeteiligung. Nutzt die ueber 60 Laeufe bewaehrte Transportlogik aus
 ep0_probe.py (0x90-Marker-
 Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
@@ -10,6 +10,7 @@ Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
 Nutzung:
     sudo python3 xlcan_probe.py                       # Ident + Diag
     sudo python3 xlcan_probe.py --bitrate 500000
+    sudo python3 xlcan_probe.py --clear-counters --channel 0
     sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
     sudo python3 xlcan_probe.py --listen-only --bitrate 500000
 
@@ -343,6 +344,10 @@ def main():
     ap.add_argument("--bitrate", type=int, help="op 0x22: Bitrate setzen")
     ap.add_argument("--listen-only", action="store_true",
                     help="op 0x22: Listen-Only-Flag")
+    ap.add_argument("--clear-counters", action="store_true",
+                    help="op 0x24: TEC/REC des Kanals nullen und via 0x46 pruefen")
+    ap.add_argument("--channel", type=int, choices=(0, 1), default=0,
+                    help="Kanal fuer --clear-counters (default 0)")
     ap.add_argument("--tx", metavar="SLCAN",
                     help="t/T/r/R-Notation als op 0x23 senden, "
                          "z. B. 't1234DEADBEEF'")
@@ -391,6 +396,24 @@ def main():
         log("op 0x22 bitrate=%d listen=%d: %s" %
             (args.bitrate, flags, "GRUEN" if ok else "FEHLER"))
         urteil.append("0x22 %s" % ("GRUEN" if ok else "ROT"))
+        if not ok:
+            sys.exit(3)
+
+    # 0x24 Error-Counter-Reset (optional), danach 0x46-Kontrolle
+    if args.clear_counters:
+        ch = args.channel
+        r = send_op(dev, 0x24, bytes([ch]))
+        rc = r[16] if r is not None and len(r) >= 17 else -1
+        log("op 0x24 clear counters ch=%d: rc=%d" % (ch, rc))
+
+        r = send_op(dev, 0x46, bytes([ch]))
+        txerr = rxerr = None
+        if r is not None and len(r) >= 16 + 42:
+            p = r[16:]
+            txerr, rxerr = p[26], p[27]
+        log("op 0x46 nach Reset: txerr=%s rxerr=%s" % (txerr, rxerr))
+        ok = rc == 0 and txerr == 0 and rxerr == 0
+        urteil.append("0x24 %s" % ("GRUEN" if ok else "ROT"))
         if not ok:
             sys.exit(3)
 

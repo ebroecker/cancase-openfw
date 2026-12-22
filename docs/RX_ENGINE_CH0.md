@@ -321,3 +321,48 @@ The BUS-OFF-via-cable-disconnect expectation below was disproved by the
   consecutive identical failures can therefore be coalesced or missed between
   DIAG polls. This pre-existing accounting limitation was not changed. Op 0x48
   now provides a sequence number for a future event-based accounting fix.
+
+## Op 0x24 error counter reset (FW v0.10)
+
+### Motivation and scope
+
+RXERR=129 can persist across driver reloads because the external SJA1000 and
+its counters survive while the firmware remains loaded. AN97076 section
+5.2.1 permits TEC/REC writes only in Reset Mode. Op 0x22 also clears the
+counters, but performs a full channel re-initialization and carries the
+parked re-init wedge risk. Op 0x24 is the smaller diagnostic tool for this
+specific case.
+
+`can_clear_error_counters()` rejects OFF or invalid channels without SJA
+access. Otherwise it enters RM with the proven 10 x 1 ms readback poll,
+clears only TXERR and RXERR, and leaves RM with the proven 10 x 5 ms
+readback poll. It does not touch BTR, ACR/AMR, IER, CDR, engine registers,
+TX completion, or the CMR.AT gate. Success sets the RAM error state to
+ACTIVE. The op takes exactly one channel byte and replies with one result
+byte: 0 = ok, 1 = error, 2 = invalid channel/payload. Op 0x46/0x48 layouts
+are unchanged, and the driver does not issue 0x24 after 0x22.
+
+### Probe usage
+
+```bash
+python3 xlcan_probe.py --clear-counters --channel 0
+```
+
+The probe logs the op-0x24 result, reads op 0x46 for the same channel, and
+requires both `txerr` and `rxerr` to be zero. The firmware identity is
+`openfw cancase-openfw v0.10` (`v0.10-selftest` in the selftest variant).
+The existing strict driver token parser already accepts v0.10, so no driver
+source change was needed; bind-time dmesg verification remains a hardware
+acceptance step.
+
+### Software verification
+
+- `make -C firmware test BUILD=build-err-reset`: all three host suites report
+  `ALL PASS`, including counter clear, RM refusal without non-MOD writes, and
+  the OFF gate without register access.
+- `make -C firmware probe-build BUILD=build-err-reset`: successful with
+  arm-none-eabi-gcc 14.2.1. Image: 56772 B, MD5
+  `01a24fafbeb33dd9591edc08579a046c`, identity
+  `openfw cancase-openfw v0.10`.
+- A harness built from the unchanged driver parser function accepts v0.10 and
+  v0.10-selftest, rejects v0.9.1, and passes the existing minimum-0.8 check.
