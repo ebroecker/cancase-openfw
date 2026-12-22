@@ -96,3 +96,30 @@ connected to the oracle. They, including their error-counter readings, are
 excluded from the conclusion. A preparation build without `EP0_PROBE` was
 created for A/B diagnosis but was not needed and was not flashed. The release
 image and firmware identity remain unchanged.
+
+## TX-TEC-Trace
+
+**BEWIESEN (acceptance run 8):** with the CAN cable disconnected and normal
+mode confirmed (no `EACCES`), approximately 600 `cansend` attempts over 20 s
+did not reach BUS-OFF. The driver-reported `berr-counter` kept TXERR at 0 for
+the complete interval. The driver reads this value from op-0x46 payload byte
+`[26]`; RXERR is payload byte `[27]`.
+
+**INTERPRETATION:** the firmware path was reviewed and found consistent:
+`can_get_status()` reads SJA_TXERR at register `0x0F`, and the op-0x23 handler
+sends its reply before deferred `can_send_frame()` without re-initialization
+or a TEC clear. Separating the driver deferred-TX path from the SJA/engine TX
+path remains open. The probe monitor and its final op-0x46 summary now log
+TXERR/RXERR directly from payload bytes `[26]`/`[27]`.
+
+**OFFEN:** the result of the monitor TX experiment is still pending. It is to
+be run with the driver unloaded and the cable disconnected:
+
+```bash
+python3 xlcan_probe.py --bitrate 500000 --monitor 20 \
+    --tx "t123AA" --tx-every 0.1
+```
+
+The DIAG comparison of `tx`, `txerr`, `last_tx_rc`, and `busoff` will distinguish
+firmware/SJA transmission from the driver deferred-TX path, a TBS timeout, and
+a driver state-mapping issue.

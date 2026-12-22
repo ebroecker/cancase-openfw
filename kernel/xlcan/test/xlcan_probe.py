@@ -188,10 +188,10 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                             lost_total += lost
                     fw_rx = rxc
                     delivered_at_diag = delivered
-                    log("DIAG: rx=%d (+%d) tx=%d busoff=%d "
-                        "last_tx_rc=%d ring=%d/%d/%d lost=%d" %
-                        (rxc, rx_delta, txc, bo, last_txrc,
-                         p[16], p[17], p[18], max(0, lost)))
+                    log("DIAG: rx=%d (+%d) tx=%d busoff=%d last_tx_rc=%d "
+                        "txerr=%u rxerr=%u ring=%d/%d/%d lost=%d"
+                        % (rxc, rx_delta, txc, bo, last_txrc, p[26], p[27],
+                           p[16], p[17], p[18], max(0, lost)))
 
             # Periodischer TX (nur mit Orakel!)
             if tx_payload and now >= next_tx:
@@ -343,8 +343,9 @@ def main():
         txc, rxc, bo = struct.unpack_from("<III", p, 4)
         (last_txrc,) = struct.unpack_from("<i", p, 19)
         log("op 0x46: state=%d tx=%d rx=%d busoff=%d last_tx_rc=%d "
-            "ring=%d/%d/%d" %
-            (state, txc, rxc, bo, last_txrc, p[16], p[17], p[18]))
+            "txerr=%u rxerr=%u ring=%d/%d/%d" %
+            (state, txc, rxc, bo, last_txrc, p[26], p[27],
+             p[16], p[17], p[18]))
         urteil.append("0x46 GRUEN")
     else:
         urteil.append("0x46 ROT")
