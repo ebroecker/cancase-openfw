@@ -2,8 +2,9 @@
 """xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW >= 0.8.
 
 PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x22/
-0x23/0x21/0x46) sauber antworten, OHNE Kernelbeteiligung. Nutzt die
-ueber 60 Laeufe bewaehrte Transportlogik aus ep0_probe.py (0x90-Marker-
+0x23/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
+Kernelbeteiligung. Nutzt die ueber 60 Laeufe bewaehrte Transportlogik aus
+ep0_probe.py (0x90-Marker-
 Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
 
 Nutzung:
@@ -133,6 +134,37 @@ def tx_payload_from_slcan(line):
     return payload
 
 
+def read_tx_trace(dev, ch=0):
+    """Optionalen op-0x48-Snapshot lesen; alte FW darf ihn verweigern."""
+    r = send_op(dev, 0x48, bytes([ch]))
+    if r is None or len(r) < 16 + 16:
+        return None
+    p = r[16:]
+    return {
+        "seq": struct.unpack_from("<I", p, 0)[0],
+        "sr": p[4], "ir": p[5], "ecc": p[6], "err": p[7],
+        "tec_before": p[8], "tec_after": p[9], "rxerr": p[10],
+        "rc": struct.unpack_from("<b", p, 11)[0],
+        "polls": p[12], "valid": p[13],
+    }
+
+
+def tx_trace_text(t):
+    if t is None:
+        return "trace=unavailable"
+    return ("trace_seq=%u sr=0x%02X ir=0x%02X ecc=0x%02X err=%u "
+            "tec=%u->%u rxerr=%u completion_rc=%d polls=%u valid=%u" %
+            (t["seq"], t["sr"], t["ir"], t["ecc"], t["err"],
+             t["tec_before"], t["tec_after"], t["rxerr"], t["rc"],
+             t["polls"], t["valid"]))
+
+
+def log_tx_trace(dev, ch=0):
+    t = read_tx_trace(dev, ch)
+    log("TXTRACE: " + tx_trace_text(t))
+    return t
+
+
 def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
     """Dauerbetrieb wie spaeter der Treiber: RX-Poll-Loop + 1s-Diagnose-
     Zyklus (0x46) mit Ring-Overflow-Erkennung (rx-Delta vs. gelieferte
@@ -188,9 +220,12 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                             lost_total += lost
                     fw_rx = rxc
                     delivered_at_diag = delivered
+                    trace = read_tx_trace(dev)
                     log("DIAG: rx=%d (+%d) tx=%d busoff=%d last_tx_rc=%d "
-                        "txerr=%u rxerr=%u ring=%d/%d/%d lost=%d"
+                        "txerr=%u rxerr=%u err=%u fw_state=%u %s "
+                        "ring=%d/%d/%d lost=%d"
                         % (rxc, rx_delta, txc, bo, last_txrc, p[26], p[27],
+                           p[3], p[24], tx_trace_text(trace),
                            p[16], p[17], p[18], max(0, lost)))
 
             # Periodischer TX (nur mit Orakel!)
@@ -203,6 +238,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                 else:
                     log("TX: Status %d (Ergebnis via DIAG last_tx_rc)"
                         % r[16])
+                    log_tx_trace(dev)
 
             # RX-Poll
             r = send_op(dev, 0x21)
@@ -298,6 +334,8 @@ def main():
                 "Sende-Ergebnis nur via 0x46 last_tx_rc)" %
                 (args.tx.strip(), st))
             urteil.append("0x23 %s" % ("GRUEN" if st == 0 else "GELB"))
+            if st == 0:
+                log_tx_trace(dev)
 
     # 0x21 RX-Poll (optional)
     if args.rx:
@@ -339,13 +377,15 @@ def main():
     r = send_op(dev, 0x46, b"\0")
     if r is not None and len(r) >= 16 + 42:
         p = r[16:]
-        state = p[3]
+        err = p[3]
+        fw_state = p[24]
         txc, rxc, bo = struct.unpack_from("<III", p, 4)
         (last_txrc,) = struct.unpack_from("<i", p, 19)
-        log("op 0x46: state=%d tx=%d rx=%d busoff=%d last_tx_rc=%d "
-            "txerr=%u rxerr=%u ring=%d/%d/%d" %
-            (state, txc, rxc, bo, last_txrc, p[26], p[27],
-             p[16], p[17], p[18]))
+        trace = read_tx_trace(dev)
+        log("op 0x46: err=%d fw_state=%d tx=%d rx=%d busoff=%d "
+            "last_tx_rc=%d txerr=%u rxerr=%u %s ring=%d/%d/%d" %
+            (err, fw_state, txc, rxc, bo, last_txrc, p[26], p[27],
+             tx_trace_text(trace), p[16], p[17], p[18]))
         urteil.append("0x46 GRUEN")
     else:
         urteil.append("0x46 ROT")

@@ -112,13 +112,48 @@ static void t_diag_ch1(void)
 
     CHECK(slcan_build_diag_reply_ch(reply, sizeof reply, CAN_CH1) ==
           (int)SLCAN_DIAG_REPLY_LEN);
-    CHECK(p[3] == CAN_ST_OPERATIONAL);
+    CHECK(p[3] == CAN_ERR_ACTIVE);
+    CHECK(p[24] == CAN_ST_OPERATIONAL);
     CHECK(p[26] == 0x11 && p[27] == 0x22);
     CHECK(p[28] == 0x44 && p[29] == 0x33);
     CHECK(test_get_le32(&p[30]) == 1);
     CHECK(host_sja_read_log[0] == ((1u << 8) | 0x0B));
     CHECK(slcan_build_diag_reply_ch(reply, sizeof reply,
                                     (can_channel_t)2) == -1);
+}
+
+static void t_tx_trace_reply(void)
+{
+    uint8_t reply[SLCAN_TX_TRACE_REPLY_LEN];
+    const uint8_t *p = reply + 16;
+    can_frame_t frame = { .id = 0x123, .dlc = 0 };
+    unsigned reads;
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][0x02] = 0x0C;       /* TBS | TCS */
+    host_sja_regs[0][0x03] = 0x02;       /* TI */
+    host_sja_regs[0][0x0C] = 0x5A;       /* ECC */
+    host_sja_regs[0][0x0F] = 7;          /* TXERR */
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+
+    reads = host_sja_read_count;
+    CHECK(slcan_build_tx_trace_reply_ch(reply, sizeof reply, CAN_CH0) ==
+          (int)SLCAN_TX_TRACE_REPLY_LEN);
+    CHECK(host_sja_read_count == reads); /* RAM-only, kein IR-Clear */
+    CHECK(SLCAN_TX_TRACE_PAYLOAD_LEN == 16u);
+    CHECK(SLCAN_TX_TRACE_REPLY_LEN == 32u);
+    CHECK(reply[4] == 0x48 && reply[12] == 16);
+    CHECK(test_get_le32(&p[0]) == 1);
+    CHECK((p[4] & 0x08u) != 0 && p[5] == 0x02 && p[6] == 0x5A);
+    CHECK(p[7] == CAN_ERR_ACTIVE);
+    CHECK(p[8] == 7 && p[9] == 7 && p[10] == 0);
+    CHECK((int8_t)p[11] == CAN_TX_OK && p[12] == 1 && p[13] == 1);
+    CHECK(p[14] == 0 && p[15] == 0);
+    CHECK(slcan_build_tx_trace_reply_ch(reply, 16, CAN_CH0) == -1);
+    CHECK(slcan_build_tx_trace_reply_ch(reply, sizeof reply,
+                                        (can_channel_t)2) == -1);
 }
 
 static void t_rx_channel_tags(void)
@@ -190,6 +225,7 @@ int main(void)
     t_bin_tx();
     t_diag_ch1();
     t_diag_v4_layout();
+    t_tx_trace_reply();
     t_rx_channel_tags();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);

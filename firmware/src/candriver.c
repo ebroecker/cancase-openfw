@@ -71,6 +71,11 @@
 #define IR_ALI    0x40
 #define IR_EWI    0x80
 
+/* Ein klassischer Frame ist auch bei 125 kbit/s deutlich kürzer als
+ * 10 ms. Auto-Retry ohne ACK kann länger dauern; dann meldet der
+ * Completion-Timeout den weiterhin nicht bestaetigten Sendeversuch. */
+#define CAN_TX_COMPLETION_POLLS 10u
+
 /* READ PACING (9.41.4, stage-29 finding): bursts of SJA reads return
  * stale values AND destabilize the FPGA window / engine (openfw first
  * hardware run v1.07: un-paced MHz-rate SR polling by task_can_rx killed
@@ -104,12 +109,14 @@ static void hal_read_pace(void) {
 
 typedef struct {
     can_state_t           state;
+    can_error_state_t     err;
     can_busoff_policy_t   busoff_policy;
     bool                  loopback;
     uint32_t              rx_count, tx_count, busoff_count;
     uint32_t              bus_error_count, arb_lost_count, overrun_count;
     uint32_t              err_passive_count, err_warning_count;
     uint8_t               last_ecc, last_alc;
+    can_tx_trace_t        tx_trace;
 } chan_ctx_t;
 
 static chan_ctx_t ctx[2];
@@ -168,7 +175,11 @@ can_error_state_t can_error_state_from(uint8_t txerr) {
     /* NOTE: at bus-off the register reads 127 (documented), but a live
      * error-active node can also be at 127. BUS-OFF is decided by SR.BS
      * in can_get_status(), never by TXERR alone. */
-    if (txerr >= 128) return CAN_ERR_PASSIVE;   /* 128..255 */
+    return can_error_state_from_counters(txerr, 0);
+}
+
+can_error_state_t can_error_state_from_counters(uint8_t txerr, uint8_t rxerr) {
+    if (txerr >= 128u || rxerr >= 128u) return CAN_ERR_PASSIVE;
     return CAN_ERR_ACTIVE;
 }
 
@@ -293,6 +304,7 @@ int can_init_channel(can_channel_t ch, const can_config_t *cfg)
     if (sja_full_init(ch, cfg)) return -1;
     if (engine_channel_start(ch)) return -1;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
+    ctx[ch].err = CAN_ERR_ACTIVE;       /* sja_full_init hat TEC im RM genullt */
     ctx[ch].loopback = cfg->loopback;
     ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
     return 0;
@@ -333,6 +345,67 @@ void can_close_channel(can_channel_t ch)
     hal_transceiver_disable(ch);       /* 0x2c424 mirror: e6-clear FIRST */
     SJA_WRITE(ch, SJA_MOD, MOD_RM);
     ctx[ch].state = CAN_ST_OFF;
+    ctx[ch].err = CAN_ERR_ACTIVE;
+}
+
+/* Gemeinsamer SJA-Snapshot fuer Status und TX-Completion. ALC/ECC stehen
+ * vor IR (AN97076); diese Funktion enthaelt den EINZIGEN IR-Read, weil
+ * das Register clear-on-read ist. */
+typedef struct {
+    uint8_t alc, ecc, ir, sr, txerr, rxerr;
+} can_reg_snapshot_t;
+
+static void can_sample_registers(can_channel_t ch, can_reg_snapshot_t *s)
+{
+    s->alc = SJA_READ(ch, SJA_ALC);
+    s->ecc = SJA_READ(ch, SJA_ECC);
+    s->ir = SJA_READ(ch, SJA_IR);
+    s->sr = SJA_READ(ch, SJA_SR);
+    s->txerr = SJA_READ(ch, SJA_TXERR);
+    s->rxerr = SJA_READ(ch, SJA_RXERR);
+}
+
+static can_error_state_t can_error_from_snapshot(const can_reg_snapshot_t *s)
+{
+    if (s->sr & SR_BS) return CAN_BUSOFF;
+    return can_error_state_from_counters(s->txerr, s->rxerr);
+}
+
+static void can_decode_events(can_channel_t ch, const can_reg_snapshot_t *s)
+{
+    if (s->ir & IR_BEI) ctx[ch].bus_error_count++;
+    if (s->ir & IR_ALI) ctx[ch].arb_lost_count++;
+    if (s->ir & IR_DOI) ctx[ch].overrun_count++;
+    if (s->ir & IR_EPI) ctx[ch].err_passive_count++;
+    if (s->ir & IR_EWI) ctx[ch].err_warning_count++;
+    if (s->ir & (IR_DOI | IR_EPI | IR_BEI | IR_ALI | IR_EWI)) {
+        ctx[ch].last_ecc = s->ecc;
+        ctx[ch].last_alc = s->alc;
+    }
+    ctx[ch].err = can_error_from_snapshot(s);
+}
+
+static void can_sample_and_decode(can_channel_t ch, can_reg_snapshot_t *s)
+{
+    can_sample_registers(ch, s);
+    can_decode_events(ch, s);
+}
+
+/* Freestanding ohne libc: keine Struct-Zuweisung, aus der GCC memcpy
+ * machen koennte. */
+static void can_tx_trace_copy(can_tx_trace_t *dst, const can_tx_trace_t *src)
+{
+    dst->sequence = src->sequence;
+    dst->sr = src->sr;
+    dst->ir = src->ir;
+    dst->ecc = src->ecc;
+    dst->err = src->err;
+    dst->tec_before = src->tec_before;
+    dst->tec_after = src->tec_after;
+    dst->rxerr_after = src->rxerr_after;
+    dst->rc = src->rc;
+    dst->polls = src->polls;
+    dst->valid = src->valid;
 }
 
 /* ---- data path ---------------------------------------------------------- */
@@ -340,8 +413,8 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f);
 
 int can_send_frame(can_channel_t ch, const can_frame_t *f)
 {
-    if (ctx[ch].state != CAN_ST_OPERATIONAL) return -1;   /* -1: not initialized */
-    if (!f) return -1;
+    if (ctx[ch].state != CAN_ST_OPERATIONAL) return CAN_TX_ERR_STATE;
+    if (!f) return CAN_TX_ERR_STATE;
     /* Phase B: TX copy loops must use the capped DLC (can_fi_from_frame
      * caps, but the data loops below used f->dlc raw — a dlc>8 frame from
      * a malformed host line would write past win[3+7/win[5+7]). */
@@ -354,15 +427,17 @@ int can_send_frame(can_channel_t ch, const can_frame_t *f)
 
 static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
 {
+    uint8_t sr = 0;
+    uint8_t tec_before;
+    unsigned k;
+
     /* TBS poll with timeout (10 x ~1 ms), proven P26-style pacing */
-    {
-        unsigned k;
-        for (k = 0; k < 10u; k++) {
-            if (SJA_READ(ch, SJA_SR) & SR_TBS) break;
-            hal_busy_wait_ms(1);
-        }
-        if (!(SJA_READ(ch, SJA_SR) & SR_TBS)) return -2;
+    for (k = 0; k < 10u; k++) {
+        sr = SJA_READ(ch, SJA_SR);
+        if (sr & SR_TBS) break;
+        hal_busy_wait_ms(1);
     }
+    if (!(sr & SR_TBS)) return CAN_TX_ERR_TBS_TIMEOUT;
 
     volatile uint8_t *win = (volatile uint8_t *)(SJA_BASE(ch) + SJA_WIN);
     win[0] = can_fi_from_frame(f);
@@ -376,13 +451,67 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         win[1] = (uint8_t)(v >> 8); win[2] = (uint8_t)v;
         if (!f->rtr) for (int i = 0; i < f->dlc; i++) win[3 + i] = f->data[i];
     }
+
+    /* NUR lesen: TEC/REC duerfen laut AN97076 nur im Reset Mode
+     * geschrieben werden. Der Hardware-Zaehler bleibt die einzige Quelle. */
+    tec_before = SJA_READ(ch, SJA_TXERR);
     /* Loopback benötigt STM + SRR; die zurückkommenden Frames laufen
      * über can_poll_frame() in den normalen RX-Pfad (op 0x21). */
     SJA_WRITE(ch, SJA_CMR, ctx[ch].loopback ? CMR_SRR : CMR_TR);
-    ctx[ch].tx_count++;
-    /* NOTE: do NOT "verify" via TXB readback (stale mirror). Success is
-     * observed at the next can_get_status(): SR/IR/TXERR. */
-    return 0;
+    ctx[ch].tx_count++;                 /* Submission, nicht Erfolg */
+
+    /* Diagnose und echte Completion: nach CMR auf TCS/BS warten. Ein
+     * Timeout ist "nicht bestaetigt", weil Auto-Retry noch laufen kann. */
+    {
+        can_reg_snapshot_t s;
+        can_tx_trace_t trace;
+        uint8_t polls = 0;
+        int rc;
+
+        sr = 0;
+        for (k = 0; k < CAN_TX_COMPLETION_POLLS; k++) {
+            polls++;
+            sr = SJA_READ(ch, SJA_SR);
+            if (sr & (SR_TCS | SR_BS)) break;
+            hal_busy_wait_ms(1);
+        }
+
+        /* ECC vor IR; der gemeinsame Sampler dekodiert zugleich alle
+         * inzwischen pending Fehlerereignisse genau einmal. */
+        can_sample_and_decode(ch, &s);
+        if (s.sr & SR_BS)
+            rc = CAN_TX_ERR_BUSOFF;
+        else if ((s.sr & SR_TCS) && (s.ir & IR_TI) &&
+                 s.txerr < 128u && s.rxerr < 128u)
+            /* TI allein ist kein Erfolg (kann auch Abort melden); BEI kann
+             * von RX oder einem frueheren Fehler stammen und vetoed ein
+             * bestaedigtes TCS+TI nicht. */
+            rc = CAN_TX_OK;
+        else if ((s.ir & IR_TI) && !(s.sr & SR_TCS))
+            rc = CAN_TX_ERR_NOT_CONFIRMED;  /* Abort: TI, aber TCS incomplete */
+        else if (s.ir & IR_BEI)
+            rc = CAN_TX_ERR_BUS;
+        else if (!(s.sr & SR_TCS))
+            rc = CAN_TX_ERR_COMPLETION_TIMEOUT;
+        else
+            /* PROJEKT-BEWIS v0.99: Error-passive bricht ohne Retransmission
+             * ab; TCS/TI ist dann Abort-Bestaetigung, kein Sendeerfolg. */
+            rc = CAN_TX_ERR_NOT_CONFIRMED;
+
+        trace.sequence = ctx[ch].tx_trace.sequence + 1u;
+        trace.sr = s.sr;
+        trace.ir = s.ir;
+        trace.ecc = s.ecc;
+        trace.err = (uint8_t)ctx[ch].err;
+        trace.tec_before = tec_before;
+        trace.tec_after = s.txerr;
+        trace.rxerr_after = s.rxerr;
+        trace.rc = (int8_t)rc;
+        trace.polls = polls;
+        trace.valid = 1u;
+        can_tx_trace_copy(&ctx[ch].tx_trace, &trace);
+        return rc;
+    }
 }
 
 bool can_poll_frame(can_channel_t ch, can_frame_t *out)
@@ -451,9 +580,16 @@ static void can_status_from_ctx(can_channel_t ch, can_status_t *out)
  * can_get_status() for real register reads. */
 void can_get_status_ram(can_channel_t ch, can_status_t *out)
 {
-    out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
+    out->err = ctx[ch].err; out->ir = 0; out->sr = 0;
     out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
     can_status_from_ctx(ch, out);
+}
+
+void can_get_tx_trace(can_channel_t ch, can_tx_trace_t *out)
+{
+    /* Bewusst RAM-only: ein Diagnoseabruf darf kein zweites IR-Read
+     * ausloesen und den Completion-Snapshot nicht veraendern. */
+    can_tx_trace_copy(out, &ctx[ch].tx_trace);
 }
 
 void can_get_status(can_channel_t ch, can_status_t *out)
@@ -461,33 +597,23 @@ void can_get_status(can_channel_t ch, can_status_t *out)
     if (ctx[ch].state == CAN_ST_OFF) {
         /* Phase B: no SJA access for a never-initialized channel; the
          * report stays truthful (state OFF, counts, no register data). */
+        ctx[ch].err = CAN_ERR_ACTIVE;
         out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
         out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
         can_status_from_ctx(ch, out);
         return;
     }
-    /* ALC/ECC VOR IR lesen (AN97076); IR ist clear-on-read und darf nur
-     * hier gelesen werden. Die Snapshots gehoeren zu den IR-Events. */
-    uint8_t alc = SJA_READ(ch, SJA_ALC);
-    uint8_t ecc = SJA_READ(ch, SJA_ECC);
-    out->ir    = SJA_READ(ch, SJA_IR);
-    out->sr    = SJA_READ(ch, SJA_SR);
-    out->txerr = SJA_READ(ch, SJA_TXERR);
-    out->rxerr = SJA_READ(ch, SJA_RXERR);
-
-    if (out->ir & IR_BEI) ctx[ch].bus_error_count++;
-    if (out->ir & IR_ALI) ctx[ch].arb_lost_count++;
-    if (out->ir & IR_DOI) ctx[ch].overrun_count++;
-    if (out->ir & IR_EPI) ctx[ch].err_passive_count++;
-    if (out->ir & IR_EWI) ctx[ch].err_warning_count++;
-    if (out->ir & (IR_DOI | IR_EPI | IR_BEI | IR_ALI | IR_EWI)) {
-        ctx[ch].last_ecc = ecc;
-        ctx[ch].last_alc = alc;
+    {
+        can_reg_snapshot_t s;
+        can_sample_and_decode(ch, &s);
+        out->ir = s.ir;
+        out->sr = s.sr;
+        out->txerr = s.txerr;
+        out->rxerr = s.rxerr;
+        out->err = ctx[ch].err;
+        out->ltick = hal_ltick();
+        can_status_from_ctx(ch, out);
     }
-
-    out->err   = (out->sr & SR_BS) ? CAN_BUSOFF : can_error_state_from(out->txerr);
-    out->ltick = hal_ltick();
-    can_status_from_ctx(ch, out);
 }
 
 int can_busoff_recovery(can_channel_t ch)
@@ -501,6 +627,7 @@ int can_busoff_recovery(can_channel_t ch)
     if (sja_full_init(ch, &cfg)) return -1;
     if (engine_channel_start(ch)) return -1;   /* includes e6 |= 0x10 */
     ctx[ch].state = CAN_ST_OPERATIONAL;
+    ctx[ch].err = CAN_ERR_ACTIVE;
     ctx[ch].busoff_count++;
     return 0;
 }

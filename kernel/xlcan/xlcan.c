@@ -146,12 +146,13 @@ MODULE_VERSION("0.9");
 #define XLCAN_DIAG_OVERRUN_COUNT	38
 
 /* op 0x46-Nutzdaten-Layout (slcan_example.c, buchstabil) */
-#define XLCAN_DIAG_STATE		3
+#define XLCAN_DIAG_ERR			3	/* CAN_ERR_ACTIVE/PASSIVE/BUSOFF */
 #define XLCAN_DIAG_TXCNT		4
 #define XLCAN_DIAG_RXCNT		8
 #define XLCAN_DIAG_BUSOFFCNT		12
 #define XLCAN_DIAG_RING			16	/* [16]=h [17]=t [18]=used	*/
 #define XLCAN_DIAG_LAST_TXRC		19
+#define XLCAN_DIAG_FW_STATE		24	/* Lebenszyklus, unveraendertes Echo */
 
 /* CAN-Zustand der FW: state=4 nachgewiesen bei gruen laufender E2E-
  * Kette. Der enum liegt in candriver.h (ausserhalb des Treibers);
@@ -1717,7 +1718,9 @@ static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
 	}
 	/* reply_buf ist geteilt: erst nach dem Kopieren aller Werte
 	 * entsperren, sonst kann ein anderer Kanal die Antwort ueberschreiben. */
-	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_STATE];
+	/* p[3] ist seit dem TX-Completion-Fix der CAN-Fehlerzustand; fuer
+	 * diese bisherige Lifecycle-Pruefung bleibt das Echo in p[24] massgebend. */
+	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_FW_STATE];
 	*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
 	*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
 	mutex_unlock(&priv->usb->cmd_lock);

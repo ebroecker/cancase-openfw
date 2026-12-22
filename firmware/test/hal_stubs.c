@@ -6,12 +6,14 @@
 uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
 unsigned host_sja_read_count;
 unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
+void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
 
 void host_sja_mock_reset(void)
 {
     memset(host_sja_regs, 0, sizeof host_sja_regs);
     memset(host_sja_read_log, 0, sizeof host_sja_read_log);
     host_sja_read_count = 0;
+    host_sja_write_hook = NULL;
 }
 
 uint8_t host_sja_read(unsigned ch, unsigned reg)
@@ -29,6 +31,8 @@ uint8_t host_sja_read(unsigned ch, unsigned reg)
 void host_sja_write(unsigned ch, unsigned reg, uint8_t value)
 {
     host_sja_regs[ch][reg] = value;
+    if (host_sja_write_hook)
+        host_sja_write_hook(ch, reg, value);
 }
 #endif
 

@@ -123,3 +123,92 @@ python3 xlcan_probe.py --bitrate 500000 --monitor 20 \
 The DIAG comparison of `tx`, `txerr`, `last_tx_rc`, and `busoff` will distinguish
 firmware/SJA transmission from the driver deferred-TX path, a TBS timeout, and
 a driver state-mapping issue.
+
+## TEC/REC & Bus-Off — audit and TX-completion diagnostic
+
+### PROVEN
+
+- Acceptance run 10 had the cable verifiably disconnected and approximately
+  600 `cansend` attempts, while the SJA TXERR value reported through op 0x46
+  stayed at zero for 20 s and the interface remained ERROR-ACTIVE.
+- Before this branch, `can_send_frame_capped()` returned immediately after the
+  CMR write. It did not evaluate TCS, TI, BEI, or ECC, so `last_tx_rc = 0`
+  proved submission only, not a completed or acknowledged transmission.
+- AN97076 section 5.2.1 permits writes to TXERR/RXERR only in Reset Mode.
+  The repository and FPGA reference describe memory-mapped SJA1000 controllers
+  at `0x03000000` and `0x03000100`; they are not a firmware-emulated counter
+  model. No software `+8`/shadow-TEC was implemented.
+- Op 0x46 byte `[3]` previously contained the lifecycle state (`4` =
+  OPERATIONAL), not the CAN error state. This explained the ambiguous
+  `state=4` probe output.
+
+### IMPLEMENTED IN THIS BRANCH
+
+- After CMR, the firmware polls SR.TCS/SR.BS for at most ten 1-ms intervals.
+  It then captures ALC/ECC before IR, followed by SR/TXERR/RXERR. A single
+  shared sampler contains the only IR read, so completion and status decoding
+  cannot clear or count the same event twice.
+- `last_tx_rc` now reports the completion result: 0 only for TCS+TI below
+  error-passive (TEC/REC < 128, including WARNING); -2 for TBS timeout before CMR;
+  -3 for completion timeout;
+  -4 for BEI; -5 for SR.BS; -6 when TCS has no valid success indication.
+  Error-passive TCS/TI is treated as an abort, never as success (project
+  evidence v0.99). TI without TCS is also an abort, not a timeout. A confirmed
+  TCS+TI below error-passive is not vetoed by a potentially unrelated pending BEI;
+  the BEI event is still counted. A completion timeout can still leave
+  hardware auto-retry running.
+- Optional op 0x48 returns one RAM-only, 16-B trace snapshot with sequence,
+  SR, IR, ECC, CAN error state, TEC before/after, RXERR after, completion RC,
+  and poll count. The probe logs it after every periodic TX and in every DIAG
+  cycle. Op 0x46 remains exactly 42 B; its byte `[3]` now reports
+  ACTIVE/PASSIVE/BUS-OFF and byte `[24]` retains the lifecycle state. The
+  driver's existing lifecycle check now reads `[24]`; its counter and bus-off
+  deltas are unchanged.
+- No TEC/REC write, software shadow counter, RXERR initialization change,
+  USB-transport constant change, or firmware identity change was made.
+
+### VERIFICATION (SOFTWARE ONLY)
+
+- `make -C firmware test BUILD=build-tx`: all three host suites report
+  `ALL PASS`, including success, BEI with a mocked hardware TEC step,
+  completion timeout, TI-without-TCS abort, pending-BEI precedence,
+  bus-off priority, the 96/128 warning/passive boundary, error-passive abort,
+  and TBS timeout.
+- `make -C firmware probe-build BUILD=build-tx`: successful with
+  arm-none-eabi-gcc 14.2.1. Experimental image: 55768 B, MD5
+  `efd28a319b546b103321c8e9db122436`, identity
+  `openfw cancase-openfw v0.8`. It has not been copied into the release
+  firmware directory or flashed.
+- The xlcan v0.9 module builds successfully from a temporary source copy.
+  The in-repo Kbuild directory contains root-owned artifacts, so the direct
+  in-repo build could not overwrite them without elevated permissions.
+
+### OPEN
+
+- Hardware evidence is still required: flash the reviewed experimental image
+  with the driver unloaded, cable disconnected, then run
+  `python3 xlcan_probe.py --bitrate 500000 --monitor 20 --tx "t123AA" --tx-every 0.1`.
+  Compare each `TXTRACE` sequence and the DIAG lines. In particular, determine
+  whether TCS/TI/BEI appear and whether the physical TEC moves before changing
+  any engine or transceiver configuration.
+- The completion wait can delay the cooperative RX poll by up to 10 ms per TX.
+  RX latency/overrun behaviour under sustained traffic must be measured before
+  release; no timing claim is made here.
+- `sja_full_init()` still clears TXERR only, not RXERR. This pre-existing
+  asymmetry is intentionally documented as OPEN and was not changed as a
+  side fix.
+- `busoff_count` still increments only after `can_busoff_recovery()`. With
+  NOTIFY policy, a persistent SR.BS therefore does not create a new counter
+  delta for the driver's existing bus-off path. This pre-existing M2 issue is
+  related but was not changed in this TX-completion branch; byte `[3]` now at
+  least reports BUS-OFF directly while SR.BS is set.
+- The experimental image keeps identity v0.8 pending review/release. Because
+  op 0x46 byte `[3]` changes meaning, older host consumers cannot distinguish
+  it from the previous v0.8 layout. It must not be released as a drop-in v0.8
+  image: a firmware/driver version gate and release-image MD5 update require
+  the normal release decision. The updated driver already reads lifecycle
+  state from `[24]` and remains compatible with both layouts.
+- The driver still counts a negative `last_tx_rc` only when its value changes;
+  consecutive identical failures can therefore be coalesced or missed between
+  DIAG polls. This pre-existing accounting limitation was not changed. Op 0x48
+  now provides a sequence number for a future event-based accounting fix.

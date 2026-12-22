@@ -17,6 +17,18 @@ typedef enum {
     CAN_ERR_ACTIVE = 0, CAN_ERR_PASSIVE, CAN_BUSOFF
 } can_error_state_t;
 
+/* can_send_frame()-Ergebnis: Submission und tatsaechlicher TX-Abschluss
+ * werden getrennt gemeldet. Negative Werte sind Fehler, 0 bestaetigt TI. */
+typedef enum {
+    CAN_TX_OK = 0,
+    CAN_TX_ERR_STATE = -1,
+    CAN_TX_ERR_TBS_TIMEOUT = -2,
+    CAN_TX_ERR_COMPLETION_TIMEOUT = -3,
+    CAN_TX_ERR_BUS = -4,
+    CAN_TX_ERR_BUSOFF = -5,
+    CAN_TX_ERR_NOT_CONFIRMED = -6
+} can_tx_result_t;
+
 typedef enum {  /* state machine; legal transitions only */
     CAN_ST_OFF = 0, CAN_ST_INIT, CAN_ST_STOPPED,   /* RM set, no xcvr */
     CAN_ST_LISTEN_ONLY, CAN_ST_OPERATIONAL, CAN_ST_BUSOFF_RECOVERING
@@ -41,6 +53,19 @@ typedef struct {
     can_frame_t      frame;   /* valid for CAN_EV_RX */
     can_channel_t    ch;
 } can_event_t;
+
+/* Letzter TX-Abschluss als RAM-Snapshot fuer den Diagnose-Op 0x48.
+ * Alle Registerwerte stammen aus demselben Completion-Sample; IR wurde
+ * beim Lesen geloescht, bleibt hier aber als Snapshot erhalten. */
+typedef struct {
+    uint32_t sequence;
+    uint8_t  sr, ir, ecc;
+    uint8_t  err;
+    uint8_t  tec_before, tec_after, rxerr_after;
+    int8_t   rc;
+    uint8_t  polls;
+    uint8_t  valid;
+} can_tx_trace_t;
 
 typedef struct {
     can_state_t      state;
@@ -73,12 +98,13 @@ int  can_set_filter(can_channel_t ch, uint32_t id, uint32_t mask, bool ext);
 void can_close_channel(can_channel_t ch);
 
 /* ---- data path ---------------------------------------------------------- */
-int  can_send_frame(can_channel_t ch, const can_frame_t *f);  /* CMR=0x01 */
+int  can_send_frame(can_channel_t ch, const can_frame_t *f);  /* CMR + Completion */
 bool can_poll_frame(can_channel_t ch, can_frame_t *out);      /* RBS->RRB */
 
 /* ---- status / recovery --------------------------------------------------- */
 void can_get_status(can_channel_t ch, can_status_t *out);
 void can_get_status_ram(can_channel_t ch, can_status_t *out);  /* no SJA access */
+void can_get_tx_trace(can_channel_t ch, can_tx_trace_t *out);  /* RAM only */
 /* read order matters: capture registers (ALC/ECC) BEFORE IR (AN97076) */
 
 int  can_busoff_recovery(can_channel_t ch);  /* 11.3 mirror: e6-off, re-init,
@@ -100,6 +126,7 @@ int      can_decode_std_id(const volatile uint8_t *rxbuf, uint32_t *id);
 int      can_decode_ext_id(const volatile uint8_t *rxbuf, uint32_t *id);
 uint8_t  can_dlc_from_fi(uint8_t fi);
 can_error_state_t can_error_state_from(uint8_t txerr);
+can_error_state_t can_error_state_from_counters(uint8_t txerr, uint8_t rxerr);
 
 #ifdef HOST_TESTS
 /* Host-only Testhooks, siehe candriver.c. */

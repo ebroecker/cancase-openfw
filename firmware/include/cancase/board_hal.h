@@ -21,6 +21,9 @@
 extern uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
 extern unsigned host_sja_read_count;
 extern unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
+/* Optionaler Host-Hook nach einem Mock-Write, z.B. um das SJA-Verhalten
+ * nach CMR (TCS/TI/BEI und TEC) deterministisch zu simulieren. */
+extern void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
 uint8_t host_sja_read(unsigned ch, unsigned reg);
 void host_sja_write(unsigned ch, unsigned reg, uint8_t value);
 void host_sja_mock_reset(void);

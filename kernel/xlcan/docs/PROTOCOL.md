@@ -8,6 +8,9 @@ Current ops are documented below; superseded formats and compatibility
 gates are retained only in section 6 (History). The host test suite and
 `probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
+The TX-completion diagnostic branch keeps the v0.8 identity pending release;
+it adds optional op 0x48 and changes only the meaning of op 0x46 byte [3]
+(as described below), not the 42-B reply length.
 
 ## 1. USB basics
 
@@ -110,6 +113,20 @@ The same frame on CH1 changes only byte 3:
   `2` = reject. The reply is sent before `can_send_frame()`; the real
   transmission result is reported through op 0x46 `last_tx_rc` for the
   selected channel. xlcan v0.9 uses this op for both netdevs.
+- In the TX-completion branch, `can_send_frame()` waits after CMR for up to
+  ten 1-ms polls for SR.TCS or SR.BS and then samples ECC before IR. The
+  reply-first discipline is unchanged. `last_tx_rc` is now the completion
+  result, not merely successful submission: `0` = TCS+TI below error-passive
+  (TEC/REC < 128, including WARNING),
+  `-1` = invalid channel state, `-2` = TBS timeout before CMR, `-3` = no
+  completion within the poll window, `-4` = BEI/bus error, `-5` = SR.BS,
+  `-6` = TCS without a valid success indication (including error-passive
+  abort). A `-3` timeout does not prove that no frame was sent: automatic
+  retransmission can still be running. TI without TCS is an abort (`-6`),
+  not a timeout. A confirmed TCS+TI below error-passive remains success even when
+  BEI is also pending (BEI can belong to RX or an earlier error); BEI is
+  still decoded and counted as a bus-error event. No TEC/REC register is
+  written.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.
@@ -160,11 +177,11 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 
 ```
 [0]  hal_rc          [1]  restore_err     [2]  can_init_rc (selected channel)
-[3]  state           (selected channel; enum in candriver.h)
+[3]  u8 can_err      0 = below PASSIVE (ACTIVE/WARNING), 1 = PASSIVE, 2 = BUS-OFF
 [4]  u32 tx_count    [8]  u32 rx_count    [12] u32 busoff_count (selected channel)
 [16] u8 ring h       [17] u8 ring t      [18] u8 ring used (shared RX ring)
-[19] s32 last_tx_rc  (result of the LAST can_send_frame on the selected channel)
-[23] u8 hal raw      [24] u8 state echo  [25] u8 selftest flag
+[19] s32 last_tx_rc  (completion result of the LAST can_send_frame)
+[23] u8 hal raw      [24] u8 lifecycle state echo  [25] u8 selftest flag
 [26] u8 txerr        [27] u8 rxerr       (SJA1000)
 [28] u8 last_ecc     [29] u8 last_alc    (error snapshots)
 [30..33] u32 bus_error_count LE
@@ -175,7 +192,38 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 The complete reply is 16 + 42 = 58 B and fits in one 64 B USB chunk.
 The ECC/ALC values are snapshots taken when an error IR flag is decoded;
 the counters are cumulative and maintained per channel. xlcan v0.9 checks
-this fixed 42-B layout and has no older reply-length variants.
+this fixed 42-B layout and has no older reply-length variants. Byte [24]
+retains the lifecycle state (`4` = OPERATIONAL); the driver uses this echo
+for its existing lifecycle check, while byte [3] reports the CAN error state.
+The WARNING level (96..127) continues to be derived from TXERR/RXERR.
+
+### op 0x48 — last TX completion trace (optional diagnostic)
+- Command: plen = 0 for CH0 or plen = 1 with `[0] = channel` (0/1), like
+  op 0x46. An invalid channel receives the usual 1-byte status-2 reject.
+- Reply payload: fixed 16 B, 32 B including the reply header. This op is
+  RAM-only: it does not read SR/IR/ECC and therefore cannot clear IR or
+  disturb error decoding. `valid = 0` means that no CMR completion has been
+  captured since reset; all other fields then describe no TX attempt.
+
+```
+[0..3] u32 sequence LE   incremented per TX completion snapshot (including timeout)
+[4]    u8 sr             SR sampled with the completion snapshot
+[5]    u8 ir             IR snapshot (the hardware register was clear-on-read)
+[6]    u8 ecc            ECC captured before that IR read
+[7]    u8 can_err        0 = ACTIVE/WARNING, 1 = PASSIVE, 2 = BUS-OFF
+[8]    u8 tec_before     TXERR immediately before CMR
+[9]    u8 tec_after      TXERR in the completion snapshot
+[10]   u8 rxerr_after    RXERR in the completion snapshot
+[11]   s8 rc             same completion result as op 0x46 last_tx_rc
+[12]   u8 polls          number of SR polls in the completion window
+[13]   u8 valid          1 = snapshot contains a TX attempt
+[14..15] reserved        zero
+```
+
+`xlcan_probe.py` queries this op after every accepted periodic TX and in each
+DIAG cycle. Thus the first roughly ten TX attempts can be compared directly
+by `sequence`, including SR/IR/ECC and the hardware TEC before/after values.
+The op is optional for older firmware and is not required by xlcan v0.9.
 
 ### op 0x47 — RAM map / op 0x50 — dispatch map
 Unused by the current driver. 0x50 replies with header status 3 (reject)

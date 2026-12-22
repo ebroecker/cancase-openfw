@@ -132,7 +132,8 @@ static void test_ctrlmode(void)
     host_sja_mock_reset();
     can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
     can_test_set_loopback(CAN_CH0, true);
-    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS */
+    host_sja_regs[0][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02; /* TI */
     CHECK(can_send_frame(CAN_CH0, &frame) == 0);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x10);
 
@@ -140,9 +141,135 @@ static void test_ctrlmode(void)
     host_sja_mock_reset();
     can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
     can_test_set_loopback(CAN_CH0, false);
-    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    host_sja_regs[0][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02; /* TI */
     CHECK(can_send_frame(CAN_CH0, &frame) == 0);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01);
+}
+
+static void host_tx_bus_error(unsigned ch, unsigned reg, uint8_t value)
+{
+    if (reg == TEST_SJA_CMR && (value == 0x01u || value == 0x10u)) {
+        host_sja_regs[ch][TEST_SJA_SR] |= 0x08u;   /* TCS */
+        host_sja_regs[ch][TEST_SJA_IR] |= 0x20u;   /* BEI */
+        host_sja_regs[ch][TEST_SJA_ECC] = 0xA5;
+        host_sja_regs[ch][TEST_SJA_TXERR] += 8u;  /* echter HW-Zaehler */
+    }
+}
+
+static void test_tx_completion(void)
+{
+    can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0xAA } };
+    can_tx_trace_t trace;
+    can_status_t status;
+
+    /* Erfolg nur mit TCS+TI unterhalb des Error-Passive-Zustands. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02; /* TI */
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.valid == 1 && trace.sequence == 1);
+    CHECK(trace.rc == CAN_TX_OK && trace.ir == 0x02);
+    CHECK((trace.sr & 0x08u) != 0 && trace.polls == 1);
+
+    /* BEI nach CMR: ECC und TEC vorher/nachher stammen aus demselben
+     * Completion-Sample; der Hook simuliert den Hardware-TEC-Sprung. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS, Hook setzt TCS */
+    host_sja_regs[0][TEST_SJA_TXERR] = 3;
+    host_sja_write_hook = host_tx_bus_error;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_BUS);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.valid == 1 && trace.rc == CAN_TX_ERR_BUS);
+    CHECK(trace.ir == 0x20 && trace.ecc == 0xA5);
+    CHECK(trace.tec_before == 3 && trace.tec_after == 11);
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.bus_error_count == 1); /* kein Doppelzaehlen durch IR */
+
+    /* Ein parallel pending BEI vetoed ein bestaedigtes TCS+TI nicht; der
+     * Fehler wird trotzdem als Bus-Error-Ereignis gezaehlt. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x22; /* TI | BEI */
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.bus_error_count == 1);
+
+    /* TI ohne TCS ist laut AN97076 ein Abort, kein Completion-Timeout. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS, TCS incomplete */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02; /* TI */
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_NOT_CONFIRMED);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.rc == CAN_TX_ERR_NOT_CONFIRMED && trace.polls == 10);
+
+    /* Ohne TCS/BS läuft der Completion-Timeout nach zehn Polls ab. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* nur TBS */
+    CHECK(can_send_frame(CAN_CH0, &frame) ==
+          CAN_TX_ERR_COMPLETION_TIMEOUT);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.valid == 1 && trace.polls == 10);
+    CHECK(trace.rc == CAN_TX_ERR_COMPLETION_TIMEOUT);
+
+    /* BS hat Vorrang vor TI und wird auch im Status als BUSOFF gemeldet. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x8C; /* TBS | TCS | BS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02;
+    host_sja_regs[0][TEST_SJA_TXERR] = 127;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_BUSOFF);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.err == CAN_BUSOFF && trace.rc == CAN_TX_ERR_BUSOFF);
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.err == CAN_BUSOFF);
+
+    /* WARNING (96..127) ist weiterhin unterhalb PASSIVE; SR.ES allein
+     * darf einen bestaetigten TX nicht verwerfen. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x4C; /* TBS | TCS | ES */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02;
+    host_sja_regs[0][TEST_SJA_TXERR] = 96;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.err == CAN_ERR_ACTIVE);
+
+    /* TCS+TI ab 128 (Error-Passive) ist projekt-bewiesen ein Abort. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x4C; /* TBS | TCS | ES */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02;
+    host_sja_regs[0][TEST_SJA_TXERR] = 128;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_NOT_CONFIRMED);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.err == CAN_ERR_PASSIVE);
+
+    /* Ein TBS-Timeout erfolgt vor CMR und erzeugt keinen TX-Trace. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_TBS_TIMEOUT);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.valid == 0 && trace.sequence == 0);
+
+    CHECK(can_error_state_from_counters(0, 128) == CAN_ERR_PASSIVE);
+    CHECK(can_error_state_from_counters(127, 127) == CAN_ERR_ACTIVE);
 }
 
 static void test_ch1_path(void)
@@ -154,7 +281,8 @@ static void test_ch1_path(void)
     can_test_reset();
     host_sja_mock_reset();
     can_test_set_state(CAN_CH1, CAN_ST_OPERATIONAL);
-    host_sja_regs[1][TEST_SJA_SR] = 0x04; /* TBS */
+    host_sja_regs[1][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[1][TEST_SJA_IR] = 0x02; /* TI */
     CHECK(can_send_frame(CAN_CH1, &frame) == 0);
     CHECK(host_sja_regs[1][TEST_SJA_CMR] == 0x01);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0);
@@ -218,6 +346,7 @@ int main(void)
     test_error_decode();
     test_error_decode_individual_bits();
     test_ctrlmode();
+    test_tx_completion();
     test_ch1_path();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);

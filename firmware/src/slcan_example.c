@@ -11,6 +11,8 @@
  *   op 0x33 identity        -> payload = ASCII fw_ident
  *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, channel,
  *                              u32 id LE, data[8]}, reply = 1 B Status
+ *   op 0x48 TX trace        -> payload = 16 B Completion-Snapshot
+ *                              (SR/IR/ECC/TEC vorher/nachher/RC), RAM-only
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
  *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
@@ -74,10 +76,10 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
     usb_transport_reply_hdr(r, 0x46u, 0u, SLCAN_DIAG_PAYLOAD_LEN);
 
     /* Payload-Layout (Offsets relativ zu r[16]), v0.4: 42 B:
-     *  [0] hal_rc  [1] restore_err  [2] can_init_rc  [3] state
+     *  [0] hal_rc  [1] restore_err  [2] can_init_rc  [3] CAN err state
      *  [4..7] tx_count  [8..11] rx_count  [12..15] busoff_count
      *  [16] ring h  [17] ring t  [18] ring used
-     *  [19..22] last_tx_rc  [23] hal raw  [24] state echo
+     *  [19..22] last_tx_rc  [23] hal raw  [24] lifecycle state echo
      *  [25] selftest  [26] TXERR  [27] RXERR
      *  [28] last_ecc  [29] last_alc
      *  [30..33] bus_error_count  [34..37] arb_lost_count
@@ -87,7 +89,7 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
     r[17] = g_restore_err;
     r[18] = (uint8_t)(g_can_init_rc[ch] == -1000 ? 0x7F :
                        (int8_t)g_can_init_rc[ch]);
-    r[19] = (uint8_t)s.state;
+    r[19] = (uint8_t)s.err;             /* ACTIVE/PASSIVE/BUSOFF, nicht lifecycle */
     slcan_put_le32(&r[20], s.tx_count);
     slcan_put_le32(&r[24], s.rx_count);
     slcan_put_le32(&r[28], s.busoff_count);
@@ -116,6 +118,35 @@ int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
     return slcan_build_diag_reply_ch(r, cap, CAN_CH0);
 }
 
+int slcan_build_tx_trace_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
+{
+    can_tx_trace_t t;
+
+    if (!r || cap < SLCAN_TX_TRACE_REPLY_LEN ||
+        (ch != CAN_CH0 && ch != CAN_CH1)) return -1;
+    can_get_tx_trace(ch, &t);           /* RAM-only, kein IR-Read */
+    usb_transport_reply_hdr(r, 0x48u, 0u, SLCAN_TX_TRACE_PAYLOAD_LEN);
+
+    /* Payload-Layout, alle Offsets relativ zu r[16]:
+     * [0..3] sequence u32 LE  [4] SR  [5] IR  [6] ECC  [7] CAN err
+     * [8] TEC vor CMR  [9] TEC nach Completion  [10] RXERR nach Completion
+     * [11] rc s8  [12] polls  [13] valid  [14..15] reserviert (0). */
+    slcan_put_le32(&r[16], t.sequence);
+    r[20] = t.sr;
+    r[21] = t.ir;
+    r[22] = t.ecc;
+    r[23] = t.err;
+    r[24] = t.tec_before;
+    r[25] = t.tec_after;
+    r[26] = t.rxerr_after;
+    r[27] = (uint8_t)t.rc;
+    r[28] = t.polls;
+    r[29] = t.valid;
+    r[30] = 0u;
+    r[31] = 0u;
+    return (int)SLCAN_TX_TRACE_REPLY_LEN;
+}
+
 int slcan_config_channel(const uint8_t *payload, uint32_t pl2)
 {
     /* Alte 8-B-Payloads haben kein Kanalbyte und bleiben CH0. */
@@ -126,7 +157,7 @@ int slcan_config_channel(const uint8_t *payload, uint32_t pl2)
 
 int slcan_diag_channel(const uint8_t *payload, uint32_t pl2)
 {
-    /* 0x46 ohne optionales Kanalbyte bleibt CH0. */
+    /* 0x46/0x48 ohne optionales Kanalbyte bleiben CH0. */
     if (pl2 < 1u) return CAN_CH0;
     if (!payload || payload[0] > (uint8_t)CAN_CH1) return -1;
     return payload[0];
@@ -230,6 +261,8 @@ static void slc_poll(void) {
          * TXB/CMR-Writes waehrend des USB-Reply-Transfers koennen in der
          * Engine-Bridge verloren gehen. Status = Parse-Abnahme; das echte
          * TX-Result landet danach in g_last_tx_rc[ch] (via 0x46/0x47).
+         * Der 17-B-Reply wird vom unbeaenderten, bewaehrten Transport als
+         * ein Chunk submitted; kein Transport-Umbau in diesem Fix.
          * Byte 3 der Payload (cmd[11]) waehlt den Kanal (0/1). */
         uint8_t r[17];
         can_frame_t f;
@@ -389,10 +422,28 @@ static void slc_poll(void) {
         }
         return;
     }
+    if (op == 0x48u) {
+        /* Letzter TX-Completion-Snapshot; wie 0x46 optional ein Kanalbyte.
+         * Die Abfrage ist RAM-only und loest insbesondere kein IR-Read aus. */
+        int ch = slcan_diag_channel(cmd + 8, pl2);
+        uint8_t r8[SLCAN_TX_TRACE_REPLY_LEN];
+        int len;
+
+        if (ch < 0) {
+            r8[16] = 2u;
+            usb_transport_reply_hdr(r8, op, 0u, 1u);
+            usb_transport_send(r8, 17u);
+            return;
+        }
+        len = slcan_build_tx_trace_reply_ch(r8, sizeof r8, (can_channel_t)ch);
+        if (len > 0)
+            usb_transport_send(r8, (uint32_t)len);
+        return;
+    }
     if (op == 0x46u) {
         /* v0.7: optionales ein Byte Kanal-Payload (cmd[8]); ohne Byte
-         * bleibt die Abfrage CH0. Die 42-B-Antwort und ihr Layout bleiben
-         * unveraendert, aber Status und last_tx_rc kommen vom Kanal. */
+         * bleibt die Abfrage CH0. Die 42-B-Antwort bleibt unveraendert;
+         * p[3] meldet jetzt den CAN-Fehlerzustand, p[24] den Lifecycle. */
         int ch = slcan_diag_channel(cmd + 8, pl2);
         uint8_t r7[SLCAN_DIAG_REPLY_LEN];
         int len;
