@@ -58,12 +58,17 @@
 #define SR_TCS    0x08
 #define SR_ES     0x40
 #define SR_BS     0x80
-/* IR bits */
+/* IR bits, AN97076 PeliCAN: RI/TI/DOI/WUI/EPI/BEI/ALI/EWI.
+ * Die alten Namen waren falsch: 0x20 ist BEI, 0x80 ist EWI; 0x10 ist EPI.
+ * IER bleibt bewusst der bewährte OEM-Mask 0xA7 (RI/TI/DOI/BEI/EWI). */
 #define IR_RI     0x01
 #define IR_TI     0x02
-#define IR_EPI    0x20
+#define IR_DOI    0x04
+#define IR_WUI    0x08
+#define IR_EPI    0x10
+#define IR_BEI    0x20
 #define IR_ALI    0x40
-#define IR_BEI    0x80
+#define IR_EWI    0x80
 
 /* READ PACING (9.41.4, stage-29 finding): bursts of SJA reads return
  * stale values AND destabilize the FPGA window / engine (openfw first
@@ -81,6 +86,11 @@ static void hal_read_pace(void) {
  * - CANCASE_NO_READPACE: no pacing at all (A/B reference)
  * - default: paced reads in the hot poll paths only (can_poll_frame,
  *   can_get_status, TBS poll); init keeps its proven explicit timing. */
+#ifdef HOST_TESTS
+#define SJA_READ(ch, reg)     (hal_read_pace(), host_sja_read((ch), (reg)))
+#define SJA_WRITE(ch, reg, v) do { host_sja_write((ch), (reg), (v)); \
+                                   hal_read_pace(); } while (0)
+#else
 #ifdef CANCASE_NO_READPACE
 #define SJA_READ(ch, reg)     (*(volatile uint8_t *)(SJA_BASE(ch) + (reg)))
 #else
@@ -89,14 +99,33 @@ static void hal_read_pace(void) {
 #endif
 #define SJA_WRITE(ch, reg, v) do { *(volatile uint8_t *)(SJA_BASE(ch) + (reg)) = (v); \
                                    hal_read_pace(); } while (0)
+#endif
 
 typedef struct {
     can_state_t           state;
     can_busoff_policy_t   busoff_policy;
     uint32_t              rx_count, tx_count, busoff_count;
+    uint32_t              bus_error_count, arb_lost_count, overrun_count;
+    uint32_t              err_passive_count, err_warning_count;
+    uint8_t               last_ecc, last_alc;
 } chan_ctx_t;
 
 static chan_ctx_t ctx[2];
+
+#ifdef HOST_TESTS
+/* Nur für hermetische Host-Tests: Zustand und Zaehler ohne Hardware-Init
+ * setzen/zuruecksetzen. Im Zielbuild nicht vorhanden. */
+void can_test_reset(void)
+{
+    for (unsigned ch = 0; ch < 2; ch++)
+        ctx[ch] = (chan_ctx_t){0};
+}
+
+void can_test_set_state(can_channel_t ch, can_state_t state)
+{
+    ctx[ch].state = state;
+}
+#endif
 
 /* Pure helpers (host-testable) */
 
@@ -369,6 +398,22 @@ bool can_poll_frame(can_channel_t ch, can_frame_t *out)
 }
 
 /* ---- status / recovery -------------------------------------------------- */
+/* Gemeinsame RAM-Felder; Registerwerte werden vom Aufrufer gesetzt. */
+static void can_status_from_ctx(can_channel_t ch, can_status_t *out)
+{
+    out->rx_count = ctx[ch].rx_count;
+    out->tx_count = ctx[ch].tx_count;
+    out->busoff_count = ctx[ch].busoff_count;
+    out->bus_error_count = ctx[ch].bus_error_count;
+    out->arb_lost_count = ctx[ch].arb_lost_count;
+    out->overrun_count = ctx[ch].overrun_count;
+    out->err_passive_count = ctx[ch].err_passive_count;
+    out->err_warning_count = ctx[ch].err_warning_count;
+    out->last_ecc = ctx[ch].last_ecc;
+    out->last_alc = ctx[ch].last_alc;
+    out->state = ctx[ch].state;
+}
+
 /* Phase D/transport: RAM-only status snapshot — NO SJA access at all.
  * Register fields (sr/ir/txerr/rxerr) are 0 and NOT valid here; use
  * can_get_status() for real register reads. */
@@ -376,10 +421,7 @@ void can_get_status_ram(can_channel_t ch, can_status_t *out)
 {
     out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
     out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
-    out->rx_count = ctx[ch].rx_count;
-    out->tx_count = ctx[ch].tx_count;
-    out->busoff_count = ctx[ch].busoff_count;
-    out->state = ctx[ch].state;
+    can_status_from_ctx(ch, out);
 }
 
 void can_get_status(can_channel_t ch, can_status_t *out)
@@ -389,25 +431,31 @@ void can_get_status(can_channel_t ch, can_status_t *out)
          * report stays truthful (state OFF, counts, no register data). */
         out->err = CAN_ERR_ACTIVE; out->ir = 0; out->sr = 0;
         out->txerr = 0; out->rxerr = 0; out->ltick = hal_ltick();
-        out->rx_count = ctx[ch].rx_count;
-        out->tx_count = ctx[ch].tx_count;
-        out->busoff_count = ctx[ch].busoff_count;
-        out->state = ctx[ch].state;
+        can_status_from_ctx(ch, out);
         return;
     }
-    /* capture registers (ALC/ECC) BEFORE IR (AN97076) */
-    (void)SJA_READ(ch, SJA_ALC);
-    (void)SJA_READ(ch, SJA_ECC);
+    /* ALC/ECC VOR IR lesen (AN97076); IR ist clear-on-read und darf nur
+     * hier gelesen werden. Die Snapshots gehoeren zu den IR-Events. */
+    uint8_t alc = SJA_READ(ch, SJA_ALC);
+    uint8_t ecc = SJA_READ(ch, SJA_ECC);
     out->ir    = SJA_READ(ch, SJA_IR);
     out->sr    = SJA_READ(ch, SJA_SR);
     out->txerr = SJA_READ(ch, SJA_TXERR);
     out->rxerr = SJA_READ(ch, SJA_RXERR);
+
+    if (out->ir & IR_BEI) ctx[ch].bus_error_count++;
+    if (out->ir & IR_ALI) ctx[ch].arb_lost_count++;
+    if (out->ir & IR_DOI) ctx[ch].overrun_count++;
+    if (out->ir & IR_EPI) ctx[ch].err_passive_count++;
+    if (out->ir & IR_EWI) ctx[ch].err_warning_count++;
+    if (out->ir & (IR_DOI | IR_EPI | IR_BEI | IR_ALI | IR_EWI)) {
+        ctx[ch].last_ecc = ecc;
+        ctx[ch].last_alc = alc;
+    }
+
     out->err   = (out->sr & SR_BS) ? CAN_BUSOFF : can_error_state_from(out->txerr);
     out->ltick = hal_ltick();
-    out->rx_count = ctx[ch].rx_count;
-    out->tx_count = ctx[ch].tx_count;
-    out->busoff_count = ctx[ch].busoff_count;
-    out->state = ctx[ch].state;
+    can_status_from_ctx(ch, out);
 }
 
 int can_busoff_recovery(can_channel_t ch)

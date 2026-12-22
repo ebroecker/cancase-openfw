@@ -4,9 +4,9 @@ Linux kernel module: turns a CANcase XL running the openfw firmware
 into a regular SocketCAN interface (`can0`). `candump`, `cansend`,
 `ip -details link show` — all standard tooling.
 
-**Basis:** firmware v0.3 (openfw) with xlcan v0.2; the driver speaks
+**Basis:** firmware v0.4 (openfw) with xlcan v0.3; the driver speaks
 the proven bulk command protocol (see docs/PROTOCOL.md) and remains
-compatible with firmware v0.2. Not a gs_usb fork: EP0-OUT data stages
+compatible with firmware v0.2 and v0.3. Not a gs_usb fork: EP0-OUT data stages
 are proven impossible in the running mode of the USB engine (m53-m58)
 — see docs/CONCEPT.md.
 
@@ -52,7 +52,7 @@ bitrate), `--interval` (send spacing), `--listen SECONDS`,
 
 ## Firmware loading (automatic since v0.1n)
 
-Firmware v0.3 runs RAM-resident: every replug discards it —
+Firmware v0.4 runs RAM-resident: every replug discards it —
 afterwards the **boot code** runs (USB config 1). Since v0.1n the
 driver reloads it by itself: the probe detects config 1, fetches the
 image via `request_firmware()` from `/lib/firmware/cancase-openfw.bin`,
@@ -65,8 +65,8 @@ One-time setup:
 
 ```
 sudo cp fw/cancase-openfw.bin /lib/firmware/
-#   (image: openfw cancase-openfw v0.3, 51340 B,
-#    md5 c4d60492283edf2a3fb060497cbec36d)
+#   (image: openfw cancase-openfw v0.4, 52680 B,
+#    md5 23ad7da016c5dcf78726a66643a6a3db)
 ```
 
 What a replug looks like (fully automatic, watch only):
@@ -76,7 +76,7 @@ sudo dmesg -w
 #  xlcan 1-2:1.0: Boot code in config 1: switch to config 2
 #              requested, firmware load follows
 #  xlcan 1-2:2.0: Boot code in config 2: loading openfw
-#  xlcan 1-2:2.0: openfw (51340 B) loaded to RAM and started -
+#  xlcan 1-2:2.0: openfw (52680 B) loaded to RAM and started -
 #              identity bind follows
 #  xlcan 1-2:2.0 can0: CANcase XL netdev (FW ident: openfw ...)
 sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
@@ -145,11 +145,11 @@ second enrollment reboot:
 sudo apt install dkms
 sudo install -D -m 600 MOK.priv MOK.der /var/lib/shim-signed/mok/
 
-sudo cp -a . /usr/src/xlcan-0.2
+sudo cp -a . /usr/src/xlcan-0.3
 sudo install -D -m 644 fw/cancase-openfw.bin /lib/firmware/
-sudo dkms add -m xlcan/0.2
-sudo dkms build -m xlcan/0.2            # signs automatically (MOK present)
-sudo dkms install -m xlcan/0.2
+sudo dkms add -m xlcan/0.3
+sudo dkms build -m xlcan/0.3            # signs automatically (MOK present)
+sudo dkms install -m xlcan/0.3
 
 sudo modprobe xlcan                    # from now on without the insmod path
 ```
@@ -230,10 +230,10 @@ bitrate 250000 && sudo ip link set can0 up`.
 Listen-only: `sudo ip link set can0 down && sudo ip link set can0
 type can bitrate 500000 listen-only on && sudo ip link set can0 up`.
 
-### Bus-off recovery and error counters (xlcan v0.2 / firmware v0.3)
+### Bus-off recovery and error counters (xlcan v0.3 / firmware v0.4)
 
-xlcan v0.2 requests the firmware **NOTIFY** policy through op 0x22
-flags bit 1 = 0. With firmware v0.3, a bus-off delta therefore puts
+xlcan v0.3 requests the firmware **NOTIFY** policy through op 0x22
+flags bit 1 = 0. With firmware v0.4, a bus-off delta therefore puts
 the netdev into `CAN_STATE_BUS_OFF`, stops its TX queue, and leaves
 recovery under host control. Use the standard SocketCAN netlink
 operations:
@@ -248,17 +248,48 @@ sudo ip link set can0 type can restart
 
 Recovery performs the proven full op-0x22 re-initialization through
 `do_set_mode(CAN_MODE_START)`. The driver also implements
-`do_get_berr_counter`: firmware v0.3 returns SJA1000 TXERR/RXERR in
+`do_get_berr_counter`: firmware v0.3 and later returns SJA1000 TXERR/RXERR in
 op 0x46 payload bytes `[26]`/`[27]`, exposed as `berr-counter` by
 `ip -details link show can0`. State reporting uses the CAN thresholds
 96 (warning) and 127 (passive).
 
 **Compatibility:** firmware v0.2 ignores flags bit 1 and keeps its
 AUTO policy, so its automatic recovery continues to work. The driver
-accepts both 26-byte (v0.2) and 28-byte (v0.3) op-0x46 replies; the
-additional counters are read only when the 28-byte reply is present.
-The v0.3 image in this branch has passed host tests and `probe-build`;
-hardware bus-off/restart validation is a separate, pending step.
+accepts 26-byte (v0.2), 28-byte (v0.3), and 42-byte (v0.4) op-0x46
+replies. TXERR/RXERR require at least 28 bytes; ECC/ALC and the M4
+counters are read only from a 42-byte reply. The v0.4 image in this
+branch has passed host tests and `probe-build`; hardware validation is
+a separate, pending step.
+
+### CAN error message frames (M4)
+
+With firmware v0.4 and xlcan v0.3, diagnostic counter deltas are
+reported as SocketCAN error message frames, not only as counters:
+
+- **Bus errors:** `CAN_ERR_BUSERROR | CAN_ERR_PROT`. ECC codes 1/2/3
+  map to `CAN_ERR_PROT_BIT`/`FORM`/`STUFF`. Code 4 uses
+  `CAN_ERR_PROT_LOC_CRC_SEQ`, code 5 uses `CAN_ERR_PROT_LOC_ACK` plus
+  `CAN_ERR_ACK`, and code 6 uses `CAN_ERR_PROT_LOC_INTERM`. ECC bit 4
+  is the direction (1 = RX); the standard UAPI has no
+  `CAN_ERR_PROT_DIR`, so TX is marked with `CAN_ERR_PROT_TX`.
+- **Arbitration lost:** `CAN_ERR_LOSTARB`, with the ALC bit position
+  in `data[0]` as specified by `linux/can/error.h`.
+- **Data overrun:** `CAN_ERR_CRTL` with
+  `CAN_ERR_CRTL_RX_OVERFLOW` in `data[1]`.
+- **Warning/passive transitions:** threshold crossings at 96 and 127
+  produce `CAN_ERR_CRTL` with the corresponding TX/RX `WARNING` or
+  `PASSIVE` flags in `data[1]`.
+
+If several events of one class arrive in a single diagnostic cycle,
+the delta emits one frame using the latest ECC/ALC snapshot. To display
+only error frames in human-readable form:
+
+```bash
+candump -e can0,0~0,#FFFFFFFF
+```
+
+Older firmware remains usable, but cannot provide the v0.4 ECC/ALC and
+counter-delta error frames.
 
 ## Module parameters (optional)
 
@@ -295,18 +326,18 @@ xlcan/
 ├── Makefile          out-of-tree Kbuild, signs automatically if an MOK is present
 ├── sign-module.sh    Secure-Boot signing (MOK init/enroll/sign/status)
 ├── dkms.conf          DKMS auto-build on kernel updates (README: DKMS)
-├── xlcan.c            driver v0.2 (bus-off recovery, state/berr reporting, in-kernel firmware load)
+├── xlcan.c            driver v0.3 (bus-off recovery, state/berr and CAN error frames, in-kernel firmware load)
 ├── README.md          this file
 ├── docs/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
 │   └── PROTOCOL.md    wire format (proven facts with sources)
 ├── fw/
-│   └── cancase-openfw.bin   openfw v0.3 (51340 B,
-│                            md5 c4d60492283edf2a3fb060497cbec36d)
+│   └── cancase-openfw.bin   openfw v0.4 (52680 B,
+│                            md5 23ad7da016c5dcf78726a66643a6a3db)
 └── test/
     ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
     ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)
     └── xlcan_smoketest.sh  D0-D2, staged
 ```
 
-Version: xlcan v0.2 with openfw v0.3 (bus-off recovery via restart-ms/restart, SJA1000 berr-counter and counter-based state reporting; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
+Version: xlcan v0.3 with openfw v0.4 (bus-off recovery, SJA1000 berr-counter, counter-based state reporting and CAN error message frames; firmware identity remains gated by the prefix "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0

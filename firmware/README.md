@@ -16,15 +16,15 @@ make probe-build     # = clean + EP0_PROBE=1 CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST
 md5sum build/firmware.bin
 ```
 
-This produces the proven release image (end-to-end tested against the
-kernel driver):
+This produces the release image. Host tests and `probe-build` are
+software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 51340 B |
-| md5 | `c4d60492283edf2a3fb060497cbec36d` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.3` |
-| ELF | text 51264 / data 76 / bss 744 |
+| Size | 52680 B |
+| md5 | `23ad7da016c5dcf78726a66643a6a3db` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.4` |
+| ELF | text 52604 / data 76 / bss 792 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -33,12 +33,15 @@ selftest identity branch — that is NOT the tested release image.
 The stale-object trap is documented in a Makefile comment
 (`probe-build` forces a clean build for exactly that reason).
 
-Firmware v0.3 adds the op-0x22 flags bit-1 bus-off policy
-(`1` = AUTO, `0` = NOTIFY/host-controlled) and extends the op-0x46
-payload from 26 to 28 bytes: `[26]` is SJA1000 TXERR and `[27]` is
-RXERR. The image above has passed the host tests and `probe-build`;
-hardware validation is intentionally not part of this software-only
-update.
+Firmware v0.3 added the op-0x22 flags bit-1 bus-off policy
+(`1` = AUTO, `0` = NOTIFY/host-controlled) and TXERR/RXERR in op-0x46
+bytes `[26]`/`[27]`. Firmware v0.4 extends that payload to 42 bytes:
+`[28]`/`[29]` contain the last ECC/ALC error snapshots, followed by
+little-endian bus-error, arbitration-lost, and overrun counters at
+`[30..33]`, `[34..37]`, and `[38..41]`. The complete 58-byte reply
+fits in one USB chunk. The image above has passed the host tests and
+`probe-build`; hardware validation is intentionally not part of this
+software-only update.
 
 ## Deploying
 

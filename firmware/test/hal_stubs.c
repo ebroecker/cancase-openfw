@@ -1,5 +1,36 @@
 /* Shared HAL stubs for BOTH host-test binaries (hermetic: no MMIO). */
 #include "cancase/board_hal.h"
+#include <string.h>
+
+#ifdef HOST_TESTS
+uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
+unsigned host_sja_read_count;
+unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
+
+void host_sja_mock_reset(void)
+{
+    memset(host_sja_regs, 0, sizeof host_sja_regs);
+    memset(host_sja_read_log, 0, sizeof host_sja_read_log);
+    host_sja_read_count = 0;
+}
+
+uint8_t host_sja_read(unsigned ch, unsigned reg)
+{
+    uint8_t value = host_sja_regs[ch][reg];
+    if (host_sja_read_count < HOST_SJA_READ_LOG_MAX)
+        host_sja_read_log[host_sja_read_count] = (ch << 8) | reg;
+    host_sja_read_count++;
+    /* PeliCAN IR flags are clear-on-read; model that for decode tests. */
+    if (reg == 0x03u)
+        host_sja_regs[ch][reg] = 0;
+    return value;
+}
+
+void host_sja_write(unsigned ch, unsigned reg, uint8_t value)
+{
+    host_sja_regs[ch][reg] = value;
+}
+#endif
 
 void hal_busy_wait_ms(uint32_t ms) { (void)ms; }
 uint32_t hal_ltick(void) { return 0; }

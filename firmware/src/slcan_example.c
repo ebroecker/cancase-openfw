@@ -44,6 +44,62 @@ void usb_backend_diag_set_init(int hal_rc, uint8_t restore_err) {
 }
 void usb_backend_diag_set_can_init(int rc) { g_can_init_rc = rc; }
 
+static void slcan_put_le32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+}
+
+/* Baut genau den produktiven op-0x46-Reply. Der Host-Test ruft diese
+ * Funktion mit gemockten SJA-Registern auf, ohne USB-Transport zu benoetigen. */
+int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
+{
+    can_status_t s;
+    uint8_t rh46, rt46, used46;
+
+    if (!r || cap < SLCAN_DIAG_REPLY_LEN) return -1;
+    can_get_status(CAN_CH0, &s);       /* zentrale IR-/ECC-/ALC-Dekodierung */
+    usb_transport_rxq_state(&rh46, &rt46, &used46);
+    usb_transport_reply_hdr(r, 0x46u, 0u, SLCAN_DIAG_PAYLOAD_LEN);
+
+    /* Payload-Layout (Offsets relativ zu r[16]), v0.4: 42 B:
+     *  [0] hal_rc  [1] restore_err  [2] can_init_rc  [3] state
+     *  [4..7] tx_count  [8..11] rx_count  [12..15] busoff_count
+     *  [16] ring h  [17] ring t  [18] ring used
+     *  [19..22] last_tx_rc  [23] hal raw  [24] state echo
+     *  [25] selftest  [26] TXERR  [27] RXERR
+     *  [28] last_ecc  [29] last_alc
+     *  [30..33] bus_error_count  [34..37] arb_lost_count
+     *  [38..41] overrun_count (alle u32 LE)
+     */
+    r[16] = (uint8_t)(g_hal_rc == -1000 ? 0x7F : (int8_t)g_hal_rc);
+    r[17] = g_restore_err;
+    r[18] = (uint8_t)(g_can_init_rc == -1000 ? 0x7F : (int8_t)g_can_init_rc);
+    r[19] = (uint8_t)s.state;
+    slcan_put_le32(&r[20], s.tx_count);
+    slcan_put_le32(&r[24], s.rx_count);
+    slcan_put_le32(&r[28], s.busoff_count);
+    r[32] = rh46; r[33] = rt46; r[34] = used46;
+    slcan_put_le32(&r[35], (uint32_t)g_last_tx_rc);
+    r[39] = (uint8_t)(g_hal_rc == -1000 ? 0xFFu : (uint8_t)g_hal_rc);
+    r[40] = (uint8_t)s.state;
+#ifdef CANCASE_NO_SELFTEST
+    r[41] = 1u;
+#else
+    r[41] = 0u;
+#endif
+    r[42] = s.txerr;
+    r[43] = s.rxerr;
+    r[44] = s.last_ecc;
+    r[45] = s.last_alc;
+    slcan_put_le32(&r[46], s.bus_error_count);
+    slcan_put_le32(&r[50], s.arb_lost_count);
+    slcan_put_le32(&r[54], s.overrun_count);
+    return (int)SLCAN_DIAG_REPLY_LEN;
+}
+
 /* ---- pure helpers (host-testable) ---------------------------------------- */
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -309,54 +365,12 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x46u) {
-        /* Phase B: read-only status diagnostic. NO SJA/engine access —
-         * pure RAM state, safe to call in any state (incl. after init
-         * failure or a wedged channel). Layout, 28 B payload:
-         *  [0]  hal_init rc (int8, clamped; 0 ok, -1 timeout, -2 bad state)
-         *  [1]  restore_err from bootinfo (0xFF = n/a)
-         *  [2]  can_init_channel rc (int8 clamped; -1000 → 0x7F = not run)
-         *  [3]  can state (can_state_t)
-         *  [4]  tx_count  [5..7] = 0 (u32 via [4..7] LE, all below LE u32)
-         *  [4..7]  tx_count  [8..11] rx_count  [12..15] busoff_count
-         *  [16] rx ring head  [17] rx ring tail  [18] ring used
-         *  [19..22] last_tx_rc (s32 LE)
-         *  [23] last hal_init rc raw byte (0xFF-marked if not run)
-         *  [24] SJA ch0 state mirror of ctx (redundant, sanity)
-         *  [25] selftest build flag (0/1)
-         *  [26] SJA TXERR  [27] SJA RXERR (v0.3, berr-counter for the host)
-         */
-        {
-            uint8_t r7[16 + 28];   /* v0.3: +2 B TXERR/RXERR */
-            can_status_t s;
-            uint8_t rh46, rt46, used46;
-            can_get_status(CAN_CH0, &s);       /* gated: no SJA read if OFF */
-            usb_transport_rxq_state(&rh46, &rt46, &used46);
-            r7[16] = (uint8_t)(g_hal_rc == -1000 ? 0x7F : (int8_t)g_hal_rc);
-            r7[17] = g_restore_err;
-            r7[18] = (uint8_t)(g_can_init_rc == -1000 ? 0x7F
-                                                      : (int8_t)g_can_init_rc);
-            r7[19] = (uint8_t)s.state;
-            r7[20] = (uint8_t)(s.tx_count); r7[21] = (uint8_t)(s.tx_count >> 8);
-            r7[22] = (uint8_t)(s.tx_count >> 16); r7[23] = (uint8_t)(s.tx_count >> 24);
-            r7[24] = (uint8_t)(s.rx_count); r7[25] = (uint8_t)(s.rx_count >> 8);
-            r7[26] = (uint8_t)(s.rx_count >> 16); r7[27] = (uint8_t)(s.rx_count >> 24);
-            r7[28] = (uint8_t)(s.busoff_count); r7[29] = (uint8_t)(s.busoff_count >> 8);
-            r7[30] = (uint8_t)(s.busoff_count >> 16); r7[31] = (uint8_t)(s.busoff_count >> 24);
-            r7[32] = rh46; r7[33] = rt46; r7[34] = used46;
-            r7[35] = (uint8_t)(g_last_tx_rc); r7[36] = (uint8_t)(g_last_tx_rc >> 8);
-            r7[37] = (uint8_t)(g_last_tx_rc >> 16); r7[38] = (uint8_t)(g_last_tx_rc >> 24);
-            r7[39] = (uint8_t)(g_hal_rc == -1000 ? 0xFFu : (uint8_t)g_hal_rc);
-            r7[40] = (uint8_t)s.state;         /* sanity echo */
-#ifdef CANCASE_NO_SELFTEST
-            r7[41] = 1u;
-#else
-            r7[41] = 0u;
-#endif
-            r7[42] = (uint8_t)s.txerr;   /* v0.3 M3: SJA1000 */
-            r7[43] = (uint8_t)s.rxerr;
-            usb_transport_reply_hdr(r7, op, 0u, 28u);
-            usb_transport_send(r7, 16u + 28u);
-        }
+        /* v0.4: 42 B Payload + 16 B Header = 58 B, ein USB-Chunk.
+         * Details und Host-Test: slcan_build_diag_reply(). */
+        uint8_t r7[SLCAN_DIAG_REPLY_LEN];
+        int len = slcan_build_diag_reply(r7, sizeof r7);
+        if (len > 0)
+            usb_transport_send(r7, (uint32_t)len);
         return;
     }
     if (diag_legacy_op(op, cmd))             /* Legacy-Diagnose (0x44/45/52/6D) */

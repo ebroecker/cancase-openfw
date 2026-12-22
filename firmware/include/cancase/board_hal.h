@@ -13,7 +13,21 @@
 #define ENGINE_DOORBELL    (ENGINE_BASE + 0x00)
 #define ENGINE_E6          (ENGINE_BASE + 0x06)  /* 16-bit RMW only, flickers */
 #define GCH(n)             (ENGINE_BASE + 0x100UL + 0x40UL * (n))
+#ifdef HOST_TESTS
+/* Host-only MMIO-Attrappe: das Array ersetzt das physische SJA-Fenster.
+ * host_sja_read() logs reads and models IR clear-on-read. */
+#define HOST_SJA_REG_COUNT     0x20u
+#define HOST_SJA_READ_LOG_MAX  128u
+extern uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
+extern unsigned host_sja_read_count;
+extern unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
+uint8_t host_sja_read(unsigned ch, unsigned reg);
+void host_sja_write(unsigned ch, unsigned reg, uint8_t value);
+void host_sja_mock_reset(void);
+#define SJA_BASE(n)        ((uintptr_t)host_sja_regs[(n)])
+#else
 #define SJA_BASE(n)        ((n) == 0 ? 0x03000000UL : 0x03000100UL)
+#endif
 #define FPGA_WINDOW        0x02000000UL        /* glue/FPGA config          */
 #define PIO_BASE           0xFFFF0000UL
 #define PIO_PDR            (PIO_BASE + 0x04)   /* CAN-IRQ pins -> periph    */

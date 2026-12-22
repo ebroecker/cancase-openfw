@@ -3,7 +3,17 @@
  * oeffentliche usb_transport-Schnittstelle. */
 #include "cancase/usb_transport.h"
 #include "cancase/board_hal.h"
+#include "cancase/candriver.h"
 #include "cancase/diag_legacy.h"
+
+/* IR ist clear-on-read: auch Legacy-Diagnose geht ueber die einzige
+ * zentralisierte Lese-/Dekodierstelle in can_get_status(). */
+static uint8_t diag_legacy_read_ir(void)
+{
+    can_status_t status;
+    can_get_status(CAN_CH0, &status);
+    return status.ir;
+}
 
 extern const char fw_ident[];
 extern hal_status_t hal_init_step(unsigned step);
@@ -332,7 +342,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         uint8_t lsr = 0xFFu, lir = 0xFFu, lrxe = 0xFFu;
         for (i = 0; i < 100u; i++) {
             const uint8_t sr = can[0x02];
-            const uint8_t ir = can[0x03];
+            const uint8_t ir = diag_legacy_read_ir();
             const uint8_t rxe = can[0x0e];
             polls++;
             if (sr != lsr || ir != lir || rxe != lrxe) {
@@ -366,7 +376,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[243] = (uint8_t)nf;
         st[368] = can[0x0e];
         st[369] = can[0x02];
-        st[370] = can[0x03];
+        st[370] = diag_legacy_read_ir();
         for (i = 0; i < 400u; i++) r[16 + i] = st[i];
         return;
     }
@@ -420,7 +430,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         }
         /* (c) Einmal-Reads + ECC/RXERR/TXERR */
         st[24] = can[0x02];                         /* SR   */
-        st[25] = can[0x03];                         /* IR   */
+        st[25] = diag_legacy_read_ir();              /* IR   */
         st[26] = can[0x1c];                         /* TXERR (RM-Alias) */
         st[27] = (uint8_t)mt_r16(0x04000000UL + 0x106u);  /* mb6 */
         st[60] = can[0x0c];                         /* ECC  */
@@ -483,7 +493,7 @@ int diag_legacy_op(uint16_t op, const uint8_t *cmd)
         uint8_t r[16 + 5];
         r[16] = can[0x00];   /* MOD   */
         r[17] = can[0x02];   /* SR    */
-        r[18] = can[0x03];   /* IR    */
+        r[18] = diag_legacy_read_ir();   /* IR, zentral ueber can_get_status */
         r[19] = can[0x0F];   /* TXERR */
         r[20] = can[0x0E];   /* RXERR */
         usb_transport_reply_hdr(r, op, 0u, 5u);

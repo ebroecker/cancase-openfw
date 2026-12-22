@@ -1,9 +1,9 @@
-# xlcan — wire protocol of the openfw firmware v0.3
+# xlcan — wire protocol of the openfw firmware v0.4
 
 This document describes the wire protocol implemented by the openfw
 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). The USB
 transport facts are the proven v0.2 facts (end-to-end chain green
-2026-12-19; transport logs 2026-12-20/21). The v0.3 op-0x22/op-0x46
+2026-12-19; transport logs 2026-12-20/21). The v0.3/v0.4 op-0x22/op-0x46
 extensions are documented from the firmware source; the host test
 suite and `probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
@@ -66,7 +66,7 @@ reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.3`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.4`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver.
 
@@ -106,15 +106,15 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 - The firmware then runs the FULL proven re-init (SJA1000 8 MHz,
   BTR0/BTR1 derivation, acceptance mask 0xFFFFFFFF, ring reset,
   bus-off recovery according to the selected policy) — idempotent.
-  Bitrate 0 -> firmware default 500000. xlcan v0.2 requests NOTIFY
+  Bitrate 0 -> firmware default 500000. xlcan v0.3 requests NOTIFY
   by clearing bit 1.
 - Reply payload: 1 init-result byte: `0` = ok,
   `1` = can_init_channel failed (header status stays 0).
 
 ### op 0x46 — diagnostics
 - Command: plen = 0.
-- Reply payload: 28 B for firmware v0.3 (26 B for v0.2), offsets
-  relative to the payload start:
+- Reply payload: 42 B for firmware v0.4, 28 B for v0.3, or 26 B for
+  v0.2; offsets are relative to the payload start:
 
 ```
 [0]  hal_rc          [1]  restore_err     [2]  can_init_rc
@@ -124,12 +124,18 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 [16] u8 ring h       [17] u8 ring t      [18] u8 ring used
 [19] s32 last_tx_rc  (result of the LAST can_send_frame)
 [23] u8 hal raw      [24] u8 state echo  [25] u8 selftest flag
-[26] u8 txerr        [27] u8 rxerr       (SJA1000, v0.3 only)
+[26] u8 txerr        [27] u8 rxerr       (SJA1000, v0.3+)
+[28] u8 last_ecc     [29] u8 last_alc    (error snapshots, v0.4+)
+[30..33] u32 bus_error_count LE          (v0.4+)
+[34..37] u32 arb_lost_count LE           (v0.4+)
+[38..41] u32 overrun_count LE            (v0.4+)
 ```
 
-The v0.3 header length and the actual reply transfer are both 28 B.
-Hosts must length-gate the additional bytes so that v0.2's 26-byte
-reply remains readable.
+For v0.4 the header length and actual transfer are both 42 B payload
+bytes, so the complete reply is 58 B and fits in one 64 B USB chunk.
+The ECC/ALC values are snapshots taken when an error IR flag is
+decoded; the counters are cumulative. Hosts must length-gate each
+extension so that 26-byte v0.2 and 28-byte v0.3 replies remain readable.
 
 ### op 0x47 — RAM map / op 0x50 — dispatch map
 Unused by the driver v0.1. 0x50 replies with header status 3 (reject)

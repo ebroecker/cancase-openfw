@@ -42,6 +42,10 @@
  *   - do_get_berr_counter (SJA1000 TXERR/RXERR, FW >= v0.3 via 0x46
  *     Nutzdaten [26]/[27], Laengen-Gate) + Zaehler-basiertes
  *     do_get_state (96/127-Schwellen der CAN-Spec).
+ *
+ * v0.3 (M4): FW >= v0.4 liefert zusaetzlich ECC/ALC und Error-Zaehler
+ * in 0x46[28..41]. Deltas werden als SocketCAN-Error-Frames gemeldet
+ * (Bus_Error, Arbitration Lost, Overrun sowie Warning/Passive).
  */
 
 #include <linux/module.h>
@@ -67,7 +71,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.2");
+MODULE_VERSION("0.3");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -116,6 +120,13 @@ MODULE_VERSION("0.2");
 #define XLCAN_DIAG_LEN_V3		28
 #define XLCAN_DIAG_TXERR		26
 #define XLCAN_DIAG_RXERR		27
+/* FW >= v0.4: ECC/ALC-Snapshots und drei Error-Zaehler (42 B). */
+#define XLCAN_DIAG_LEN_V4		42
+#define XLCAN_DIAG_LAST_ECC		28
+#define XLCAN_DIAG_LAST_ALC		29
+#define XLCAN_DIAG_BUS_ERROR_COUNT	30
+#define XLCAN_DIAG_ARB_LOST_COUNT	34
+#define XLCAN_DIAG_OVERRUN_COUNT	38
 
 /* op 0x46-Nutzdaten-Layout (slcan_example.c, buchstabil) */
 #define XLCAN_DIAG_STATE		3
@@ -177,7 +188,12 @@ struct xlcan_priv {
 
 	/* FW-Zaehler-Spiegel (Delta-basiert, siehe xlcan_diag_apply) */
 	u32			fw_tx, fw_rx, fw_busoff;
+	u32			fw_bus_error, fw_arb_lost, fw_overrun;
 	bool			fw_seen;
+	bool			fw_v4_seen;
+	u8			fw_txerr, fw_rxerr;
+	u8			fw_tx_level, fw_rx_level;
+	bool			fw_berr_seen;
 	s32			fw_last_txrc;
 	u32			delivered_since_diag;
 	unsigned long		next_diag;
@@ -798,6 +814,153 @@ static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 	return delivered;
 }
 
+static void xlcan_emit_error(struct xlcan_priv *priv, canid_t error_class,
+			     u8 data0, u8 data1, u8 data2, u8 data3)
+{
+	struct can_frame *cf;
+	struct sk_buff *skb = alloc_can_err_skb(priv->netdev, &cf);
+
+	if (!skb)
+		return;
+	cf->can_id |= error_class;
+	cf->can_dlc = CAN_ERR_DLC;
+	cf->data[0] = data0;
+	cf->data[1] = data1;
+	cf->data[2] = data2;
+	cf->data[3] = data3;
+	netif_rx(skb);
+}
+
+static u8 xlcan_error_level(u8 err)
+{
+	if (err > 127)
+		return 2;       /* error-passive */
+	if (err > 95)
+		return 1;       /* error-warning */
+	return 0;               /* error-active */
+}
+
+/* ECC.4 = 1 bedeutet RX, 0 bedeutet TX. Die Linux-UAPI kennt kein
+ * CAN_ERR_PROT_DIR: CAN_ERR_PROT_TX ist die standardkonforme TX-Markierung.
+ * CRC/ACK/Intermission werden ueber ihre LOC-Werte abgebildet. */
+static void xlcan_emit_bus_error(struct xlcan_priv *priv, u8 ecc)
+{
+	canid_t error_class = CAN_ERR_BUSERROR | CAN_ERR_PROT;
+	u8 type = CAN_ERR_PROT_UNSPEC;
+	u8 location = ecc & 0x0F;       /* ECC.3..0: Bitposition */
+
+	switch ((ecc >> 5) & 0x07) {
+	case 1:
+		type = CAN_ERR_PROT_BIT;
+		break;
+	case 2:
+		type = CAN_ERR_PROT_FORM;
+		break;
+	case 3:
+		type = CAN_ERR_PROT_STUFF;
+		break;
+	case 4:
+		location = CAN_ERR_PROT_LOC_CRC_SEQ;
+		break;
+	case 5:
+		location = CAN_ERR_PROT_LOC_ACK;
+		error_class |= CAN_ERR_ACK;
+		break;
+	case 6:
+		location = CAN_ERR_PROT_LOC_INTERM;
+		break;
+	default:
+		break;
+	}
+	if (!(ecc & 0x10))
+		type |= CAN_ERR_PROT_TX;
+	xlcan_emit_error(priv, error_class, 0, 0, type, location);
+}
+
+/* v4-Zaehler und berr-Uebergaenge haben eigene Initialisierungsmerkzettel:
+ * die erste passende Antwort definiert nur die Baseline und erzeugt keine
+ * historischen Error-Frames. Aeltere FW bleibt durch die Laengen-Gates nutzbar. */
+static void xlcan_diag_apply_v4(struct xlcan_priv *priv, u8 *reply, int len)
+{
+	const bool v3 = len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V3;
+	const bool v4 = len >= XLCAN_REPLY_HDR + XLCAN_DIAG_LEN_V4;
+	u8 txerr = 0, rxerr = 0, ecc = 0, alc = 0;
+	u32 bus_error = 0, arb_lost = 0, overrun = 0;
+
+	if (v3) {
+		txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
+		rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
+	}
+	if (v4) {
+		ecc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ECC];
+		alc = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_LAST_ALC];
+		bus_error = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+						     XLCAN_DIAG_BUS_ERROR_COUNT]);
+		arb_lost = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+						    XLCAN_DIAG_ARB_LOST_COUNT]);
+		overrun = get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
+						   XLCAN_DIAG_OVERRUN_COUNT]);
+	}
+
+	if (v4) {
+		if (!priv->fw_v4_seen) {
+			priv->fw_bus_error = bus_error;
+			priv->fw_arb_lost = arb_lost;
+			priv->fw_overrun = overrun;
+			priv->fw_v4_seen = true;
+		} else {
+			u32 bus_delta = bus_error - priv->fw_bus_error;
+			u32 arb_delta = arb_lost - priv->fw_arb_lost;
+			u32 overrun_delta = overrun - priv->fw_overrun;
+
+			priv->fw_bus_error = bus_error;
+			priv->fw_arb_lost = arb_lost;
+			priv->fw_overrun = overrun;
+			if (bus_delta)
+				xlcan_emit_bus_error(priv, ecc);
+			if (arb_delta)
+				/* UAPI: CAN_ERR_LOSTARB Bitposition in data[0]. */
+				xlcan_emit_error(priv, CAN_ERR_LOSTARB,
+						 alc, 0, 0, 0);
+			if (overrun_delta)
+				xlcan_emit_error(priv, CAN_ERR_CRTL, 0,
+						 CAN_ERR_CRTL_RX_OVERFLOW, 0, 0);
+		}
+	}
+
+	if (v3) {
+		u8 tx_level = xlcan_error_level(txerr);
+		u8 rx_level = xlcan_error_level(rxerr);
+
+		if (!priv->fw_berr_seen) {
+			priv->fw_tx_level = tx_level;
+			priv->fw_rx_level = rx_level;
+			priv->fw_berr_seen = true;
+		} else {
+			u8 crtl = 0;
+
+			if (tx_level > priv->fw_tx_level) {
+				if (priv->fw_tx_level < 1)
+					crtl |= CAN_ERR_CRTL_TX_WARNING;
+				if (tx_level > 1 && priv->fw_tx_level < 2)
+					crtl |= CAN_ERR_CRTL_TX_PASSIVE;
+			}
+			if (rx_level > priv->fw_rx_level) {
+				if (priv->fw_rx_level < 1)
+					crtl |= CAN_ERR_CRTL_RX_WARNING;
+				if (rx_level > 1 && priv->fw_rx_level < 2)
+					crtl |= CAN_ERR_CRTL_RX_PASSIVE;
+			}
+			if (crtl)
+				xlcan_emit_error(priv, CAN_ERR_CRTL, 0, crtl, 0, 0);
+			priv->fw_tx_level = tx_level;
+			priv->fw_rx_level = rx_level;
+		}
+		priv->fw_txerr = txerr;
+		priv->fw_rxerr = rxerr;
+	}
+}
+
 /* op 0x46 anwenden: Ring-Ueberlauf (FW-rx-Zaehlerdelta vs. gelieferte
  * Frames), Bus-Off-Ereignisse, last_tx_rc-Fehlerzaehlung. */
 static void xlcan_diag_apply(struct xlcan_priv *priv)
@@ -821,6 +984,9 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 					  XLCAN_DIAG_BUSOFFCNT]);
 	last_txrc = (s32)get_unaligned_le32(&reply[XLCAN_REPLY_HDR +
 						   XLCAN_DIAG_LAST_TXRC]);
+
+	/* M4 Error-Frames; der folgende M2-Bus-Off-Pfad bleibt unveraendert. */
+	xlcan_diag_apply_v4(priv, reply, len);
 
 	if (!priv->fw_seen) {
 		priv->fw_tx = tx;

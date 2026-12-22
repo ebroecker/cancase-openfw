@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "cancase/candriver.h"
+#include "cancase/slcan_example.h"
 
 int slcan_parse_tx(const char *cmd, int len, can_frame_t *f);
 int slcan_format_rx(const can_frame_t *f, char *out, int cap);
@@ -151,6 +152,60 @@ static void t_format_rx(void)
     }
 }
 
+#ifdef HOST_TESTS
+static uint32_t test_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void t_diag_v4_layout(void)
+{
+    uint8_t reply[SLCAN_DIAG_REPLY_LEN];
+    const uint8_t *p = reply + 16;
+    int n;
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][0x0B] = 0x2A;       /* ALC */
+    host_sja_regs[0][0x0C] = 0x35;       /* ECC */
+    host_sja_regs[0][0x03] = 0xF4;       /* DOI/EPI/BEI/ALI/EWI */
+    host_sja_regs[0][0x0F] = 0x60;       /* TXERR */
+    host_sja_regs[0][0x0E] = 0x7F;       /* RXERR */
+
+    n = slcan_build_diag_reply(reply, sizeof reply);
+    CHECK(n == (int)SLCAN_DIAG_REPLY_LEN);
+    CHECK(SLCAN_DIAG_PAYLOAD_LEN == 42u);
+    CHECK(SLCAN_DIAG_REPLY_LEN == 58u && SLCAN_DIAG_REPLY_LEN < 64u);
+    CHECK(reply[0] == 0x90 && reply[4] == 0x46);
+    CHECK(reply[12] == 42 && reply[13] == 0 && reply[14] == 0 && reply[15] == 0);
+    CHECK(p[26] == 0x60 && p[27] == 0x7F);
+    CHECK(p[28] == 0x35 && p[29] == 0x2A);
+    CHECK(test_get_le32(&p[30]) == 1);   /* bus_error */
+    CHECK(test_get_le32(&p[34]) == 1);   /* arb_lost */
+    CHECK(test_get_le32(&p[38]) == 1);   /* overrun */
+    CHECK(slcan_build_diag_reply(reply, 16) == -1);
+
+    /* 255 weitere BEI-Events: 256 = 00 01 00 00 LE im Payload. */
+    for (unsigned i = 0; i < 255; i++) {
+        host_sja_regs[0][0x03] = 0x20;   /* BEI */
+        host_sja_regs[0][0x0B] = 0x2A;
+        host_sja_regs[0][0x0C] = 0x35;
+        CHECK(slcan_build_diag_reply(reply, sizeof reply) ==
+              (int)SLCAN_DIAG_REPLY_LEN);
+    }
+    CHECK(test_get_le32(&p[30]) == 256);
+    CHECK(p[30] == 0x00 && p[31] == 0x01 && p[32] == 0x00 && p[33] == 0x00);
+    CHECK(test_get_le32(&p[34]) == 1 && test_get_le32(&p[38]) == 1);
+
+    /* Clear-on-Read: ohne neues IR-Ereignis keine Doppelzählung. */
+    n = slcan_build_diag_reply(reply, sizeof reply);
+    CHECK(n == (int)SLCAN_DIAG_REPLY_LEN);
+    CHECK(test_get_le32(&p[30]) == 256);
+}
+#endif
+
 int main(void)
 {
     t_std_tx();
@@ -160,6 +215,9 @@ int main(void)
     t_invalid_and_fragments();
     t_overlong_and_garbage_tail();
     t_format_rx();
+#ifdef HOST_TESTS
+    t_diag_v4_layout();
+#endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }

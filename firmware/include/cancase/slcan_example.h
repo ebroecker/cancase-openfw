@@ -25,6 +25,11 @@ extern const usb_backend_t usb_backend_slcan;
 void usb_backend_diag_set_init(int hal_rc, uint8_t restore_err);
 void usb_backend_diag_set_can_init(int rc);
 
+/* op 0x46: 42 B Nutzdaten + 16 B Header = 58 B (ein USB-Chunk). */
+#define SLCAN_DIAG_PAYLOAD_LEN 42u
+#define SLCAN_DIAG_REPLY_LEN   (16u + SLCAN_DIAG_PAYLOAD_LEN)
+int slcan_build_diag_reply(uint8_t *r, uint32_t cap);
+
 
 /* ---- pure helpers (host-testbar) ----------------------------------------- */
 /* "t12381122334455667788" / "T000001238..." / "r123" / "R00000123"

@@ -7,6 +7,95 @@ static int failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; \
     printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
 
+#ifdef HOST_TESTS
+enum { TEST_SJA_IR = 0x03, TEST_SJA_SR = 0x02, TEST_SJA_ALC = 0x0B,
+       TEST_SJA_ECC = 0x0C, TEST_SJA_RXERR = 0x0E, TEST_SJA_TXERR = 0x0F };
+
+static void test_error_decode(void)
+{
+    can_status_t s;
+    unsigned before;
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+
+    /* Alle Fehlerbits gleichzeitig: DOI/EPI/BEI/ALI/EWI nach AN97076. */
+    host_sja_regs[0][TEST_SJA_ALC] = 0x2A;
+    host_sja_regs[0][TEST_SJA_ECC] = 0x35; /* RX, Code 1, Position 5 */
+    host_sja_regs[0][TEST_SJA_IR] = 0xF4;
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    host_sja_regs[0][TEST_SJA_TXERR] = 96;
+    host_sja_regs[0][TEST_SJA_RXERR] = 127;
+    can_get_status(CAN_CH0, &s);
+
+    CHECK(s.ir == 0xF4);
+    CHECK(s.bus_error_count == 1);       /* BEI = 0x20 */
+    CHECK(s.arb_lost_count == 1);        /* ALI = 0x40 */
+    CHECK(s.overrun_count == 1);         /* DOI = 0x04 */
+    CHECK(s.err_passive_count == 1);     /* EPI = 0x10 */
+    CHECK(s.err_warning_count == 1);     /* EWI = 0x80 */
+    CHECK(s.last_ecc == 0x35 && s.last_alc == 0x2A);
+    CHECK(s.txerr == 96 && s.rxerr == 127);
+    CHECK(host_sja_regs[0][TEST_SJA_IR] == 0); /* clear-on-read */
+    CHECK(host_sja_read_count >= 3);
+    CHECK(host_sja_read_log[0] == TEST_SJA_ALC);
+    CHECK(host_sja_read_log[1] == TEST_SJA_ECC);
+    CHECK(host_sja_read_log[2] == TEST_SJA_IR);
+
+    /* Ohne neue IR-Flags bleiben Zaehler und Fehler-Snapshots erhalten. */
+    host_sja_regs[0][TEST_SJA_ALC] = 0x11;
+    host_sja_regs[0][TEST_SJA_ECC] = 0x22;
+    before = host_sja_read_count;
+    can_get_status(CAN_CH0, &s);
+    CHECK(s.bus_error_count == 1 && s.arb_lost_count == 1);
+    CHECK(s.overrun_count == 1 && s.err_passive_count == 1);
+    CHECK(s.err_warning_count == 1);
+    CHECK(s.last_ecc == 0x35 && s.last_alc == 0x2A);
+    CHECK(host_sja_read_log[before] == TEST_SJA_ALC);
+    CHECK(host_sja_read_log[before + 1] == TEST_SJA_ECC);
+    CHECK(host_sja_read_log[before + 2] == TEST_SJA_IR);
+
+    /* RAM-Status liefert dieselben Zaehler, liest aber kein Register. */
+    before = host_sja_read_count;
+    can_get_status_ram(CAN_CH0, &s);
+    CHECK(host_sja_read_count == before);
+    CHECK(s.bus_error_count == 1 && s.last_ecc == 0x35);
+    CHECK(s.last_alc == 0x2A && s.err_warning_count == 1);
+
+    /* Ein erneutes BEI-Ereignis zaehlt genau einmal und aktualisiert ECC/ALC. */
+    host_sja_regs[0][TEST_SJA_IR] = 0x20;
+    host_sja_regs[0][TEST_SJA_ALC] = 0x07;
+    host_sja_regs[0][TEST_SJA_ECC] = 0x46;
+    can_get_status(CAN_CH0, &s);
+    CHECK(s.bus_error_count == 2 && s.arb_lost_count == 1);
+    CHECK(s.last_ecc == 0x46 && s.last_alc == 0x07);
+}
+
+static void test_error_decode_individual_bits(void)
+{
+    static const uint8_t bits[] = { 0x04, 0x10, 0x20, 0x40, 0x80 };
+
+    for (unsigned i = 0; i < sizeof bits; i++) {
+        can_status_t s;
+
+        can_test_reset();
+        host_sja_mock_reset();
+        can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+        host_sja_regs[0][TEST_SJA_IR] = bits[i];
+        host_sja_regs[0][TEST_SJA_ALC] = 0x12;
+        host_sja_regs[0][TEST_SJA_ECC] = 0x34;
+        can_get_status(CAN_CH0, &s);
+        CHECK(s.overrun_count == (i == 0));       /* DOI 0x04 */
+        CHECK(s.err_passive_count == (i == 1));   /* EPI 0x10 */
+        CHECK(s.bus_error_count == (i == 2));     /* BEI 0x20 */
+        CHECK(s.arb_lost_count == (i == 3));      /* ALI 0x40 */
+        CHECK(s.err_warning_count == (i == 4));   /* EWI 0x80 */
+        CHECK(s.last_ecc == 0x34 && s.last_alc == 0x12);
+    }
+}
+#endif
+
 int main(void)
 {
     /* FI encoding: FF<<7 | RTR<<6 | DLC */
@@ -50,6 +139,10 @@ int main(void)
         CHECK(b0 == 0x00 && b1 == 0x1C);
         CHECK(can_btr_for_bitrate(123456, &b0, &b1) != 0);
     }
+#ifdef HOST_TESTS
+    test_error_decode();
+    test_error_decode_individual_bits();
+#endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }

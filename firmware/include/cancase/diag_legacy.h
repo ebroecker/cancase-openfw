@@ -8,8 +8,9 @@
  *   op 0x6D minimal_tx_6d — ALTER DIAGNOSEPFAD (nicht produktiv, siehe
  *           Kommentar ueber der Funktion)
  * Diese Ops greifen bewusst direkt auf Engine-/SJA-/Watchdog-Adressen zu
- * (das ist ihr Zweck als Diagnose). Der produktive Pfad laeuft ueber
- * candriver.h und ist von hier unberuehrt.
+ * (das ist ihr Zweck als Diagnose). IR ist die Ausnahme: wegen
+ * clear-on-read geht auch hier jeder IR-Zugriff ueber can_get_status().
+ * Der produktive Pfad laeuft ueber candriver.h.
  */
 #ifndef CANCASE_DIAG_LEGACY_H
 #define CANCASE_DIAG_LEGACY_H

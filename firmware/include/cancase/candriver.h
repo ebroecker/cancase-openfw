@@ -48,6 +48,9 @@ typedef struct {
     uint8_t          sr, ir, txerr, rxerr;
     uint32_t         ltick;   /* sanity/heartbeat field (0.30 % jitter) */
     uint32_t         rx_count, tx_count, busoff_count;
+    uint32_t         bus_error_count, arb_lost_count, overrun_count;
+    uint32_t         err_passive_count, err_warning_count;
+    uint8_t          last_ecc, last_alc;
 } can_status_t;
 
 typedef struct {
@@ -95,5 +98,11 @@ int      can_decode_std_id(const volatile uint8_t *rxbuf, uint32_t *id);
 int      can_decode_ext_id(const volatile uint8_t *rxbuf, uint32_t *id);
 uint8_t  can_dlc_from_fi(uint8_t fi);
 can_error_state_t can_error_state_from(uint8_t txerr);
+
+#ifdef HOST_TESTS
+/* Host-only Testhooks, siehe candriver.c. */
+void can_test_reset(void);
+void can_test_set_state(can_channel_t ch, can_state_t state);
+#endif
 
 #endif /* CANCASE_CANDRIVER_H */
