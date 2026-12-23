@@ -277,9 +277,11 @@ struct xlcan_priv {
 	 * Kein Abnahmekriterium darf sich ohne Alterspruefung auf diesen
 	 * Cache stuetzen. Kein on-demand-0x46-Sync in den Gettern: Deren
 	 * Kontext kann atomar sein (Restart-Worker/Netzwerkpfade), URB-Sync
-	 * und Sleep sind dort unzulaessig. diag_valid wird zuletzt gesetzt. */
+	 * und Sleep sind dort unzulaessig. diag_seq schuetzt zusammen gehoerige
+	 * Felder vor gemischten Alt/Neu-Lesern. */
 	enum can_state		diag_state;
 	bool			diag_valid;
+	seqcount_t		diag_seq;
 };
 
 
@@ -1341,6 +1343,14 @@ static bool xlcan_diag_reply_valid(const u8 *reply, int len)
 	       reply[2] == 0;
 }
 
+/* Snapshot ungueltig machen, ohne mit dem Getter-Leser zu verschmelzen. */
+static void xlcan_diag_invalidate(struct xlcan_priv *priv)
+{
+	write_seqcount_begin(&priv->diag_seq);
+	WRITE_ONCE(priv->diag_valid, false);
+	write_seqcount_end(&priv->diag_seq);
+}
+
 /* Error-Zaehler und berr-Uebergange: die erste gueltige 42-B-Antwort
  * definiert nur die Baseline und erzeugt keine historischen Error-Frames. */
 static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
@@ -1406,6 +1416,7 @@ static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
 		priv->fw_tx_level = tx_level;
 		priv->fw_rx_level = rx_level;
 	}
+	write_seqcount_begin(&priv->diag_seq);
 	priv->fw_txerr = txerr;
 	priv->fw_rxerr = rxerr;
 
@@ -1425,7 +1436,8 @@ static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
 		break;
 	}
 	/* Erst nach State und beiden Zahlern ist der Snapshot komplett. */
-	smp_store_release(&priv->diag_valid, true);
+	WRITE_ONCE(priv->diag_valid, true);
+	write_seqcount_end(&priv->diag_seq);
 }
 
 /* op 0x46 anwenden: Ring-Ueberlauf (FW-rx-Zaehlerdelta vs. gelieferte
@@ -1451,11 +1463,11 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 	len = xlcan_xfer(priv, XLCAN_OP_DIAG, &channel, 1,
 			 reply, XLCAN_REPLY_CAP);
 	if (len < 0) {
-		WRITE_ONCE(priv->diag_valid, false);
+		xlcan_diag_invalidate(priv);
 		return;
 	}
 	if (!xlcan_diag_reply_valid(reply, len)) {
-		WRITE_ONCE(priv->diag_valid, false);
+		xlcan_diag_invalidate(priv);
 		xlcan_reply_format_error(priv, XLCAN_OP_DIAG, len);
 		return;
 	}
@@ -1802,13 +1814,13 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 
 	switch (mode) {
 	case CAN_MODE_START:
-		/* Werte der vorherigen Laufphase sind nach Re-Init nicht mehr
-		 * aktuell; der Poller setzt diag_valid nach der ersten 0x46. */
-		WRITE_ONCE(priv->diag_valid, false);
 		ret = xlcan_validate_ctrlmode(priv, priv->cur_bitrate ?: 500000);
 		if (ret)
 			return ret;
 		mutex_lock(&priv->usb->cmd_lock);
+		/* Werte der vorherigen Laufphase sind nach Re-Init nicht mehr
+		 * aktuell; cmd_lock serialisiert auch den Seqcount-Writer. */
+		xlcan_diag_invalidate(priv);
 		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000);
 		mutex_unlock(&priv->usb->cmd_lock);
 		if (ret) {
@@ -1821,7 +1833,9 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		netif_wake_queue(ndev);
 		break;
 	case CAN_MODE_STOP:
-		WRITE_ONCE(priv->diag_valid, false);
+		mutex_lock(&priv->usb->cmd_lock);
+		xlcan_diag_invalidate(priv);
+		mutex_unlock(&priv->usb->cmd_lock);
 		/* v0.1-Grenze (dokumentiert): Stop wirkt NUR host-seitig.
 		 * op 0x22 kennt kein "zu" - der CAN-Controller bleibt
 		 * on-bus. Flags Bit 1 steuert seit FW v0.3 die Bus-Off-
@@ -1872,16 +1886,24 @@ static int xlcan_do_get_berr_counter(const struct net_device *ndev,
 				     struct can_berr_counter *bec)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
+	unsigned int seq;
+	u8 txerr, rxerr;
 
 	if (!xlcan_channel_active(priv))
 		/* Keine erfundenen Nullwerte fuer inaktive Kanaele. */
 		return -EOPNOTSUPP;
-	if (!smp_load_acquire(&priv->diag_valid))
-		return -ENODATA;
 
 	/* Nur der Poller-Snapshot; hier niemals URB-Sync oder Sleep. */
-	bec->txerr = READ_ONCE(priv->fw_txerr);
-	bec->rxerr = READ_ONCE(priv->fw_rxerr);
+	do {
+		seq = read_seqcount_begin(&priv->diag_seq);
+		if (!READ_ONCE(priv->diag_valid))
+			return -ENODATA;
+		txerr = READ_ONCE(priv->fw_txerr);
+		rxerr = READ_ONCE(priv->fw_rxerr);
+	} while (read_seqcount_retry(&priv->diag_seq, seq));
+
+	bec->txerr = txerr;
+	bec->rxerr = rxerr;
 	return 0;
 }
 
@@ -1889,6 +1911,8 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 			      enum can_state *state)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
+	enum can_state diag_state;
+	unsigned int seq;
 
 	if (!xlcan_channel_active(priv)) {
 		/* UAPI kennt kein CAN_STATE_UNKNOWN. CAN_STATE_MAX ist der
@@ -1897,12 +1921,17 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 		*state = priv->channel_up ? CAN_STATE_STOPPED : CAN_STATE_MAX;
 		return 0;
 	}
-	if (!smp_load_acquire(&priv->diag_valid)) {
-		*state = CAN_STATE_MAX;
-		return -ENODATA;
-	}
 
-	*state = READ_ONCE(priv->diag_state);
+	do {
+		seq = read_seqcount_begin(&priv->diag_seq);
+		if (!READ_ONCE(priv->diag_valid)) {
+			*state = CAN_STATE_MAX;
+			return -ENODATA;
+		}
+		diag_state = READ_ONCE(priv->diag_state);
+	} while (read_seqcount_retry(&priv->diag_seq, seq));
+
+	*state = diag_state;
 	return 0;
 }
 
@@ -2158,6 +2187,7 @@ static int xlcan_probe(struct usb_interface *intf,
 		}
 		priv = usb->channels[i];
 		ndev = priv->netdev;
+		seqcount_init(&priv->diag_seq);
 		ndev->netdev_ops = &xlcan_netdev_ops;
 		priv->can.bittiming_const = &xlcan_bittiming_const;
 		priv->can.do_set_bittiming = xlcan_do_set_bittiming;
