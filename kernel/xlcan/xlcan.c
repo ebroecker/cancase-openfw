@@ -1894,6 +1894,7 @@ static int xlcan_do_get_berr_counter(const struct net_device *ndev,
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	unsigned int seq;
 	u8 txerr, rxerr;
+	bool valid;
 
 	if (!xlcan_channel_active(priv))
 		/* Keine erfundenen Nullwerte fuer inaktive Kanaele. */
@@ -1902,12 +1903,13 @@ static int xlcan_do_get_berr_counter(const struct net_device *ndev,
 	/* Nur der Poller-Snapshot; hier niemals URB-Sync oder Sleep. */
 	do {
 		seq = read_seqcount_begin(&priv->diag_seq);
-		if (!READ_ONCE(priv->diag_valid))
-			return -ENODATA;
+		valid = READ_ONCE(priv->diag_valid);
 		txerr = READ_ONCE(priv->fw_txerr);
 		rxerr = READ_ONCE(priv->fw_rxerr);
 	} while (read_seqcount_retry(&priv->diag_seq, seq));
 
+	if (!valid)
+		return -ENODATA;
 	bec->txerr = txerr;
 	bec->rxerr = rxerr;
 	return 0;
@@ -1919,6 +1921,7 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	enum can_state diag_state;
 	unsigned int seq;
+	bool valid;
 
 	if (!xlcan_channel_active(priv)) {
 		/* UAPI kennt kein CAN_STATE_UNKNOWN. CAN_STATE_MAX ist der
@@ -1930,13 +1933,14 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 
 	do {
 		seq = read_seqcount_begin(&priv->diag_seq);
-		if (!READ_ONCE(priv->diag_valid)) {
-			*state = CAN_STATE_MAX;
-			return -ENODATA;
-		}
+		valid = READ_ONCE(priv->diag_valid);
 		diag_state = READ_ONCE(priv->diag_state);
 	} while (read_seqcount_retry(&priv->diag_seq, seq));
 
+	if (!valid) {
+		*state = CAN_STATE_MAX;
+		return -ENODATA;
+	}
 	*state = diag_state;
 	return 0;
 }
