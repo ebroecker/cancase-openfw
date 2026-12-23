@@ -474,6 +474,42 @@ int can_init_channel(can_channel_t ch, const can_config_t *cfg)
     return 0;
 }
 
+#ifdef CANCASE_022_STAGE
+/* Nur der explizite 0x22-Bisect-Pfad. Ohne CANCASE_022_STAGE wird diese
+ * Funktion nicht kompiliert; Boot-Init, Recovery und der normale Op-Pfad
+ * bleiben unveraendert. Stage 3 laesst absichtlich die Counter-Verify weg. */
+#if CANCASE_022_STAGE < 0 || CANCASE_022_STAGE > 3
+#error "CANCASE_022_STAGE muss 0..3 sein"
+#endif
+int can_init_channel_022(can_channel_t ch, const can_config_t *cfg)
+{
+    (void)cfg;  /* Stage 0/1 benoetigen die Konfiguration nicht. */
+    if (ch != CAN_CH0 && ch != CAN_CH1) return CAN_INIT_ERR_GENERIC;
+#if CANCASE_022_STAGE == 0
+    return 0;                         /* nur Reply, keine CAN-Aktion */
+#else
+    if (ctx[ch].state != CAN_ST_OFF && ctx[ch].state != CAN_ST_STOPPED)
+        can_channel_teardown(ch);
+#if CANCASE_022_STAGE == 1
+    return 0;                         /* nur Teardown */
+#else
+    if (sja_full_init(ch, cfg)) return CAN_INIT_ERR_GENERIC;
+#if CANCASE_022_STAGE == 2
+    ctx[ch].state = CAN_ST_STOPPED;   /* kein Engine-Start */
+    return 0;
+#else
+    if (engine_channel_start(ch)) return CAN_INIT_ERR_GENERIC;
+    ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
+    ctx[ch].err = CAN_ERR_ACTIVE;
+    ctx[ch].loopback = cfg->loopback;
+    ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
+    return 0;                         /* bewusst ohne can_verify_start_counters */
+#endif
+#endif
+#endif
+}
+#endif
+
 int can_set_state(can_channel_t ch, can_state_t st)
 {
     /* TODO: legal-transition matrix (OFF->INIT->STOPPED->LOM->OP->BUSOFF);

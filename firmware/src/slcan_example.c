@@ -349,12 +349,20 @@ static void slc_poll(void) {
         /* v0.7: cmd[16] bzw. Payload-Offset 8 waehlt den Kanal. Fehlendes
          * Byte (alte 8-B-Payload) bedeutet CH0; nur dieser Kanal wird
          * re-initialisiert. */
+        /* Nur explizite Bisect-Builds verwenden den Early-Exit-Pfad;
+         * ohne Schalter bleibt die Produktsequenz inklusive Verify. */
+#ifdef CANCASE_022_STAGE
+        init_rc = can_init_channel_022((can_channel_t)ch, &cfg);
+#else
         init_rc = can_init_channel((can_channel_t)ch, &cfg);
+#endif
         g_can_init_rc[ch] = init_rc;
         r[16] = (init_rc == 0) ? 0u : 1u;
+#if !defined(CANCASE_022_STAGE) || CANCASE_022_STAGE == 3
         can_busoff_set_policy((can_channel_t)ch,
                               (b & 2u) ? CAN_BUSOFF_AUTO
                                        : CAN_BUSOFF_NOTIFY);
+#endif
         usb_transport_reply_hdr(r, op, 0u, 1u);
         usb_transport_send(r, 17u);
         return;

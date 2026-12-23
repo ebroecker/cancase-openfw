@@ -101,6 +101,11 @@ typedef enum {
 } can_init_result_t;
 
 int  can_init_channel(can_channel_t ch, const can_config_t *cfg);
+#ifdef CANCASE_022_STAGE
+/* Nur fuer die expliziten 0x22-Stage-Bisect-Builds; Boot/Recovery bleiben
+ * auf can_init_channel() und damit unveraendert. */
+int  can_init_channel_022(can_channel_t ch, const can_config_t *cfg);
+#endif
 int  sja_full_init(can_channel_t ch, const can_config_t *cfg);
 int  can_clear_error_counters(can_channel_t ch); /* nur RM + TEC/REC */
 int  can_set_state(can_channel_t ch, can_state_t st);
