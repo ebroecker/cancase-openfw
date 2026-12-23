@@ -207,6 +207,76 @@ static void test_clear_error_counters(void)
     CHECK(mock_write_count == 0);
 }
 
+static void check_ier_aic_cleanup(void);
+
+static unsigned mock_counter_writes;
+static unsigned mock_counter_fail_writes;
+static unsigned mock_counter_reads;
+static unsigned mock_counter_read_mask;
+
+static void host_counter_read_count(unsigned ch, unsigned reg)
+{
+    (void)ch;
+    if (reg == TEST_SJA_TXERR || reg == TEST_SJA_RXERR) {
+        mock_counter_reads++;
+        mock_counter_read_mask |= reg == TEST_SJA_TXERR ? 1u : 2u;
+    }
+}
+
+static void host_counter_readback_fail(unsigned ch, unsigned reg, uint8_t value)
+{
+    if ((reg == TEST_SJA_TXERR || reg == TEST_SJA_RXERR) && value == 0u) {
+        mock_counter_writes++;
+        if (mock_counter_writes <= mock_counter_fail_writes)
+            host_sja_regs[ch][reg] = 0x81u;
+    }
+}
+
+static void test_init_counter_readback(void)
+{
+    can_config_t cfg = { .bitrate = 500000 };
+    can_status_t status;
+
+    /* Erster Readback scheitert fuer beide Zaehler, der eine RM-Retry
+     * healiert sie. IER enthaelt seit v0.12 kein EIE mehr. */
+    can_test_reset();
+    host_sja_mock_reset();
+    host_sja_regs[0][TEST_SJA_TXERR] = 0x60;
+    host_sja_regs[0][TEST_SJA_RXERR] = 0x81;
+    mock_counter_writes = 0;
+    mock_counter_fail_writes = 2;
+    mock_counter_reads = 0;
+    mock_counter_read_mask = 0;
+    host_sja_write_hook = host_counter_readback_fail;
+    host_sja_read_hook = host_counter_read_count;
+    CHECK(sja_full_init(CAN_CH0, &cfg) == 0);
+    CHECK(mock_counter_writes == 4);
+    CHECK(mock_counter_reads == 4 && mock_counter_read_mask == 3u);
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_RXERR] == 0);
+    CHECK(host_sja_regs[0][TEST_SJA_IER] == 0xA3);
+    CHECK((host_sja_regs[0][TEST_SJA_IER] & 0x04u) == 0);
+    CHECK((host_sja_regs[0][TEST_SJA_MOD] & 0x01u) == 0);
+
+    /* Auch der Retry scheitert: genau vier Counter-Writes, dann Init-Fail
+     * ueber den bestehenden IER/AIC-Sicherheitspfad. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    mock_counter_writes = 0;
+    mock_counter_fail_writes = 4;
+    mock_counter_reads = 0;
+    mock_counter_read_mask = 0;
+    host_sja_write_hook = host_counter_readback_fail;
+    host_sja_read_hook = host_counter_read_count;
+    CHECK(sja_full_init(CAN_CH0, &cfg) == -1);
+    CHECK(mock_counter_writes == 4);
+    CHECK(mock_counter_reads == 4 && mock_counter_read_mask == 3u);
+    check_ier_aic_cleanup();
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_STOPPED);
+}
+
 static uint32_t sja_event_value(unsigned ch, unsigned reg, uint8_t value)
 {
     return ((uint32_t)ch << 24) | ((uint32_t)reg << 8) | value;
@@ -310,6 +380,111 @@ static void host_tx_bus_error(unsigned ch, unsigned reg, uint8_t value)
     }
 }
 
+static unsigned mock_at_count;
+static unsigned mock_heal_mode;
+
+static void host_tx_stall_heal(unsigned ch, unsigned reg, uint8_t value)
+{
+    if (reg == TEST_SJA_CMR && (value == 0x01u || value == 0x10u)) {
+        if (mock_at_count == 0u) {
+            /* Erster TR nach freiem TBS verriegelt in ES+TS. */
+            host_sja_regs[ch][TEST_SJA_SR] = 0x60u;
+            host_sja_regs[ch][TEST_SJA_IR] = 0;
+        } else if (mock_heal_mode != 3u) {
+            /* Nach erfolgreicher Heilung ist die naechste TX bestätigt. */
+            host_sja_regs[ch][TEST_SJA_SR] = 0x0Cu;
+            host_sja_regs[ch][TEST_SJA_IR] = 0x02u;
+        }
+        return;
+    }
+    if (reg != TEST_SJA_CMR || value != 0x02u) return;
+    mock_at_count++;
+    if (mock_heal_mode == 1u) {
+        /* Direkter AT-Verify: Buffer sofort frei. */
+        host_sja_regs[ch][TEST_SJA_SR] = 0x04u;
+    } else if (mock_heal_mode == 2u && mock_at_count == 2u) {
+        /* Erst der Teardown-AT gibt den Buffer frei und simuliert mit
+         * TCS+TI zugleich die naechste erfolgreiche Kabel-an-Sendung. */
+        host_sja_regs[ch][TEST_SJA_SR] = 0x0Cu;
+        host_sja_regs[ch][TEST_SJA_IR] = 0x02u;
+    }
+    /* Modus 3 laesst SR=0x60 stehen: beide Verify-Polls scheitern. */
+}
+
+static unsigned host_event_type_count(unsigned type)
+{
+    unsigned n = 0;
+    unsigned count = host_hal_event_count;
+
+    if (count > HOST_HAL_EVENT_LOG_MAX) count = HOST_HAL_EVENT_LOG_MAX;
+    for (unsigned i = 0; i < count; i++)
+        if (host_hal_event_types[i] == type) n++;
+    return n;
+}
+
+static void test_tx_stall_self_heal(void)
+{
+    can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0xAA } };
+
+    /* Direkter Verify nach AT: kein Transceiver-Teardown noetig. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
+    mock_at_count = 0;
+    mock_heal_mode = 1;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_at_count == 1);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 0);
+    CHECK((host_sja_regs[0][TEST_SJA_SR] & 0x04u) != 0);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+
+    /* Eskalation: erster Verify scheitert, genau ein Teardown+Re-Enable,
+     * zweiter Verify und die naechste TX laufen ohne down/up. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
+    mock_at_count = 0;
+    mock_heal_mode = 2;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_at_count == 2);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 1);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_ENABLE) == 1);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+
+    /* Dauerhaft verriegelt: nur ein Heal pro Aufruf, danach weiter -3;
+     * die naechste TX sieht den weiterhin fehlenden TBS als -2. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
+    mock_at_count = 0;
+    mock_heal_mode = 3;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_at_count == 2);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 1);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_ENABLE) == 1);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_TBS_TIMEOUT);
+    CHECK(mock_at_count == 2);
+}
+
+static unsigned mock_sr_reads;
+
+static void host_delayed_tcs(unsigned ch, unsigned reg)
+{
+    if (reg != TEST_SJA_SR) return;
+    mock_sr_reads++;
+    /* Read 1 ist der initiale TBS-Poll, Read 11 der zehnte Completion-
+     * Poll. Erst dort darf TCS erscheinen; der frische Sample sieht es
+     * ebenfalls und darf keinen Heal mehr ausloesen. */
+    if (mock_sr_reads == 11u)
+        host_sja_regs[ch][TEST_SJA_SR] |= 0x08u;
+}
+
 static void test_tx_completion(void)
 {
     can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0xAA } };
@@ -328,6 +503,20 @@ static void test_tx_completion(void)
     CHECK(trace.rc == CAN_TX_OK && trace.ir == 0x02);
     CHECK((trace.sr & 0x08u) != 0 && trace.polls == 1);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01); /* kein AT bei OK */
+
+    /* REC>=128 vetoed eine bestaetigte TX nicht: rc bleibt OK, der
+     * Fehlerstatus darf aus RXERR allein weiterhin PASSIVE melden. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x4C; /* TBS|TCS|ES, TS=0 */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02;
+    host_sja_regs[0][TEST_SJA_RXERR] = 129;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.rc == CAN_TX_OK && trace.rxerr_after == 129);
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.err == CAN_ERR_PASSIVE);
 
     /* BEI nach CMR: ECC und TEC vorher/nachher stammen aus demselben
      * Completion-Sample; der Hook simuliert den Hardware-TEC-Sprung. */
@@ -359,6 +548,22 @@ static void test_tx_completion(void)
     CHECK(trace.rc == CAN_TX_ERR_BUS && trace.polls == 10);
     CHECK((trace.sr & 0x08u) == 0);
     CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x02); /* AT bei BUS ohne TCS */
+
+    /* TCS erst im zehnten Poll: BEI liefert weiter rc=-4, aber der frische
+     * SR-Sample mit TCS sperrt AT und Eskalation verbindlich aus. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    host_sja_regs[0][TEST_SJA_IR] = 0x20;
+    mock_sr_reads = 0;
+    host_sja_read_hook = host_delayed_tcs;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_BUS);
+    can_get_tx_trace(CAN_CH0, &trace);
+    CHECK(trace.rc == CAN_TX_ERR_BUS && trace.polls == 10);
+    CHECK((trace.sr & 0x08u) != 0);
+    CHECK(host_sja_regs[0][TEST_SJA_CMR] == 0x01);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 0);
 
     /* Ein parallel pending BEI vetoed ein bestaedigtes TCS+TI nicht; der
      * Fehler wird trotzdem als Bus-Error-Ereignis gezaehlt. */
@@ -518,7 +723,9 @@ int main(void)
     test_error_decode_individual_bits();
     test_ctrlmode();
     test_clear_error_counters();
+    test_init_counter_readback();
     test_reinit_wedge();
+    test_tx_stall_self_heal();
     test_tx_completion();
     test_ch1_path();
 #endif

@@ -23,7 +23,7 @@ software checks; hardware validation is a separate step:
 |---|---|
 | Size | 57632 B |
 | md5 | `ac02af34f1e8a6b626d5484e5ec612ba` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.16` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.17` |
 | ELF | text 57548 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
@@ -72,8 +72,14 @@ op 0x22/0x23/0x46, with missing bytes defaulting to CH0 for older hosts.
 Op 0x21 polls both initialized channels and tags records with their source
 channel; its record layout and shared 16-slot ring are unchanged. CH1
 engine-init values derived by analogy to CH0 are marked `INTERPRETATION`
-in the source. The image above has passed the host tests and `probe-build`;
-hardware validation, especially for CH1, remains a separate step.
+in the source. Firmware v0.10 added the op-0x24 counter reset and v0.11
+made channel re-initialization teardown-safe. Firmware v0.12 adds bounded
+TX-stall self-healing, removes REC from the TX success verdict, disables
+EIE in the SJA IER (`0xA3`), and verifies TEC/REC clearing during init with
+one bounded RM retry. No protocol or payload layout changed in v0.12.
+The image above has passed the host tests and `probe-build`; hardware
+validation, especially for CH1 and the v0.12 E-T scenarios, remains a
+separate step.
 
 ## Deploying
 
