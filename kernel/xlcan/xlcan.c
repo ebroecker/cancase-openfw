@@ -2159,7 +2159,7 @@ static int xlcan_probe(struct usb_interface *intf,
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.10 benoetigt "
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.11 benoetigt "
 			"FW >= v0.8 (op 0x23 TX), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
@@ -2167,7 +2167,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 	if (fw_major == 0 && fw_minor < 8) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.10 benoetigt FW >= v0.8 "
+			"FW v%u.%u zu alt: xlcan 0.11 benoetigt FW >= v0.8 "
 			"(op 0x23 TX), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
