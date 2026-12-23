@@ -1771,6 +1771,9 @@ static int xlcan_ndo_open(struct net_device *ndev)
 	 * Erfolg. Ein fehlgeschlagener Start darf kein operatives up sein. */
 	ret = xlcan_do_set_mode(ndev, CAN_MODE_START);
 	if (ret) {
+		/* Auch ein fehlgeschlagener Re-Start beendet die alte
+		 * Start-Historie: danach UNKNOWN statt irrefuehrend STOPPED. */
+		priv->channel_up = false;
 		netif_stop_queue(ndev);
 		close_candev(ndev);
 		mutex_unlock(&usb->worker_lock);
