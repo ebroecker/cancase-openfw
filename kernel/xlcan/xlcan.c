@@ -1857,6 +1857,14 @@ static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
 	return 0;
 }
 
+/* channel_up bedeutet "op 0x22 war erfolgreich", nicht "netdev laeuft".
+ * Erst die Kombination mit netif_running() ist der aktive Kanal. So bleibt
+ * nach einem bewussten Stop channel_up als Historie fuer STOPPED erhalten. */
+static bool xlcan_channel_active(struct xlcan_priv *priv)
+{
+	return priv->channel_up && netif_running(priv->netdev);
+}
+
 /* IFLA_CAN_BERR_COUNTER: SJA1000 TXERR/RXERR, 0..255. Basis fuer
  * "ip -details" (ERROR-ACTIVE/-WARNING/-PASSIVE, BUS_OFF). */
 static int xlcan_do_get_berr_counter(const struct net_device *ndev,
@@ -1866,11 +1874,9 @@ static int xlcan_do_get_berr_counter(const struct net_device *ndev,
 	u8 fw_state, txerr, rxerr;
 	int ret;
 
-	if (!priv->channel_up) {
-		bec->txerr = 0;
-		bec->rxerr = 0;
-		return 0;
-	}
+	if (!xlcan_channel_active(priv))
+		/* Keine erfundenen Nullwerte fuer inaktive Kanaele. */
+		return -EOPNOTSUPP;
 	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
 	if (ret)
 		return ret;
@@ -1886,13 +1892,20 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 	u8 fw_state, txerr, rxerr;
 	int ret;
 
-	*state = CAN_STATE_ERROR_ACTIVE;
-	if (!priv->channel_up)
+	if (!xlcan_channel_active(priv)) {
+		/* UAPI kennt kein CAN_STATE_UNKNOWN. CAN_STATE_MAX ist der
+		 * Unknown-Sentinel; nach erfolgreicher Start-Historie ist der
+		 * Kanal dagegen nachweislich bewusst gestoppt. */
+		*state = priv->channel_up ? CAN_STATE_STOPPED : CAN_STATE_MAX;
 		return 0;
+	}
 	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
-	if (ret)
-		return 0;   /* informativ: konservativ ERROR_ACTIVE melden */
+	if (ret) {
+		*state = CAN_STATE_MAX;
+		return ret;
+	}
 
+	*state = CAN_STATE_ERROR_ACTIVE;
 	/* SJA1000-Zaehler-Semantik (CAN-Spec): <96 ACTIVE, 96..127 WARNING,
 	 * >=128 PASSIVE. Bus-Off selbst meldet der Diag-Delta-Pfad per
 	 * can_bus_off(). */
