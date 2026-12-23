@@ -1870,6 +1870,8 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	priv->cur_bitrate = bitrate;
 	if (priv->channel_up && netif_running(ndev)) {
 		mutex_lock(&priv->usb->cmd_lock);
+		/* Auch dieser 0x22-Reinit macht den bisherigen Snapshot alt. */
+		xlcan_diag_invalidate(priv);
 		ret = xlcan_fw_config(priv, bitrate);
 		mutex_unlock(&priv->usb->cmd_lock);
 	}
