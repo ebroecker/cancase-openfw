@@ -1422,8 +1422,12 @@ static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
 
 	switch (reply[XLCAN_REPLY_HDR + XLCAN_DIAG_ERR]) {
 	case 0:
-		priv->diag_state = (txerr >= 96 || rxerr >= 96) ?
-			CAN_STATE_ERROR_WARNING : CAN_STATE_ERROR_ACTIVE;
+		if (txerr > 127 || rxerr > 127)
+			priv->diag_state = CAN_STATE_ERROR_PASSIVE;
+		else if (txerr > 95 || rxerr > 95)
+			priv->diag_state = CAN_STATE_ERROR_WARNING;
+		else
+			priv->diag_state = CAN_STATE_ERROR_ACTIVE;
 		break;
 	case 1:
 		priv->diag_state = CAN_STATE_ERROR_PASSIVE;
