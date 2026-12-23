@@ -222,9 +222,8 @@ static int sja_clear_counters_rm(can_channel_t ch)
     return (tec == 0u && rec == 0u) ? 0 : -1;
 }
 
-/* Genau ein RM-Toggle fuer den Counter-Retry: bewährte Leave/Enter-Gates,
- * aber wie 0x24 ueber die gepacedten SJA-Zugriffe. */
-static int sja_rm_toggle(can_channel_t ch)
+/* Gepacedter RM-Austritt mit dem bewährten 10x5-ms-Gate. */
+static int sja_rm_leave(can_channel_t ch)
 {
     unsigned k;
 
@@ -234,7 +233,13 @@ static int sja_rm_toggle(can_channel_t ch)
         hal_busy_wait_ms(5);
         if (!(SJA_READ(ch, SJA_MOD) & MOD_RM)) break;
     }
-    if (SJA_READ(ch, SJA_MOD) & MOD_RM) return -1;
+    return (SJA_READ(ch, SJA_MOD) & MOD_RM) ? -1 : 0;
+}
+
+/* Gepacedter RM-Eintritt mit dem bewährten 10x1-ms-Gate. */
+static int sja_rm_enter(can_channel_t ch)
+{
+    unsigned k;
 
     for (k = 0; k < 10u; k++) {
         SJA_WRITE(ch, SJA_MOD,
@@ -243,6 +248,14 @@ static int sja_rm_toggle(can_channel_t ch)
         if (SJA_READ(ch, SJA_MOD) & MOD_RM) break;
     }
     return (SJA_READ(ch, SJA_MOD) & MOD_RM) ? 0 : -1;
+}
+
+/* Genau ein RM-Toggle fuer Counter-Retry und letzte Stall-Eskalation:
+ * bewährte Leave/Enter-Gates wie 0x24 ueber gepacedte SJA-Zugriffe. */
+static int sja_rm_toggle(can_channel_t ch)
+{
+    if (sja_rm_leave(ch)) return -1;
+    return sja_rm_enter(ch);
 }
 
 /* ---- SJA full init (recipe section 10.1 / stage-29 chain, proven) ------- */
@@ -411,15 +424,51 @@ static void can_channel_teardown(can_channel_t ch)
     hal_busy_wait_ms(50);
 }
 
+/* Gemeinsamer sicherer Fehler-Stop: erst IRQ/Transceiver aus, dann RM
+ * erzwingen. STOPPED ist nur mit RM gesetzt definiert; falls auch das
+ * RM-Gate scheitert, sperrt OFF jeden weiteren SJA-Zugriff. */
+static void can_channel_fail_stop(can_channel_t ch)
+{
+    SJA_WRITE(ch, SJA_IER, 0x00);
+    hal_aic_sja_clear(ch);
+    hal_transceiver_disable(ch);
+    ctx[ch].state = sja_rm_enter(ch) ? CAN_ST_OFF : CAN_ST_STOPPED;
+}
+
+/* Erst nach engine_channel_start ist der tatsaechlich operative Zustand
+ * messbar. Ein später TEC/REC-Anstieg nach dem RM-Readback wird hier
+ * erkannt. Genau ein Retry: RM-Toggle, Clear mit RM-Readback, RM-Exit und
+ * erneuter LIVE-Read. Ein erneuter Fehler ist ein eigener Init-Fehlcode. */
+static int can_verify_start_counters(can_channel_t ch)
+{
+    uint8_t tec = SJA_READ(ch, SJA_TXERR);
+    uint8_t rec = SJA_READ(ch, SJA_RXERR);
+
+    if (tec == 0u && rec == 0u) return 0;
+    if (!sja_rm_toggle(ch) && !sja_clear_counters_rm(ch) &&
+        !sja_rm_leave(ch)) {
+        tec = SJA_READ(ch, SJA_TXERR);
+        rec = SJA_READ(ch, SJA_RXERR);
+        if (tec == 0u && rec == 0u) return 0;
+    }
+
+    can_channel_fail_stop(ch);
+    return CAN_INIT_ERR_COUNTER_VERIFY;
+}
+
 int can_init_channel(can_channel_t ch, const can_config_t *cfg)
 {
-    if (ch != CAN_CH0 && ch != CAN_CH1) return -1;
+    int rc;
+
+    if (ch != CAN_CH0 && ch != CAN_CH1) return CAN_INIT_ERR_GENERIC;
     if (ctx[ch].state != CAN_ST_OFF && ctx[ch].state != CAN_ST_STOPPED)
         can_channel_teardown(ch);
-    if (sja_full_init(ch, cfg)) return -1;
-    if (engine_channel_start(ch)) return -1;
+    if (sja_full_init(ch, cfg)) return CAN_INIT_ERR_GENERIC;
+    if (engine_channel_start(ch)) return CAN_INIT_ERR_GENERIC;
+    rc = can_verify_start_counters(ch);
+    if (rc) return rc;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
-    ctx[ch].err = CAN_ERR_ACTIVE;       /* TEC/REC im RM verifiziert genullt */
+    ctx[ch].err = CAN_ERR_ACTIVE;       /* TEC/REC RM + Post-Start verifiziert */
     ctx[ch].loopback = cfg->loopback;
     ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
     return 0;
@@ -651,11 +700,20 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
              * nicht ausreichend: erst TBS/TS verifizieren. */
             SJA_WRITE(ch, SJA_CMR, CMR_AT);
             if (!can_tx_release_poll(ch)) {
-                /* Genau eine Eskalation pro can_send_frame(): bewährter
-                 * Teardown, Re-Enable und ein letzter endlicher Verify. */
+                /* Genau eine Teardown-Eskalation pro can_send_frame(). */
                 can_channel_teardown(ch);
                 hal_transceiver_enable(ch);
-                (void)can_tx_release_poll(ch);
+                if (!can_tx_release_poll(ch)) {
+                    /* Option b (v0.13): letzte, ebenfalls genau einmalige
+                     * Stufe. Der RM-Toggle endet im RM; vor dem operativen
+                     * TBS/TS-Verify wird er deshalb wieder verlassen. */
+                    if (sja_rm_toggle(ch) || sja_rm_leave(ch))
+                        can_channel_fail_stop(ch);
+                    else
+                        /* Nur nach nachweislichem RM-Austritt darf der
+                         * operative TBS/TS-Verify laufen. */
+                        (void)can_tx_release_poll(ch);
+                }
             }
         }
         return rc;
@@ -772,8 +830,12 @@ int can_busoff_recovery(can_channel_t ch)
     hal_transceiver_disable(ch);             /* 0x2c424 mirror     */
     hal_busy_wait_ms(50);
     can_config_t cfg = { .bitrate = 500000 };  /* TODO keep channel cfg */
-    if (sja_full_init(ch, &cfg)) return -1;
-    if (engine_channel_start(ch)) return -1;   /* includes e6 |= 0x10 */
+    int rc;
+
+    if (sja_full_init(ch, &cfg)) return CAN_INIT_ERR_GENERIC;
+    if (engine_channel_start(ch)) return CAN_INIT_ERR_GENERIC;
+    rc = can_verify_start_counters(ch);
+    if (rc) return rc;
     ctx[ch].state = CAN_ST_OPERATIONAL;
     ctx[ch].err = CAN_ERR_ACTIVE;
     ctx[ch].busoff_count++;

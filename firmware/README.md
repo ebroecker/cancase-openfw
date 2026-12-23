@@ -77,8 +77,13 @@ made channel re-initialization teardown-safe. Firmware v0.12 adds bounded
 TX-stall self-healing, removes REC from the TX success verdict, disables
 EIE in the SJA IER (`0xA3`), and verifies TEC/REC clearing during init with
 one bounded RM retry. No protocol or payload layout changed in v0.12.
-The image above has passed the host tests and `probe-build`; hardware
-validation, especially for CH1 and the v0.12 E-T scenarios, remains a
+Firmware v0.13 (developed on branch `feat/fw-v0.12.1`) adds a live
+TEC/REC check after engine start with one bounded retry and a distinct
+`can_init_rc=-2` failure. Its last-resort stall path permits one final RM
+toggle followed by another bounded verify. The identity uses v0.13 because
+the existing driver accepts only a strict major.minor version token.
+The image above has passed the host tests, ASan/UBSan and `probe-build`;
+hardware validation of the post-start check and final RM toggle remains a
 separate step.
 
 ## Deploying
