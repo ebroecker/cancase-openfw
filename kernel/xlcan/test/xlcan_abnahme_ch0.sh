@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.11 (57420 B, md5 246e9f2866343b2ace0056dae50fc15a) + xlcan v0.9
+# Stack: FW v0.11 (57420 B, md5 246e9f2866343b2ace0056dae50fc15a) + xlcan v0.10
 # Versions-Disziplin: FW-Ident v0.11 (Re-Init-Teardown + Fehlersicherheit,
 # Branch feat/reinit-wedge-fix). Hard-Gate: MD5 246e9f28… + Ident v0.11.
 # Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
@@ -88,7 +88,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.9" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.9"; return 1; }
+  [ "$ver" = "0.10" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.10"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -110,7 +110,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.9 geladen (insmod)"
+    pass "xlcan v0.10 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -452,7 +452,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.11 + xlcan v0.9${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.11 + xlcan v0.10${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"
