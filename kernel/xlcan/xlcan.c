@@ -1743,27 +1743,43 @@ static int xlcan_worker(void *data)
 
 /* ---- Netdev-Operations -------------------------------------------------- */
 
+static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode);
+
 static int xlcan_ndo_open(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct xlcan_usb *usb = priv->usb;
 	int ret;
 
-	/* open_candev() bleibt in worker_lock: Disconnect kann waehrend der
-	 * FW-Config weder den Worker stoppen noch usb/priv freigeben. Der
-	 * Worker ist durch cmd_lock waehrend dieser Config ohnehin serialisiert. */
+	/* open_candev() und die FW-Config bleiben in worker_lock: Disconnect
+	 * kann weder den Worker stoppen noch usb/priv waehrend des Starts
+	 * freigeben. Der Worker ist durch cmd_lock serialisiert. */
 	mutex_lock(&usb->worker_lock);
 	if (usb->disconnecting || !usb->worker) {
 		mutex_unlock(&usb->worker_lock);
 		return -ENODEV;
 	}
-	ret = open_candev(ndev);	/* ruft can_start → MODE_START */
-	if (!ret) {
-		netif_start_queue(ndev);
-		wake_up_process(usb->worker);
+	ret = open_candev(ndev);
+	if (ret) {
+		mutex_unlock(&usb->worker_lock);
+		return ret;
 	}
+
+	/* Kernel 7.0 hat kein can_start(): open_candev() ruft den Mode-
+	 * Callback nicht. Jedes up startet deshalb explizit mit 0x22 die FW
+	 * neu (Counter-Clear und Bitrate) und setzt channel_up erst nach
+	 * Erfolg. Ein fehlgeschlagener Start darf kein operatives up sein. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_START);
+	if (ret) {
+		netif_stop_queue(ndev);
+		close_candev(ndev);
+		mutex_unlock(&usb->worker_lock);
+		return ret;
+	}
+	netif_start_queue(ndev);
+	wake_up_process(usb->worker);
 	mutex_unlock(&usb->worker_lock);
-	return ret;
+	return 0;
 }
 
 static int xlcan_ndo_stop(struct net_device *ndev)
