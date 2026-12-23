@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 58400 B |
-| md5 | `74992a42c9ba1bf596c79e9beb2d60ef` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.12` |
-| ELF | text 58316 / data 84 / bss 844 |
+| Size | 59288 B |
+| md5 | `cd241b6dd1efe9acd1765a8c8ace821c` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.13` |
+| ELF | text 59204 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -62,8 +62,13 @@ made channel re-initialization teardown-safe. Firmware v0.12 adds bounded
 TX-stall self-healing, removes REC from the TX success verdict, disables
 EIE in the SJA IER (`0xA3`), and verifies TEC/REC clearing during init with
 one bounded RM retry. No protocol or payload layout changed in v0.12.
-The image above has passed the host tests and `probe-build`; hardware
-validation, especially for CH1 and the v0.12 E-T scenarios, remains a
+Firmware v0.13 (developed on branch `feat/fw-v0.12.1`) adds a live
+TEC/REC check after engine start with one bounded retry and a distinct
+`can_init_rc=-2` failure. Its last-resort stall path permits one final RM
+toggle followed by another bounded verify. The identity uses v0.13 because
+the existing driver accepts only a strict major.minor version token.
+The image above has passed the host tests, ASan/UBSan and `probe-build`;
+hardware validation of the post-start check and final RM toggle remains a
 separate step.
 
 ## Deploying

@@ -382,9 +382,31 @@ static void host_tx_bus_error(unsigned ch, unsigned reg, uint8_t value)
 
 static unsigned mock_at_count;
 static unsigned mock_heal_mode;
+static unsigned mock_mod_writes;
 
 static void host_tx_stall_heal(unsigned ch, unsigned reg, uint8_t value)
 {
+    if (reg == TEST_SJA_MOD) {
+        mock_mod_writes++;
+        if (mock_heal_mode == 5u && mock_mod_writes >= 2u) {
+            /* RM-Eintritt dauerhaft verweigern, auch im Fail-Stop. */
+            host_sja_regs[ch][TEST_SJA_MOD] = value & (uint8_t)~0x01u;
+            return;
+        }
+        if (mock_heal_mode == 6u && mock_mod_writes == 3u) {
+            /* Finales RM-Leave verweigern; der anschließende Fail-Stop-
+             * Enter (Write 4) darf wieder gelingen. */
+            host_sja_regs[ch][TEST_SJA_MOD] = value | 0x01u;
+            return;
+        }
+        if (mock_heal_mode == 4u && mock_mod_writes == 3u) {
+            /* Leave/Enter/Final-Leave: erst der operative RM-Austritt
+             * gibt den vorher verriegelten Buffer frei. */
+            host_sja_regs[ch][TEST_SJA_SR] = 0x0Cu;
+            host_sja_regs[ch][TEST_SJA_IR] = 0x02u;
+        }
+        return;
+    }
     if (reg == TEST_SJA_CMR && (value == 0x01u || value == 0x10u)) {
         if (mock_at_count == 0u) {
             /* Erster TR nach freiem TBS verriegelt in ES+TS. */
@@ -408,7 +430,8 @@ static void host_tx_stall_heal(unsigned ch, unsigned reg, uint8_t value)
         host_sja_regs[ch][TEST_SJA_SR] = 0x0Cu;
         host_sja_regs[ch][TEST_SJA_IR] = 0x02u;
     }
-    /* Modus 3 laesst SR=0x60 stehen: beide Verify-Polls scheitern. */
+    /* Modus 3 laesst SR=0x60 stehen: alle Verify-Polls scheitern.
+     * Modus 4 heiliert erst im finalen RM-Leave (siehe MOD-Zweig). */
 }
 
 static unsigned host_event_type_count(unsigned type)
@@ -422,9 +445,102 @@ static unsigned host_event_type_count(unsigned type)
     return n;
 }
 
+static unsigned mock_post_tec_reads;
+static unsigned mock_post_rec_reads;
+static unsigned mock_post_mod_writes;
+static unsigned mock_post_fail_mode;
+
+static void host_post_counter_read(unsigned ch, unsigned reg)
+{
+    /* Read 1 ist der RM-Readback, Read 2 der erste Post-Start-Live-Read.
+     * Read 3 gehoert zum Retry-Clear, Read 4 zum finalen Live-Read. */
+    if (reg == TEST_SJA_TXERR) {
+        mock_post_tec_reads++;
+        if ((mock_post_fail_mode == 1u && mock_post_tec_reads == 2u) ||
+            (mock_post_fail_mode == 2u &&
+             (mock_post_tec_reads == 2u || mock_post_tec_reads == 4u)))
+            host_sja_regs[ch][TEST_SJA_TXERR] = 127u;
+    } else if (reg == TEST_SJA_RXERR) {
+        mock_post_rec_reads++;
+        if (mock_post_fail_mode == 3u && mock_post_rec_reads == 2u)
+            host_sja_regs[ch][TEST_SJA_RXERR] = 129u;
+    }
+}
+
+static void host_post_mod_write(unsigned ch, unsigned reg, uint8_t value)
+{
+    (void)ch; (void)value;
+    if (reg == TEST_SJA_MOD) mock_post_mod_writes++;
+}
+
+static void post_mock_reset(unsigned mode)
+{
+    can_test_reset();
+    host_sja_mock_reset();
+    mock_post_tec_reads = 0;
+    mock_post_rec_reads = 0;
+    mock_post_mod_writes = 0;
+    mock_post_fail_mode = mode;
+    host_sja_read_hook = host_post_counter_read;
+    host_sja_write_hook = host_post_mod_write;
+}
+
+static void test_post_start_counter_verify(void)
+{
+    can_config_t cfg = { .bitrate = 500000 };
+    can_status_t status;
+
+    /* Normalfall: RM-Readback und Post-Start-Read sind beide null, kein
+     * zusaetzlicher Retry (drei MOD-Writes gehoeren zur Full-Init). */
+    post_mock_reset(0);
+    CHECK(can_init_channel(CAN_CH0, &cfg) == 0);
+    CHECK(mock_post_tec_reads == 2 && mock_post_rec_reads == 2);
+    CHECK(mock_post_mod_writes == 3);
+
+    /* TEC erscheint erst nach dem Engine-Start: genau ein Post-Retry
+     * heiliert den operativen Zustand (drei zusaetzliche MOD-Writes). */
+    post_mock_reset(1);
+    CHECK(can_init_channel(CAN_CH0, &cfg) == 0);
+    CHECK(mock_post_tec_reads == 4 && mock_post_rec_reads == 4);
+    CHECK(mock_post_mod_writes == 6);
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 0);
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_OPERATIONAL);
+
+    /* REC allein wird im selben Post-Pfad erkannt und geheilt. */
+    post_mock_reset(3);
+    CHECK(can_init_channel(CAN_CH0, &cfg) == 0);
+    CHECK(mock_post_tec_reads == 4 && mock_post_rec_reads == 4);
+    CHECK(mock_post_mod_writes == 6);
+    CHECK(host_sja_regs[0][TEST_SJA_RXERR] == 0);
+
+    /* Derselbe Heilfall muss auch im Bus-Off-Recovery-Pfad greifen. */
+    post_mock_reset(1);
+    CHECK(can_busoff_recovery(CAN_CH0) == 0);
+    CHECK(mock_post_tec_reads == 4 && mock_post_mod_writes == 6);
+
+    /* Auch Recovery propagiert den persistenten Post-Fehler unverändert. */
+    post_mock_reset(2);
+    CHECK(can_busoff_recovery(CAN_CH0) == CAN_INIT_ERR_COUNTER_VERIFY);
+
+    /* Bleibt TEC auch nach dem einen Retry ungleich null, folgt der
+     * eigene Fehler -2. Der Fehler-Stop erzwingt RM fuer STOPPED. */
+    post_mock_reset(2);
+    CHECK(can_init_channel(CAN_CH0, &cfg) == CAN_INIT_ERR_COUNTER_VERIFY);
+    CHECK(mock_post_tec_reads == 4);
+    CHECK(mock_post_mod_writes == 7); /* Init + Retry + Fail-Stop-RM */
+    CHECK(host_sja_regs[0][TEST_SJA_TXERR] == 127u);
+    CHECK((host_sja_regs[0][TEST_SJA_MOD] & 0x01u) != 0);
+    check_ier_aic_cleanup();
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 1);
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_STOPPED);
+}
+
 static void test_tx_stall_self_heal(void)
 {
     can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0xAA } };
+    can_status_t status;
 
     /* Direkter Verify nach AT: kein Transceiver-Teardown noetig. */
     can_test_reset();
@@ -432,10 +548,12 @@ static void test_tx_stall_self_heal(void)
     can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
     host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
     mock_at_count = 0;
+    mock_mod_writes = 0;
     mock_heal_mode = 1;
     host_sja_write_hook = host_tx_stall_heal;
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
     CHECK(mock_at_count == 1);
+    CHECK(mock_mod_writes == 0);
     CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 0);
     CHECK((host_sja_regs[0][TEST_SJA_SR] & 0x04u) != 0);
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
@@ -447,10 +565,12 @@ static void test_tx_stall_self_heal(void)
     can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
     host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
     mock_at_count = 0;
+    mock_mod_writes = 0;
     mock_heal_mode = 2;
     host_sja_write_hook = host_tx_stall_heal;
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
     CHECK(mock_at_count == 2);
+    CHECK(mock_mod_writes == 0);
     CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 1);
     CHECK(host_event_type_count(HOST_HAL_EV_XCVR_ENABLE) == 1);
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
@@ -462,6 +582,7 @@ static void test_tx_stall_self_heal(void)
     can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
     host_sja_regs[0][TEST_SJA_SR] = 0x04; /* TBS frei, TR erzeugt Stall */
     mock_at_count = 0;
+    mock_mod_writes = 0;
     mock_heal_mode = 3;
     host_sja_write_hook = host_tx_stall_heal;
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
@@ -470,6 +591,61 @@ static void test_tx_stall_self_heal(void)
     CHECK(host_event_type_count(HOST_HAL_EV_XCVR_ENABLE) == 1);
     CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_TBS_TIMEOUT);
     CHECK(mock_at_count == 2);
+    CHECK(mock_mod_writes == 3); /* Leave + Enter + finales Leave */
+
+    /* Option b: Erst nach dem erfolglosen Teardown-Verify kommt genau ein
+     * RM-Toggle. Sein finaler RM-Austritt heilt hier den Buffer; die
+     * naechste TX funktioniert ohne down/up. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    mock_at_count = 0;
+    mock_mod_writes = 0;
+    mock_heal_mode = 4;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_at_count == 2);
+    CHECK(mock_mod_writes == 3);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_DISABLE) == 1);
+    CHECK(host_event_type_count(HOST_HAL_EV_XCVR_ENABLE) == 1);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+    CHECK(mock_mod_writes == 3); /* kein Heal-Loop bei der Folge-TX */
+
+    /* RM-Eintritt verweigert: kein dritter Verify, Fail-Stop scheitert
+     * ebenfalls am RM-Gate und faellt sicher auf OFF zurueck. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    mock_at_count = 0;
+    mock_mod_writes = 0;
+    mock_heal_mode = 5;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_mod_writes == 21); /* 1 Leave + 10 Enter + 10 Fail-Stop */
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_OFF);
+    CHECK(host_sja_regs[0][TEST_SJA_IER] == 0);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_STATE);
+
+    /* Finales RM-Leave verweigert: ebenfalls kein operativer Verify.
+     * Der Fail-Stop-Enter gelingt und hinterlässt STOPPED mit RM. */
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x04;
+    mock_at_count = 0;
+    mock_mod_writes = 0;
+    mock_heal_mode = 6;
+    host_sja_write_hook = host_tx_stall_heal;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_COMPLETION_TIMEOUT);
+    CHECK(mock_mod_writes == 4); /* Leave+Enter+Leave+Fail-Stop */
+    can_get_status_ram(CAN_CH0, &status);
+    CHECK(status.state == CAN_ST_STOPPED);
+    CHECK((host_sja_regs[0][TEST_SJA_MOD] & 0x01u) != 0);
+    CHECK(host_sja_regs[0][TEST_SJA_IER] == 0);
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_STATE);
 }
 
 static unsigned mock_sr_reads;
@@ -725,6 +901,7 @@ int main(void)
     test_clear_error_counters();
     test_init_counter_readback();
     test_reinit_wedge();
+    test_post_start_counter_verify();
     test_tx_stall_self_heal();
     test_tx_completion();
     test_ch1_path();
