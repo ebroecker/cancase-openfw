@@ -18,7 +18,10 @@ typedef enum {
 } can_error_state_t;
 
 /* can_send_frame()-Ergebnis: Submission und tatsaechlicher TX-Abschluss
- * werden getrennt gemeldet. Negative Werte sind Fehler, 0 bestaetigt TI. */
+ * werden getrennt gemeldet. 0 = TCS+TI mit TEC<128; -2 = TBS-Timeout,
+ * -3 = Completion-Timeout (nach endlichem AT/Self-Heal), -6 = TI ohne TCS
+ * oder Error-Passive-Abort via TEC>=128. RXERR/REC vetoed niemals ein
+ * TX-Verdikt; es wirkt weiter ueber can_error_state_from_counters(). */
 typedef enum {
     CAN_TX_OK = 0,
     CAN_TX_ERR_STATE = -1,

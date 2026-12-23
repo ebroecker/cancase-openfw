@@ -108,6 +108,32 @@ by changing unrelated RX or USB-transport constants.
   remain pending; no hardware success is claimed here. The acceptance script
   pins this image and requires an explicit v0.11 bind identity.
 
+## FW v0.12 stall self-heal and error-model fixes
+
+- **0x24 versus full init:** op 0x24 uses paced `SJA_WRITE` accesses, touches
+  only MOD/TEC/REC, leaves reset mode immediately after the counter writes,
+  and does not change the transceiver. The full init previously wrote TEC/REC
+  directly through `can[]`, with CMR/IER/OCR/CDR/filter/BTR accesses around
+  them and engine/transceiver start afterwards. V0.12 keeps those other init
+  steps unchanged but uses the paced 0x24 counter-access path plus readback.
+  A mismatch causes exactly one reset-mode toggle and write retry; a second
+  mismatch fails init through the existing IER/AIC cleanup path.
+- The existing 10 x 1 ms completion poll is unchanged. Its timeout/BUS path
+  without TCS now issues CMR.AT and polls up to 10 x 1 ms for `TBS=1 && TS=0`.
+  If that fails, one bounded escalation performs CMR.AT, transceiver disable,
+  50 ms wait, re-enable, and a second verify. The trace and rc retain the
+  pre-heal verdict; there is no heal loop.
+- TX success is now `TCS && TI && TEC<128`. REC no longer vetoes TX success
+  and continues to affect only the reported error state. Thus a confirmed
+  frame with REC>=128 returns `rc=0` while the status can remain ERROR-PASSIVE.
+- IER changed from `0xA7` to `0xA3`, removing EIE. Error-warning information
+  remains available through op-0x46 polling; re-enabling EIE needs a separate
+  AIC review.
+- Release image: 58400 B, MD5 `74992a42c9ba1bf596c79e9beb2d60ef`, identity
+  `openfw cancase-openfw v0.12`. All host suites and `probe-build` pass.
+  Hardware tests E-T0 through E-T5 remain pending; no hardware healing is
+  claimed by this software-only change.
+
 ## Invalid evidence excluded
 
 Earlier zero-RX measurements in this session were made while CH0 was not

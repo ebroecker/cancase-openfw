@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 53776 B |
-| md5 | `22df64b376812bd401972e966746ccac` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.8` |
-| ELF | text 53692 / data 84 / bss 812 |
+| Size | 58400 B |
+| md5 | `74992a42c9ba1bf596c79e9beb2d60ef` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.12` |
+| ELF | text 58316 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -37,9 +37,9 @@ The stale-object trap is documented in a Makefile comment
 
 | Driver | Minimum firmware | CAN TX |
 |---|---|---|
-| xlcan v0.9 | openfw **v0.8 or newer** | op 0x23 binary only |
+| xlcan v0.9/v0.10 | openfw **v0.8 or newer** | op 0x23 binary only |
 
-**xlcan v0.9 requires FW >= v0.8.** Firmware v0.8 removes the ASCII
+**xlcan v0.9 and v0.10 require FW >= v0.8.** Firmware v0.8 removes the ASCII
 op-0x20 handler, its parser/formatter, and the associated tests. Op 0x23
 keeps the deferred reply discipline: the parse status is returned first,
 then `can_send_frame()` runs and reports its real result through op 0x46.
@@ -57,8 +57,14 @@ op 0x22/0x23/0x46, with missing bytes defaulting to CH0 for older hosts.
 Op 0x21 polls both initialized channels and tags records with their source
 channel; its record layout and shared 16-slot ring are unchanged. CH1
 engine-init values derived by analogy to CH0 are marked `INTERPRETATION`
-in the source. The image above has passed the host tests and `probe-build`;
-hardware validation, especially for CH1, remains a separate step.
+in the source. Firmware v0.10 added the op-0x24 counter reset and v0.11
+made channel re-initialization teardown-safe. Firmware v0.12 adds bounded
+TX-stall self-healing, removes REC from the TX success verdict, disables
+EIE in the SJA IER (`0xA3`), and verifies TEC/REC clearing during init with
+one bounded RM retry. No protocol or payload layout changed in v0.12.
+The image above has passed the host tests and `probe-build`; hardware
+validation, especially for CH1 and the v0.12 E-T scenarios, remains a
+separate step.
 
 ## Deploying
 

@@ -121,21 +121,23 @@ The same frame on CH1 changes only byte 3:
 - In the TX-completion branch, `can_send_frame()` waits after CMR for up to
   ten 1-ms polls for SR.TCS or SR.BS and then samples ECC before IR. The
   reply-first discipline is unchanged. `last_tx_rc` is now the completion
-  result, not merely successful submission: `0` = TCS+TI below error-passive
-  (TEC/REC < 128, including WARNING),
+  result, not merely successful submission: `0` = TCS+TI with TEC < 128
+  (REC does not affect the TX verdict),
   `-1` = invalid channel state, `-2` = TBS timeout before CMR, `-3` = no
   completion within the poll window, `-4` = BEI/bus error, `-5` = SR.BS,
-  `-6` = TCS without a valid success indication (including error-passive
-  abort). A `-3` timeout does not prove that no frame was sent. After saving
-  the pre-abort trace, FW v0.9 issues exactly one CMR.AT when the poll window
-  is exhausted with either a timeout (`-3`) or BUS verdict (`-4`) to release
-  automatic retransmission; `rc` and `polls` remain unchanged. OK,
-  NOT_CONFIRMED, and bus-off branches do not issue this additional abort.
-  TI without TCS is an abort (`-6`), not a timeout. A confirmed TCS+TI below
-  error-passive remains success even when BEI is also pending (BEI can belong
-  to RX or an earlier error); BEI is still decoded and counted as a bus-error
-  event. TEC/REC are not written in Normal Mode; both are cleared only during
-  reset-mode initialization.
+  `-6` = TI without TCS or error-passive abort via TEC >= 128, never via REC.
+  A `-3` timeout does not prove that no frame was sent. After saving the
+  pre-abort trace, FW v0.12 issues CMR.AT when the poll window is exhausted
+  with either a timeout (`-3`) or BUS verdict (`-4`), then verifies
+  `TBS=1 && TS=0` with up to ten 1-ms polls. If still locked, exactly one
+  escalation performs CMR.AT, transceiver disable, a 50-ms wait, re-enable,
+  and a second bounded verify; `rc` and `polls` retain the pre-heal verdict.
+  OK, NOT_CONFIRMED, and bus-off branches do not issue this additional abort.
+  A confirmed TCS+TI below TEC error-passive remains success even when BEI or
+  REC>=128 is present (BEI can belong to RX or an earlier error); BEI is still
+  decoded and counted as a bus-error event. TEC/REC are not written in Normal
+  Mode; they are cleared during reset-mode initialization and op 0x24. Since
+  v0.12, full init verifies both readbacks and permits one bounded RM retry.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.

@@ -23,10 +23,11 @@
 #define SJA_CDR   0x1F
 #define SJA_WIN   0x10   /* TXB/RXB window: FI, ID, data */
 
-/* SJA IRQ enable: 0xA7 = proven OEM mask. A/B (v1.07): if the first RX
- * frame's IRQ hits a bootcode-inherited AIC vector, the engine mailbox
- * may corrupt (USB dies, CAN lives). CANCASE_SJA_IRQ=0 masks all SJA
- * interrupts (pure polling); default keeps the proven 0xA7. */
+/* SJA IRQ enable: 0xA7 ohne EIE (Bit 0x04) = 0xA3. Der Error-Warning-
+ * Interrupt haelt die INT-Leitung bei REC>=96 sonst daueraktiv; die
+ * Warning-Information bleibt ueber 0x46-Polling verfuegbar. Eine
+ * Wiedereinfuehrung von EIE erfordert ein separates AIC-Review.
+ * CANCASE_SJA_IRQ=0 maskiert weiterhin alle SJA-Interrupts. */
 #ifndef CANCASE_SJA_IRQ
 #define CANCASE_SJA_IRQ 1
 #endif
@@ -35,7 +36,7 @@
 #define CANCASE_RXMODE 1
 #endif
 #if CANCASE_SJA_IRQ
-#define CANCASE_SJA_IER 0xA7u
+#define CANCASE_SJA_IER 0xA3u
 #else
 #define CANCASE_SJA_IER 0x00u
 #endif
@@ -57,11 +58,12 @@
 #define SR_DOS    0x02
 #define SR_TBS    0x04
 #define SR_TCS    0x08
+#define SR_TS     0x20
 #define SR_ES     0x40
 #define SR_BS     0x80
 /* IR bits, AN97076 PeliCAN: RI/TI/DOI/WUI/EPI/BEI/ALI/EWI.
  * Die alten Namen waren falsch: 0x20 ist BEI, 0x80 ist EWI; 0x10 ist EPI.
- * IER bleibt bewusst der bewährte OEM-Mask 0xA7 (RI/TI/DOI/BEI/EWI). */
+ * IER ist seit v0.12 0xA3: EIE bleibt bis zum AIC-Review deaktiviert. */
 #define IR_RI     0x01
 #define IR_TI     0x02
 #define IR_DOI    0x04
@@ -206,6 +208,43 @@ uint8_t can_btr_for_bitrate(uint32_t bitrate, uint8_t *btr0, uint8_t *btr1) {
     }
 }
 
+/* TEC/REC wie im bewährten 0x24-Pfad schreiben und sofort gepaced
+ * zuruecklesen. Im Unterschied zu 0x24 bleibt die volle Init danach im RM;
+ * 0x24 verlaesst ihn direkt nach diesen beiden Writes. */
+static int sja_clear_counters_rm(can_channel_t ch)
+{
+    uint8_t tec, rec;
+
+    SJA_WRITE(ch, SJA_TXERR, 0x00);
+    SJA_WRITE(ch, SJA_RXERR, 0x00);
+    tec = SJA_READ(ch, SJA_TXERR);
+    rec = SJA_READ(ch, SJA_RXERR);
+    return (tec == 0u && rec == 0u) ? 0 : -1;
+}
+
+/* Genau ein RM-Toggle fuer den Counter-Retry: bewährte Leave/Enter-Gates,
+ * aber wie 0x24 ueber die gepacedten SJA-Zugriffe. */
+static int sja_rm_toggle(can_channel_t ch)
+{
+    unsigned k;
+
+    SJA_WRITE(ch, SJA_MOD,
+              (uint8_t)(SJA_READ(ch, SJA_MOD) & (uint8_t)~MOD_RM));
+    for (k = 0; k < 10u; k++) {
+        hal_busy_wait_ms(5);
+        if (!(SJA_READ(ch, SJA_MOD) & MOD_RM)) break;
+    }
+    if (SJA_READ(ch, SJA_MOD) & MOD_RM) return -1;
+
+    for (k = 0; k < 10u; k++) {
+        SJA_WRITE(ch, SJA_MOD,
+                  (uint8_t)(SJA_READ(ch, SJA_MOD) | MOD_RM));
+        hal_busy_wait_ms(1);
+        if (SJA_READ(ch, SJA_MOD) & MOD_RM) break;
+    }
+    return (SJA_READ(ch, SJA_MOD) & MOD_RM) ? 0 : -1;
+}
+
 /* ---- SJA full init (recipe section 10.1 / stage-29 chain, proven) ------- */
 /* Runs with the window ALREADY opened by hal_init (detect/harvest/restore).
  * Enters reset mode WITH poll (0x61), applies the proven register set in
@@ -246,11 +285,12 @@ int sja_full_init(can_channel_t ch, const can_config_t *cfg)
     can[0x10] = 0; can[0x11] = 0; can[0x12] = 0; can[0x13] = 0;  /* ACR */
     can[0x14] = 0xFF; can[0x15] = 0xFF;           /* AMR: accept all    */
     can[0x16] = 0xFF; can[0x17] = 0xFF;
-    /* AN97076 §5.2.1 erlaubt TEC/REC-Writes im Reset Mode. Fuer einen
-     * definierten Kanalstart gehoeren BEIDE Zaehler auf 0; ein alter REC
-     * wuerde sonst via Error-Passive die TEC-Zaehlung blockieren. */
-    can[SJA_TXERR] = 0x00;
-    can[SJA_RXERR] = 0x00;
+    /* AN97076 §5.2.1 erlaubt TEC/REC-Writes im Reset Mode. Der Readback
+     * ist Pflicht: bei Abweichung gibt es genau einen RM-Toggle+Write-
+     * Retry wird die Init ueber den sicheren Fehlerpfad abgebrochen. */
+    if (sja_clear_counters_rm(ch) &&
+        (sja_rm_toggle(ch) || sja_clear_counters_rm(ch)))
+        goto fail;
     can[SJA_BTR0] = btr0;
     can[SJA_BTR1] = btr1;
     SJA_INIT_WRITE(ch, SJA_MOD,
@@ -379,7 +419,7 @@ int can_init_channel(can_channel_t ch, const can_config_t *cfg)
     if (sja_full_init(ch, cfg)) return -1;
     if (engine_channel_start(ch)) return -1;
     ctx[ch].state = cfg->listen_only ? CAN_ST_LISTEN_ONLY : CAN_ST_OPERATIONAL;
-    ctx[ch].err = CAN_ERR_ACTIVE;       /* sja_full_init hat TEC im RM genullt */
+    ctx[ch].err = CAN_ERR_ACTIVE;       /* TEC/REC im RM verifiziert genullt */
     ctx[ch].loopback = cfg->loopback;
     ctx[ch].busoff_policy = CAN_BUSOFF_AUTO;
     return 0;
@@ -483,6 +523,21 @@ static void can_tx_trace_copy(can_tx_trace_t *dst, const can_tx_trace_t *src)
     dst->valid = src->valid;
 }
 
+/* Nach CMR_AT muss die Sendung tatsaechlich verschwunden sein: TBS=1 und
+ * TS=0. Der Poll ist bewusst endlich und wird pro Aufruf hoechstens zweimal
+ * benutzt (direkter Verify und ein eskalierter Verify). */
+static bool can_tx_release_poll(can_channel_t ch)
+{
+    unsigned k;
+
+    for (k = 0; k < 10u; k++) {
+        uint8_t sr = SJA_READ(ch, SJA_SR);
+        if ((sr & (SR_TBS | SR_TS)) == SR_TBS) return true;
+        hal_busy_wait_ms(1);
+    }
+    return false;
+}
+
 /* ---- data path ---------------------------------------------------------- */
 static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f);
 
@@ -557,10 +612,11 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         if (s.sr & SR_BS)
             rc = CAN_TX_ERR_BUSOFF;
         else if ((s.sr & SR_TCS) && (s.ir & IR_TI) &&
-                 s.txerr < 128u && s.rxerr < 128u)
+                 s.txerr < 128u)
             /* TI allein ist kein Erfolg (kann auch Abort melden); BEI kann
              * von RX oder einem frueheren Fehler stammen und vetoed ein
-             * bestaedigtes TCS+TI nicht. */
+             * bestaedigtes TCS+TI nicht. RXERR beeinflusst das TX-Verdikt
+             * ebenfalls nicht; es bleibt nur im Status/err-state massgebend. */
             rc = CAN_TX_OK;
         else if ((s.ir & IR_TI) && !(s.sr & SR_TCS))
             rc = CAN_TX_ERR_NOT_CONFIRMED;  /* Abort: TI, aber TCS incomplete */
@@ -587,12 +643,20 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         can_tx_trace_copy(&ctx[ch].tx_trace, &trace);
         if ((rc == CAN_TX_ERR_COMPLETION_TIMEOUT ||
              rc == CAN_TX_ERR_BUS) &&
-            polls == CAN_TX_COMPLETION_POLLS) {
+            polls == CAN_TX_COMPLETION_POLLS &&
+            !(s.sr & (SR_TCS | SR_BS))) {
             /* TIMEOUT und BUS bei nie gesetztem TCS bedeuten jeweils,
-             * dass die Sendung noch im Auto-Retry haengt (BEI kommt vom
-             * Fehlerframe). Der einmalige Abort gibt die TXB fuer die
-             * naechste TX frei. Der Trace bleibt der Stand VOR dem Abort. */
+             * dass die Sendung noch im Auto-Retry haengt. Der Trace bleibt
+             * der Stand VOR dem Abort. AT allein ist im Transmit-Status
+             * nicht ausreichend: erst TBS/TS verifizieren. */
             SJA_WRITE(ch, SJA_CMR, CMR_AT);
+            if (!can_tx_release_poll(ch)) {
+                /* Genau eine Eskalation pro can_send_frame(): bewährter
+                 * Teardown, Re-Enable und ein letzter endlicher Verify. */
+                can_channel_teardown(ch);
+                hal_transceiver_enable(ch);
+                (void)can_tx_release_poll(ch);
+            }
         }
         return rc;
     }

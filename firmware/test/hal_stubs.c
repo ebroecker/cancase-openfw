@@ -7,6 +7,7 @@ uint8_t host_sja_regs[2][HOST_SJA_REG_COUNT];
 unsigned host_sja_read_count;
 unsigned host_sja_read_log[HOST_SJA_READ_LOG_MAX];
 void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
+void (*host_sja_read_hook)(unsigned ch, unsigned reg);
 unsigned host_hal_event_count;
 unsigned host_hal_event_types[HOST_HAL_EVENT_LOG_MAX];
 uint32_t host_hal_event_values[HOST_HAL_EVENT_LOG_MAX];
@@ -31,11 +32,16 @@ void host_sja_mock_reset(void)
     host_sja_read_count = 0;
     host_hal_event_count = 0;
     host_sja_write_hook = NULL;
+    host_sja_read_hook = NULL;
 }
 
 uint8_t host_sja_read(unsigned ch, unsigned reg)
 {
-    uint8_t value = host_sja_regs[ch][reg];
+    uint8_t value;
+
+    if (host_sja_read_hook)
+        host_sja_read_hook(ch, reg);
+    value = host_sja_regs[ch][reg];
     if (host_sja_read_count < HOST_SJA_READ_LOG_MAX)
         host_sja_read_log[host_sja_read_count] = (ch << 8) | reg;
     host_sja_read_count++;
@@ -66,7 +72,13 @@ uint32_t hal_ltick(void) { return 0; }
 hal_status_t hal_engine_channel_flow(unsigned c) { (void)c; return HAL_OK; }
 hal_status_t hal_engine_doorbell_dances(void) { return HAL_OK; }
 hal_status_t hal_engine_dir_masks(unsigned c, bool preserve) { (void)c; (void)preserve; return HAL_OK; }
-void hal_transceiver_enable(unsigned c) { (void)c; }
+void hal_transceiver_enable(unsigned c) {
+#ifdef HOST_TESTS
+    host_hal_log(HOST_HAL_EV_XCVR_ENABLE, c);
+#else
+    (void)c;
+#endif
+}
 void hal_transceiver_disable(unsigned c) {
 #ifdef HOST_TESTS
     host_hal_log(HOST_HAL_EV_XCVR_DISABLE, c);
