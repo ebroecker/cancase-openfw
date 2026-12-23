@@ -15,15 +15,15 @@
  *              Drain-Gate-Pacing ~0.3 ms).
  *
  *   op 0x33 Ident, 0x23 Binaer-TX (16-B-Payload), 0x21 RX-Poll
- *   (20-B-Records), 0x22 Konfig (9 B inkl. Kanal), 0x46 Diagnose
- *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.8.
+ *   (20-B-Records), 0x25 Konfig (9 B inkl. Kanal), 0x46 Diagnose
+ *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.14.
  *
  * DESIGN-REGELN (Projekt-Akte):
  *   - KEIN set_configuration (wedged das Geraet; FW laeuft in Config 2,
  *     der Bootcode in Config 1 - beides ist GATE, nicht Einstellung).
  *   - KEIN op 0x66 / 0x10-0x66 (Soft-Reboot = WD-Reset = RAM-Image weg).
  *   - Bind NUR wenn aktive USB-Config == 2 UND op-0x33-Ident
- *     "openfw" enthaelt UND die Version >= 0.8 ist. Sonst -ENODEV
+ *     "openfw" enthaelt UND die Version >= 0.14 ist. Sonst -ENODEV
  *     (Bootcode gehoert dem fwloader; gleiche VID/PID fuer beide).
  *   - Bulk-Wedge ist der bekannte Fehlermodus: Transport-Resync mit
  *     Drain-Phase, niemals blind weiterschreiben. Heilung: Replug
@@ -71,6 +71,9 @@
  * deklarierte und tatsaechliche Laenge) und unvollständige Antworten nicht
  * mehr als Erfolg werten. TX mit 25-ms-Mindestabstand je Kanal takten,
  * ohne unter cmd_lock zu schlafen; dadurch bleibt der RX-Pfad ungedrosselt.
+ *
+ * v0.13: Config-Op 0x22 -> 0x25, FW-Minimum v0.14. 0x22 ist reserviert
+ * und darf nicht als Host-Kommando gesendet werden.
  */
 
 #include <linux/module.h>
@@ -97,7 +100,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.10");
+MODULE_VERSION("0.13");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -133,7 +136,7 @@ MODULE_VERSION("0.10");
 /* Firmware-ops (slcan_example.c) */
 #define XLCAN_OP_IDENT			0x33
 #define XLCAN_OP_RX_POLL		0x21
-#define XLCAN_OP_CONFIG			0x22
+#define XLCAN_OP_CONFIG			0x25
 #define XLCAN_OP_TX_BIN			0x23
 #define XLCAN_OP_DIAG			0x46
 
@@ -270,7 +273,7 @@ struct xlcan_priv {
 	unsigned long		next_diag;
 
 	u32			cur_bitrate;
-	bool			channel_up;	/* op 0x22 gelaufen		*/
+	bool			channel_up;	/* op 0x25 gelaufen		*/
 	unsigned long		next_tx;	/* fruehester naechster 0x23	*/
 };
 
@@ -1036,8 +1039,8 @@ static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 	return 0;
 }
 
-/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
- * FW >= 0.8: immer 9 B, das neunte Payload-Byte (cmd[16]) ist priv->ch.
+/* op 0x25: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
+ * FW >= 0.14: immer 9 B, das neunte Payload-Byte (cmd[16]) ist priv->ch.
  * Flags: Bit 0 = listen-only, Bit 1 = 0 (NOTIFY), Bit 2 = loopback,
  * Bit 3 = triple-sampling. Der Re-Init betrifft nur priv->ch. */
 static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
@@ -1066,13 +1069,13 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_CONFIG, len);
 	/* Header-Status (0x03 = reject) und Init-Ergebnis im Payload-
-	 * Byte pruefen (slcan_example.c op 0x22: r[16] = init rc,
+	 * Byte pruefen (slcan_example.c op 0x25: r[16] = init rc,
 	 * 0 = ok, 1 = can_init_channel fehlgeschlagen). */
 	if (reply[2] != 0)
 		return -EIO;
 	if (reply[XLCAN_REPLY_HDR] != 0)
 		return -EIO;
-	/* Der erste TX nach jeder erfolgreichen 0x22-Konfiguration darf
+	/* Der erste TX nach jeder erfolgreichen 0x25-Konfiguration darf
 	 * sofort laufen; das Pacing-Gate startet erst nach diesem TX. */
 	priv->next_tx = 0;
 	return 0;
@@ -1497,7 +1500,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		 * stoppt die TX-Queue; mit gesetztem restart_ms plant der
 		 * Kern den Auto-Restart, sonst erfolgt er per
 		 * "ip link set can0 type can restart"). do_set_mode(CAN_
-		 * MODE_START) macht den bewaehrten vollen 0x22-Re-Init.
+		 * MODE_START) macht den bewaehrten vollen 0x25-Re-Init.
 		 * Mit FW >= v0.3 (NOTIFY-Policy) heilt die FW NICHT mehr
 		 * selbst, der Host ist der einzige Treiber des Recoverys;
 		 * alte FW heilt vorher (State-Meldung dann konservativ). */
@@ -1781,7 +1784,7 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		mutex_unlock(&priv->usb->cmd_lock);
 		if (ret) {
 			netdev_err(ndev,
-				   "op 0x22 (START) fehlgeschlagen: %d\n",
+				   "op 0x25 (START) fehlgeschlagen: %d\n",
 				   ret);
 			return ret;
 		}
@@ -1790,7 +1793,7 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		break;
 	case CAN_MODE_STOP:
 		/* v0.1-Grenze (dokumentiert): Stop wirkt NUR host-seitig.
-		 * op 0x22 kennt kein "zu" - der CAN-Controller bleibt
+		 * op 0x25 kennt kein "zu" - der CAN-Controller bleibt
 		 * on-bus. Flags Bit 1 steuert seit FW v0.3 die Bus-Off-
 		 * Policy, nicht den Stop. */
 		netif_stop_queue(ndev);
@@ -2073,7 +2076,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* CH0 wird vor dem Ident-Dialog als Transportkontext benoetigt.
-	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.8) alloziert. */
+	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.14) alloziert. */
 	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
 	if (!ndev) {
 		ret = -ENOMEM;
@@ -2118,21 +2121,21 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* Prefix-Gate bestand: jetzt Fail-closed auf das Protokoll-Minimum
-	 * FW >= 0.8 pruefen. Einziger zulaessiger Suffix: "-selftest". */
+	 * FW >= 0.14 pruefen. Einziger zulaessiger Suffix: "-selftest". */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.10 benoetigt "
-			"FW >= v0.8 (op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.13 benoetigt "
+			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
 		goto err_usb;
 	}
-	if (fw_major == 0 && fw_minor < 8) {
+	if (fw_major == 0 && fw_minor < 14) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.10 benoetigt FW >= v0.8 "
-			"(op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			"FW v%u.%u zu alt: xlcan 0.13 benoetigt FW >= v0.14 "
+			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
 		goto err_usb;

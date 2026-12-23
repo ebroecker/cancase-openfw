@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.11 (57420 B, md5 246e9f2866343b2ace0056dae50fc15a) + xlcan v0.10
-# Versions-Disziplin: FW-Ident v0.11 (Re-Init-Teardown + Fehlersicherheit,
-# Branch feat/reinit-wedge-fix). Hard-Gate: MD5 246e9f28… + Ident v0.11.
+# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.13
+# Versions-Disziplin: FW-Ident v0.14, Config-Op 0x25; 0x22 ist reserviert
+# und darf niemals als Host-Kommando gesendet werden.
+# Branch feat/config-op-0x25 ab main 0ed7685.
+# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.14.
 # Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
 # /lib/firmware) + Orakel-Stick (seriell, S6 = 500 kbit/s).
 # CH1 wird SEPARAT getestet (spaeter) — dieses Script fasst can1 nicht an.
@@ -19,14 +21,16 @@ set -u
 REPO="${REPO:-$HOME/devel/cancase-openfw}"
 TESTDIR="$REPO/kernel/xlcan/test"
 ORACLE_DEV="${ORACLE_DEV:-/dev/ttyUSB0}"
-# Review-Lauf direkt gegen das gebaute Image; lokale Release-BIN unveraendert.
-FW_BIN="$REPO/firmware/build/firmware.bin"
-FW_MD5="246e9f2866343b2ace0056dae50fc15a"
+# Review-Lauf gegen das versionierte Release-Binary. FW_BIN kann fuer einen
+# alternativen, mit demselben Release-Pfad gebauten Image-Pfad ueberschrieben
+# werden; das root-eigene Altbuild-Verzeichnis firmware/build wird nicht benutzt.
+FW_BIN="${FW_BIN:-$REPO/kernel/xlcan/fw/cancase-openfw.bin}"
+FW_MD5="69adc4b6e3af7ff86dce13528958be0f"
 FW_SIZE=57420
 
 # Root-Anhebung: env-Variable bewusst per 'sudo env' durchreichen
 if [ "$(id -u)" != "0" ]; then
-  exec sudo env REPO="$REPO" ORACLE_DEV="$ORACLE_DEV" "$0" "$@"
+  exec sudo env REPO="$REPO" ORACLE_DEV="$ORACLE_DEV" FW_BIN="$FW_BIN" "$0" "$@"
 fi
 
 # Frisches Run-Verzeichnis (kein Kampf mit alten root-Dateien in /tmp)
@@ -76,7 +80,7 @@ s0_prereq() {
   md5=$(md5sum "$FW_BIN" | cut -d' ' -f1)
   sz=$(stat -c%s "$FW_BIN")
   if [ "$md5" = "$FW_MD5" ] && [ "$sz" = "$FW_SIZE" ]; then
-    pass "FW-Bin: $sz B, md5 $md5 (v0.11-Stand, feat/reinit-wedge-fix)"
+    pass "FW-Bin: $sz B, md5 $md5 (v0.14-Stand, feat/config-op-0x25)"
   else
     fail "FW-Bin stimmt NICHT: $sz B / $md5 (erwartet $FW_SIZE / $FW_MD5)"; return 1
   fi
@@ -88,7 +92,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.10" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.10"; return 1; }
+  [ "$ver" = "0.13" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.13"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -110,7 +114,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.10 geladen (insmod)"
+    pass "xlcan v0.13 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -122,7 +126,7 @@ s0_prereq() {
   # Bind-POLLEN statt fixem sleep: FW-Load kann laenger dauern / Enter zu frueh
   local bound=0 ident_ok=0 i
   for i in $(seq 1 30); do
-    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0.11|FW v0\.11, 2 Kanaele, bin-TX' 2>/dev/null; then
+    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0.14|FW v0\.14, 2 Kanaele, bin-TX' 2>/dev/null; then
       ident_ok=1
     fi
     if [ -e /sys/class/net/can0 ]; then bound=1; fi
@@ -133,9 +137,9 @@ s0_prereq() {
     fail "Kein Bind nach 30 s — Replug wirklich gemacht? (CANcase, NICHT Orakel-Stick)"; return 1
   fi
   if [ "$ident_ok" != "1" ]; then
-    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.11"; return 1
+    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.14"; return 1
   fi
-  pass "Bind: dmesg zeigt Ident v0.11"
+  pass "Bind: dmesg zeigt Ident v0.14"
   if [ ! -e /sys/class/net/can0 ]; then
     fail "can0 existiert nicht trotz Bind-Zeile"; return 1
   fi
@@ -169,7 +173,7 @@ s2_d3() {
   local n; n=$(cdump_n "^  can0" "$RUN/d3.candump")
   [ "$n" = "50" ] && pass "D3: 50/50 Frames empfangen" \
     || { [ "$n" -ge 45 ] 2>/dev/null && warn "D3: nur $n/50 (>=45, Toleranz)" || fail "D3: nur $n/50 Frames"; }
-  # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x22->URB->netdev)
+  # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x25->URB->netdev)
   info "RX-Diagnose: rx_packets=$(ipstat 2) rx_dropped=$(ipstat 4) rx_errors=$(ipstat 3) (Soll: packets=50, dropped=0)"
 }
 
@@ -345,7 +349,7 @@ s8_errframes() {
 
 # ---------------------------------------------------------------- Stufe 9
 s9_loopback() {
-  stage 9 "Loopback (STM+SRR): senden OHNE Bus, Echo exakt 1x"
+  stage 9 "Loopback via Config-Op 0x25 (STM+SRR): Echo exakt 1x"
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback on
   run ip link set can0 up
@@ -439,6 +443,44 @@ s12_ts() {
     || warn "fremde-ch-Warnungen im dmesg ($fc)"
 }
 
+# ---------------------------------------------------------------- Stufe 13
+s13_config_op() {
+  stage 13 "Config-Op 0x25: Monitor + 3x 250000 bit/s mit 0x33-Lebensbeweis"
+  local out rc i
+  run ip link set can0 down
+
+  # LETZTE Stufe: die Probe detacht den Kernel-Treiber. FW-Size und MD5
+  # wurden bereits in Stufe 0 gegen die Release-Pins geprueft.
+  out=$(cd "$TESTDIR" && python3 xlcan_probe.py --monitor 2 2>&1)
+  rc=$?
+  echo "$out" >> "$LOG"
+  echo "$out" | tail -20
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.14"; then
+    pass "Probe-Monitor: Ident v0.14 (FW-Size/MD5 in Stufe 0 gruen)"
+  else
+    fail "Probe-Monitor ROT (rc=$rc, Ident v0.14 fehlt oder Transportfehler)"
+    return 1
+  fi
+
+  # Kein Stromzyklus und kein Replug zwischen diesen drei Durchlaeufen.
+  for i in 1 2 3; do
+    info "0x25-Durchlauf $i/3: bitrate=250000, danach 0x33"
+    out=$(cd "$TESTDIR" && python3 xlcan_probe.py --bitrate 250000 2>&1)
+    rc=$?
+    echo "$out" >> "$LOG"
+    echo "$out" | tail -20
+    if [ "$rc" -eq 0 ] &&
+       echo "$out" | grep -q "op 0x25 bitrate=250000 listen=0: GRUEN" &&
+       echo "$out" | grep -q "op 0x33 nach 0x25: GRUEN"; then
+      pass "0x25 Durchlauf $i: r[16]=0 und 0x33 danach GRUEN"
+    else
+      fail "0x25 Durchlauf $i ROT (rc=$rc; Config- oder 0x33-Nachcheck fehlgeschlagen)"
+      return 1
+    fi
+  done
+  warn "Die Probe hat den Kernel-Treiber detacht — fuer weitere Netdev-Tests: Replug oder rmmod xlcan + insmod"
+}
+
 # ---------------------------------------------------------------- main
 FROM=0
 ONLY=""
@@ -450,15 +492,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts)
+STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.11 + xlcan v0.10${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.13${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"
 
 for i in "${!STAGES[@]}"; do
-  # Stufen-Nummerierung = GEDRUCKTE Nummern (0-12): --only 6 meint
+  # Stufen-Nummerierung = GEDRUCKTE Nummern (0-13): --only 6 meint
   # wirklich Stufe 6 (s6_busoff). Vorher zaehlte das Script 1-basiert
   # (1 = Stufe 0) — off-by-one gegenueber der Ausgabe!
   n=$i

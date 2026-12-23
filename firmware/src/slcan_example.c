@@ -1,4 +1,4 @@
-/* slcan_example.c, Layer 3: binary example app (ops 0x33/21/22/23/46/47/50) over usb_transport.
+/* slcan_example.c, Layer 3: binary example app (ops 0x33/21/25/23/46/47/50) over usb_transport.
  *
  * Der Bootcode-Transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx-Adressen,
  * Framing/Chunking/Drain-Gate) lebt in usb_transport.c/.h — diese Datei
@@ -16,7 +16,7 @@
  *                              (SR/IR/ECC/TEC vorher/nachher/RC), RAM-only
  *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
  *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
- *   op 0x22 config          -> a = bitrate, b = bit0 listen-only,
+ *   op 0x25 config          -> a = bitrate, b = bit0 listen-only,
  *                              bit1 busoff-policy (v0.3: 1 = AUTO
  *                              default, 0 = NOTIFY/host-controlled),
  *                              bit2 loopback, bit3 triple-sampling (v0.5),
@@ -318,7 +318,9 @@ static void slc_poll(void) {
         usb_transport_send(r, 16u + 1u + (uint32_t)n * 20u);
         return;
     }
-    if (op == 0x22u) {                       /* config: a=bitrate, b=flags, ch */
+    /* 0x22 ist reserviert und darf nicht als Host-Kommando verwendet
+     * werden. Die Konfiguration liegt deshalb auf 0x25. */
+    if (op == 0x25u) {                       /* config: a=bitrate, b=flags, ch */
         uint32_t a = (uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8) |
                      ((uint32_t)cmd[10] << 16) | ((uint32_t)cmd[11] << 24);
         uint32_t b = (uint32_t)cmd[12] | ((uint32_t)cmd[13] << 8) |

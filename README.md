@@ -36,7 +36,7 @@ sudo python3 ../python/fwloader.py my_image.bin   # any image
 
 A free CAN firmware based on the SJA1000 (binary bulk backend), built with
 arm-none-eabi-gcc. It implements a binary bulk command protocol
-(ops 0x21/0x22/0x23/0x33/0x46) and runs RAM-resident — details:
+(ops 0x21/0x25/0x23/0x33/0x46) and runs RAM-resident — details:
 `docs/PROTOCOL.md`.
 
 ```bash
@@ -45,7 +45,7 @@ cd firmware && make probe-build   # build/firmware.bin
 
 ### 3. kernel/xlcan — SocketCAN driver
 
-Linux kernel module that uses openfw **v0.8 or newer** and provides `can0`
+Linux kernel module that uses openfw **v0.14 or newer** and provides `can0`
 and `can1` as regular SocketCAN interfaces. It automatically loads the firmware
 from `/lib/firmware/cancase-openfw.bin` when the device is plugged in.
 Manual: `kernel/xlcan/README.md`.

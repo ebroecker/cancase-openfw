@@ -2,7 +2,8 @@
 
 > **Historical design record (xlcan v0.1 / FW v0.2).** The ASCII TX and
 > compatibility gates below describe that original implementation only.
-> Current xlcan v0.9 requires FW >= 0.8 and binary op 0x23; see
+> Current xlcan v0.13 requires FW >= 0.14, binary op 0x23 and configuration
+> op 0x25; op 0x22 is reserved and must not be sent as a host command. See
 > `PROTOCOL.md` and `../README.md` for the current protocol.
 
 Linux SocketCAN netdev driver (`can0`) for the CANcase XL running

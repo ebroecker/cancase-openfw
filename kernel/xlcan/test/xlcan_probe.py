@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW >= 0.8.
+"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW >= 0.14.
 
-PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x22/
+PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x25/
 0x23/0x24/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
 Kernelbeteiligung. Nutzt die ueber 60 Laeufe bewaehrte Transportlogik aus
 ep0_probe.py (0x90-Marker-
@@ -31,6 +31,7 @@ except ImportError:
 VID, PID = 0x1248, 0x1001
 EP_OUT, EP_IN = 0x01, 0x81
 CFG_REQUIRED = 2
+EXPECTED_IDENT = "openfw cancase-openfw v0.14"
 REPLY_CAP = 512
 DRAIN_MAX_READS = 8
 IO_TIMEOUT_MS = 200
@@ -39,6 +40,16 @@ REPLY_BUDGET_S = 2.0
 
 def log(msg):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
+
+
+def reply_ident(reply):
+    """Ident aus einem vollstaendigen 0x33-Reply dekodieren."""
+    if reply is None or len(reply) < 16:
+        return None
+    length = struct.unpack_from("<I", reply, 12)[0]
+    if length > len(reply) - 16:
+        return None
+    return reply[16:16 + length].decode("ascii", "replace")
 
 
 def attach():
@@ -97,7 +108,7 @@ def _drain_in(dev):
 
 def _retryable_op(op):
     """Nur seiteneffektfreie Ops wiederholen: 0x21 verbraucht RX-Records,
-    0x46 liest clear-on-read IR, 0x22/0x23 haben ebenso externe Effekte."""
+    0x46 liest clear-on-read IR, 0x25/0x23 haben ebenso externe Effekte."""
     return op in (0x33, 0x48)
 
 
@@ -341,9 +352,9 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bitrate", type=int, help="op 0x22: Bitrate setzen")
+    ap.add_argument("--bitrate", type=int, help="op 0x25: Bitrate setzen")
     ap.add_argument("--listen-only", action="store_true",
-                    help="op 0x22: Listen-Only-Flag")
+                    help="op 0x25: Listen-Only-Flag")
     ap.add_argument("--clear-counters", action="store_true",
                     help="op 0x24: TEC/REC des Kanals nullen und via 0x46 pruefen")
     ap.add_argument("--channel", type=int, choices=(0, 1), default=0,
@@ -379,24 +390,31 @@ def main():
     if r is None:
         log("URTEIL: ROT — op 0x33 ohne Antwort (Transport tot?)")
         sys.exit(3)
-    ident = r[16:16 + struct.unpack_from("<I", r, 12)[0]].decode(
-        "ascii", "replace")
-    log("Ident: %s" % ident)
-    if "openfw" in ident:
+    ident = reply_ident(r)
+    log("Ident: %s" % (ident or "<ungueltig>"))
+    if ident == EXPECTED_IDENT:
         urteil.append("0x33 GRUEN")
     else:
-        log("URTEIL: ROT — Ident ist nicht openfw")
+        log("URTEIL: ROT — Ident '%s', erwartet exakt '%s'" %
+            (ident, EXPECTED_IDENT))
         sys.exit(3)
 
-    # 0x22 Konfig (optional)
+    # 0x25 Konfig (optional)
     if args.bitrate:
         flags = 1 if args.listen_only else 0
-        r = send_op(dev, 0x22, struct.pack("<IIB", args.bitrate, flags, 0))
+        r = send_op(dev, 0x25, struct.pack("<IIB", args.bitrate, flags, 0))
         ok = r is not None and len(r) >= 17 and r[16] == 0
-        log("op 0x22 bitrate=%d listen=%d: %s" %
+        log("op 0x25 bitrate=%d listen=%d: %s" %
             (args.bitrate, flags, "GRUEN" if ok else "FEHLER"))
-        urteil.append("0x22 %s" % ("GRUEN" if ok else "ROT"))
+        urteil.append("0x25 %s" % ("GRUEN" if ok else "ROT"))
         if not ok:
+            sys.exit(3)
+        alive_ident = reply_ident(send_op(dev, 0x33))
+        alive = alive_ident == EXPECTED_IDENT
+        log("op 0x33 nach 0x25: %s (Ident: %s)" %
+            ("GRUEN" if alive else "FEHLER", alive_ident))
+        urteil.append("0x33 nach 0x25 %s" % ("GRUEN" if alive else "ROT"))
+        if not alive:
             sys.exit(3)
 
     # 0x24 Error-Counter-Reset (optional), danach 0x46-Kontrolle

@@ -1,13 +1,17 @@
 # CH0 RX engine-input investigation (2026-12-22)
 
+> **FW-v0.14-Update:** Configuration now uses op 0x25. Op 0x22 is reserved
+> and must never be sent as a host command. References to op 0x22 below are
+> historical records of the earlier investigation.
+
 ## Result
 
 **PROVEN: the physical CH0 RX path works. The suspected missing engine-input
 link is not present in the valid test setup. No firmware or engine-register
 change is justified by this investigation.**
 
-The separate op-0x22 re-initialization wedge was addressed in FW v0.11;
-its hardware acceptance remains pending and is independent of physical RX
+FW v0.14 moves configuration to op 0x25 and reserves op 0x22. Op 0x25
+hardware acceptance remains pending and is independent of physical RX
 reception.
 
 ## Probe fix

@@ -23,7 +23,7 @@ Rollenauswahl:
 
 Disziplin (Projekt-Akte): EIN Versuch pro Aufruf, fail-closed, kein
 Replug-Gezaehre am laufenden Test, Bitrate NUR via Preflight-S-Kommando
-(kein 0x22 an die FW — das macht die DUT-Seite).
+(kein 0x25 an die FW — das macht die DUT-Seite; 0x22 ist reserviert).
 
 Aufruf:
   sudo python3 xlcan_oracle.py --send 10                # 10 Frames 0x7A1
