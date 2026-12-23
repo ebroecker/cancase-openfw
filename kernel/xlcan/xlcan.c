@@ -1786,11 +1786,18 @@ static int xlcan_ndo_stop(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct sk_buff *skb;
+	int ret;
 
 	netif_stop_queue(ndev);
 	while ((skb = skb_dequeue(&priv->txq)))
 		dev_kfree_skb(skb);
-	close_candev(ndev);		/* can_stop → MODE_STOP (Host-Seite) */
+	/* Kernel 7.0: close_candev() ruft weder can_stop() noch MODE_STOP.
+	 * Der Stop bleibt host-seitig ohne 0x22; diag-Invalidation bleibt
+	 * im STOP-Zweig. Ein Fehler darf den Stop nicht abbrechen. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_STOP);
+	if (ret)
+		netdev_err(ndev, "CAN MODE_STOP fehlgeschlagen: %d\n", ret);
+	close_candev(ndev);
 	return 0;
 }
 
