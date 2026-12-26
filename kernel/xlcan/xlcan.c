@@ -48,7 +48,8 @@
  *
  * v0.4 (M4b): FW >= v0.5 bietet LOOPBACK und 3_SAMPLES über op 0x22
  * Flags Bit 2/3 an. Loopback-Echos kommen dann über den FW-RX-Pfad;
- * der lokale TX-Echo wird unterdrückt. SAM wird über 500 kbit/s abgelehnt.
+ * der treiberseitige TX-Echo wird unterdrückt, der CAN-Core-Local-Loopback
+ * bleibt davon unberührt. SAM wird über 500 kbit/s abgelehnt.
  *
  * v0.5 (M5): FW >= v0.6 bekommt kompakten Binaer-TX ueber op 0x23
  * (16 B Payload). Aeltere FW bleibt auf dem unbeaenderten ASCII-Pfad
@@ -81,8 +82,9 @@
  * v0.15: Nur der Reply-Read des Config-Ops 0x25 wartet 500 ms auf die
  * Antwort nach dem Re-Init; alle anderen Op-Timeouts bleiben unveraendert.
  *
- * v0.16: Option B — kein lokales TX-Echo mehr. Own-TX wird ausschliesslich
- * als FW-RX-Record zugestellt; IFF_ECHO bleibt bewusst deaktiviert.
+ * v0.16: Option B — kein treiberseitiges TX-Echo. Der CAN-Core-Local-Loopback
+ * bleibt SocketCAN-Standard; ein FW-RX-Echo kommt nur bei HW-Loopback ON hinzu
+ * (ON=2x, OFF=1x). IFF_ECHO bleibt bewusst deaktiviert.
  */
 
 #include <linux/module.h>
@@ -1136,8 +1138,9 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_TX_BIN, len);
 	/* Header-Status vor dem Payload auswerten: eine Error-Reply darf
-	 * niemals als parse-OK Submission gelten. Das Echo kommt ausschliesslich
-	 * ueber den normalen FW-RX-Pfad. */
+	 * niemals als parse-OK Submission gelten. Ein etwaiges FW-Echo kommt
+	 * ueber den normalen FW-RX-Pfad; der Kernel-Local-Loopback ist davon
+	 * unabhaengig. */
 	if (reply[2] != 0)
 		return -EIO;
 	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x23):
@@ -1667,10 +1670,12 @@ static int xlcan_worker(void *data)
 					ndev->stats.tx_bytes += cf->can_dlc;
 					priv->next_tx = jiffies +
 						msecs_to_jiffies(XLCAN_TX_PACING_MS);
-					/* FW liefert own-TX immer via RX (SJA-Selbstempfang,
-					 * bewiesen 2026-12-26, candump 2x im Normalmodus).
-					 * Treiber macht KEIN lokales Echo; FW-RX ist die
-					 * einzige Echoquelle (Option B). */
+					/* Treiber macht KEIN lokales Echo. Eigenes TX erscheint im eigenen Socket
+					 * ueber den CAN-Core-Local-Loopback (SocketCAN-Standard, immer aktiv).
+					 * Zusaetzlich liefert die FW bei aktivem HW-Loopback (0x25 Bit 2) das
+					 * Frame als RX-Record zurueck — candump zeigt dann 2x. Korrektes
+					 * SocketCAN-Verhalten (Kernel-Echo + HW-Echo), bewiesen 2026-12-26:
+					 * Probe ON=1x, Probe OFF=0x, Treiber ON=2x, Treiber OFF=1x. */
 					dev_kfree_skb(skb);
 					tx++;
 					tx_gap = xlcan_tx_gap_ms(priv);
@@ -2276,8 +2281,9 @@ static int xlcan_probe(struct usb_interface *intf,
 			dev_err(&intf->dev, "register_candev ch%u: %d\n", i, ret);
 			goto err_usb;
 		}
-		/* Option B: der Stack soll kein lokales Echo erwarten. Own-TX
-		 * kommt ausschliesslich als FW-RX-Record zurueck. */
+		/* Option B: kein treiberseitiges Echo-SKB. Der CAN-Core-Local-
+		 * Loopback bleibt Standard; ein FW-RX-Echo kommt nur bei HW-
+		 * Loopback ON zusaetzlich hinzu. */
 		ndev->flags &= ~IFF_ECHO;
 		registered++;
 		netdev_info(ndev, "CANcase XL netdev ch%u (FW-Ident: %s)\n",

@@ -4,8 +4,9 @@
 > compatibility gates below describe that original implementation only.
 > Current xlcan v0.16 requires FW >= 0.14, binary op 0x23 and configuration
 > op 0x25; op 0x22 is reserved and must not be sent as a host command.
-> Option B: own-TX echo comes only from the firmware RX path; the driver
-> generates no local TX echo. See `PROTOCOL.md` and `../README.md`.
+> Option B: the driver generates no local TX echo. The SocketCAN core local
+> loopback remains always active; firmware hardware loopback adds an RX echo
+> only when enabled (ON=2x, OFF=1x). See `PROTOCOL.md` and `../README.md`.
 
 Linux SocketCAN netdev driver (`can0`) for the CANcase XL running
 **openfw**. Modeled after candle/gs_usb in structure (netdev via
@@ -138,6 +139,11 @@ reports errors via dev_err_ratelimited instead of writing blindly on.
 
 ## 7. OPEN
 
+- RESOLVED 2026-12-26 (phases 1/3, V1/V2): **Loopback-ON-2x** is correct
+  SocketCAN behavior: always-active kernel local loopback plus the additional
+  firmware hardware-loopback RX record when enabled. Evidence: probe ON=1x,
+  probe OFF=0x, driver ON=2x, driver OFF=1x. No firmware or driver behavior
+  fix is required; acceptance stage 9 expects ON=2x and OFF=1x.
 - ~~target kernel version~~ RESOLVED (2026-12-22): Ubuntu 7.0.0-48-generic
   (kernel 7.0). Three API adjustments in v0.1d: `.ndo_change_mtu`/
   `can_change_mtu` dropped (the kernel checks MTU via min/max_mtu),
