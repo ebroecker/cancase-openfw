@@ -18,7 +18,7 @@ typedef struct {
 } usb_backend_t;
 
 /* Beispiel-Backend (slcan) und seine Diagnose-Setter leben in
- * slcan_example.h; die GS-USB-Variante ist Roadmap. */
+ * op_dispatch.h; die GS-USB-Variante ist Roadmap. */
 
 
 #endif /* CANCASE_USB_BACKEND_H */

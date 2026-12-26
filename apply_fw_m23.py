@@ -37,7 +37,7 @@ def main() -> int:
     for p in ("firmware/include/cancase/candriver.h",
               "firmware/src/candriver.c",
               "firmware/src/main.c",
-              "firmware/src/slcan_example.c"):
+              "firmware/src/op_dispatch.c"):
         try:
             with open(p, encoding="utf-8") as f:
                 changed[p] = f.read()
@@ -77,55 +77,55 @@ def main() -> int:
         '"openfw cancase-openfw v0.3"',
         changed)
 
-    # --- slcan_example.c: 0x22 policy + 0x46 counters ------------------------
-    sub("firmware/src/slcan_example.c",
+    # --- op_dispatch.c: 0x22 policy + 0x46 counters ------------------------
+    sub("firmware/src/op_dispatch.c",
         "   op 0x22 config          -> a = bitrate, b = bit0 listen-only,",
         "   op 0x22 config          -> a = bitrate, b = bit0 listen-only,\n"
         " *                              bit1 busoff-policy (v0.3: 1 = AUTO\n"
         " *                              default, 0 = NOTIFY/host-controlled);",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         " *                              bit1 open; runs the full proven re-init",
         " *                              runs the full proven re-init",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "/* config: a=bitrate, b=flags */",
         "/* config: a=bitrate, b=flags (bit1 = busoff-policy) */",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "cfg.use_raw_btr = false; cfg.btr0 = cfg.btr1 = 0;",
         "cfg.use_raw_btr = false; cfg.btr0 = cfg.btr1 = 0;\n"
         "        /* v0.3 M2: b bit1 = busoff-policy. 1 = AUTO (FW-Default,\n"
         "         * abwaertskompatibel), 0 = NOTIFY (Host entscheidet per\n"
         "         * restart_ms / restart; Kernel-Treiber fordert 0 an). */",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "r[16] = (can_init_channel(CAN_CH0, &cfg) == 0) ? 0u : 1u;",
         "r[16] = (can_init_channel(CAN_CH0, &cfg) == 0) ? 0u : 1u;\n"
         "        can_busoff_set_policy(CAN_CH0,\n"
         "                              (b & 2u) ? CAN_BUSOFF_AUTO\n"
         "                                       : CAN_BUSOFF_NOTIFY);",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "Layout, 26 B payload:",
         "Layout, 28 B payload:",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "         *  [25] selftest build flag (0/1) — for manifest-free identification",
         "         *  [25] selftest build flag (0/1)\n"
         "         *  [26] SJA TXERR  [27] SJA RXERR (v0.3, berr-counter for the host)",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "uint8_t r7[16 + 26];",
         "uint8_t r7[16 + 28];   /* v0.3: +2 B TXERR/RXERR */",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "usb_transport_reply_hdr(r7, op, 0u, 26u);",
         "r7[42] = (uint8_t)s.txerr;   /* v0.3 M3: SJA1000 */\n"
         "            r7[43] = (uint8_t)s.rxerr;\n"
         "            usb_transport_reply_hdr(r7, op, 0u, 28u);",
         changed)
-    sub("firmware/src/slcan_example.c",
+    sub("firmware/src/op_dispatch.c",
         "usb_transport_send(r7, 16u + 26u);",
         "usb_transport_send(r7, 16u + 28u);",
         changed)

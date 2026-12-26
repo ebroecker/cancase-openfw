@@ -7,7 +7,7 @@
  *   reply hdr  = 16 B {u16 0x90, u16 status, u32 op, u32 addr, u32 len}
  *
  * Diese Schicht kennt KEINE CAN-Register und KEINE slcan-Kommandos.
- * Sie stellt dem Op-Handler (z. B. slcan_example.c) zur Verfuegung:
+ * Sie stellt dem Op-Handler (z. B. op_dispatch.c) zur Verfuegung:
  *   usb_transport_poll()      Service-Ruf je Main-Loop-Iteration:
  *                             entlaedt ausstehende Reply-Chunks und
  *                             holt ein pending Host-Kommando in den
@@ -60,7 +60,7 @@ void usb_transport_send(const uint8_t *data, uint32_t len);
 void usb_transport_reply_hdr(uint8_t *r, uint32_t op, uint32_t addr,
                              uint32_t len);
 
-/* RAM-only Diagnose (op 0x47, Feldbedeutungen siehe slcan_example.c):
+/* RAM-only Diagnose (op 0x47, Feldbedeutungen siehe op_dispatch.c):
  * out[0..3] ctx, [4..7] @ctx+0x000, [8..11] @ctx+0x004,
  * [12..15] @ctx+0x724, [16..19] @ctx+0x728, [20..23] @ctx+0x72c. */
 void usb_transport_diag_ctx(uint8_t out[24]);

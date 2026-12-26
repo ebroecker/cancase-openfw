@@ -28,11 +28,11 @@ LDFLAGS := -nostdlib -nostartfiles -T $(LDSCRIPT) \
            -Wl,--gc-sections -Wl,-Map,$(BUILD)/firmware.map
 
 SRCS := src/startup.S src/board_hal.c src/candriver.c src/usb_transport.c \
-        src/main.c src/slcan_example.c src/diag_legacy.c
+        src/main.c src/op_dispatch.c src/diag_legacy.c
 
 # G0'-EP0-Liveprobe (siehe doc/ bzw. G0P_ANLEITUNG.md): "make EP0_PROBE=1"
 # baut src/ep0_probe.c MIT und setzt -DCANCASE_EP0_PROBE (Op 0x53 + Eventwort-
-# Sampling in slcan_example.c). OHNE EP0_PROBE=1 bleibt der Build bit-identisch
+# Sampling in op_dispatch.c). OHNE EP0_PROBE=1 bleibt der Build bit-identisch
 # (Hash-Gate 2c337962...): keine neuen Dateien, keine neuen Flags.
 ifeq ($(EP0_PROBE),1)
 SRCS += src/ep0_probe.c
@@ -70,7 +70,7 @@ test:
 	    -o $(BUILD)/test_candriver
 	$(BUILD)/test_candriver
 	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
-	    src/candriver.c src/usb_transport.c src/slcan_example.c \
+	    src/candriver.c src/usb_transport.c src/op_dispatch.c \
     src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
 	    test/test_slcan.c \
 	    -o $(BUILD)/test_slcan
@@ -91,7 +91,7 @@ clean:
 	rm -rf $(BUILD)
 
 # G0'-Probe-Build in EINEM Schritt: clean erzwingt Neuuebersetzung ALLER
-# Objekte mit dem Define (Stale-Object-Falle: slcan_example.o aus einem
+# Objekte mit dem Define (Stale-Object-Falle: op_dispatch.o aus einem
 # Default-Build enthaelt Op 0x53 nicht; --gc-sections entfernt dann die
 # ganze Probe). noselftest = bewiesene E2E-Variante (Hash-Gate-Basis).
 .PHONY: probe-build

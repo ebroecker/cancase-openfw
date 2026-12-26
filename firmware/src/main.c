@@ -4,7 +4,7 @@
  */
 #include "cancase/board_hal.h"
 #include "cancase/candriver.h"
-#include "cancase/slcan_example.h"
+#include "cancase/op_dispatch.h"
 
 /* Identity string: fwloader.py greift dieses Literal im Image ab, um
  * "unsere" FW zu erkennen (alive_reload / native reload). Spaeter soll

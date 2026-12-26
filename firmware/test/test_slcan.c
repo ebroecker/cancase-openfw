@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "cancase/candriver.h"
-#include "cancase/slcan_example.h"
+#include "cancase/op_dispatch.h"
 #include "cancase/usb_transport.h"
 
 

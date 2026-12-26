@@ -2,7 +2,7 @@
 /*
  * xlcan.c - SocketCAN netdev-Treiber fuer den CANcase XL unter openfw.
  *
- * PROTOKOLLBASIS (bewiesen; Quellen: v0.2-Firmware slcan_example.c +
+ * PROTOKOLLBASIS (bewiesen; Quellen: v0.2-Firmware op_dispatch.c +
  * usb_transport.c, Bridge cancase_slcan.py/cancase_usb.py, E2E-GRUEN):
  * Die Firmware spricht ein binäres Command/Reply-Protokoll ueber Bulk
  * (EP 0x01 OUT / 0x81 IN), NICHT ueber EP0-OUT-Data-Stages (GS-USB-
@@ -145,7 +145,7 @@ MODULE_VERSION("0.16");
  * 20 ms Leer-Poll-Timeout, Worst-Case-Backlog ~6 Frames < 16 Slots. */
 #define XLCAN_IDLE_WAKE_CAP_MS	10
 
-/* Firmware-ops (slcan_example.c) */
+/* Firmware-ops (op_dispatch.c) */
 #define XLCAN_OP_IDENT			0x33
 #define XLCAN_OP_RX_POLL		0x21
 #define XLCAN_OP_CONFIG			0x25
@@ -165,7 +165,7 @@ MODULE_VERSION("0.16");
 #define XLCAN_DIAG_ARB_LOST_COUNT	34
 #define XLCAN_DIAG_OVERRUN_COUNT	38
 
-/* op 0x46-Nutzdaten-Layout (slcan_example.c, buchstabil) */
+/* op 0x46-Nutzdaten-Layout (op_dispatch.c, buchstabil) */
 #define XLCAN_DIAG_ERR			3	/* CAN_ERR_ACTIVE/PASSIVE/BUSOFF */
 #define XLCAN_DIAG_TXCNT		4
 #define XLCAN_DIAG_RXCNT		8
@@ -1098,7 +1098,7 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_CONFIG, len);
 	/* Header-Status (0x03 = reject) und Init-Ergebnis im Payload-
-	 * Byte pruefen (slcan_example.c op 0x25: r[16] = init rc,
+	 * Byte pruefen (op_dispatch.c op 0x25: r[16] = init rc,
 	 * 0 = ok, 1 = can_init_channel fehlgeschlagen). */
 	if (reply[2] != 0)
 		return -EIO;
@@ -1143,7 +1143,7 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 	 * unabhaengig. */
 	if (reply[2] != 0)
 		return -EIO;
-	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x23):
+	/* FW-Status steht im PAYLOAD (reply[16], op_dispatch.c op 0x23):
 	 * 0 = geparst (CAN-Senden erfolgt NACH der Reply, deferred, Ergebnis
 	 * nur in 0x46 last_tx_rc), 2 = reject. */
 	ret = reply[XLCAN_REPLY_HDR];

@@ -1,7 +1,7 @@
 # xlcan — wire protocol of the openfw firmware v0.17
 
 This document describes the wire protocol implemented by the openfw
-v0.17 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
+v0.17 sources (`op_dispatch.c`, `usb_transport.c`, `main.c`). xlcan v0.16
 requires firmware >= 0.14. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
