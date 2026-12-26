@@ -69,14 +69,15 @@ test:
 	    src/candriver.c test/hal_stubs.c test/test_candriver.c \
 	    -o $(BUILD)/test_candriver
 	$(BUILD)/test_candriver
-	gcc -std=c11 -Wall -Wextra -Iinclude -DHOST_TESTS \
+	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
 	    src/candriver.c src/usb_transport.c src/slcan_example.c \
-    src/diag_legacy.c test/hal_stubs.c \
+    src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
 	    test/test_slcan.c \
 	    -o $(BUILD)/test_slcan
 	$(BUILD)/test_slcan
-	gcc -std=c11 -Wall -Wextra -Iinclude -DHOST_TESTS \
-	    src/usb_transport.c test/test_usb_transport.c \
+	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
+	    src/usb_transport.c test/usb_transport_host.c \
+	    test/test_usb_transport.c \
 	    -o $(BUILD)/test_usb_transport
 	$(BUILD)/test_usb_transport
 

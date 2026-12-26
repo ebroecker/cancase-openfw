@@ -23,8 +23,9 @@
  *                             (Layout bestimmt der Aufrufer).
  *   usb_transport_rxq_drain() Ring entleeren (Reihenfolge FIFO).
  *
- * KEIN Verhaltensfix in dieser Schicht: Chunking, Drain-Gate-Pause und
- * Kapazitaet sind 1:1 aus usb_backend_slcan.c uebernommen (Stand 0177e0dc).
+ * Chunking, Drain-Gate-Pause und Kapazitaet bleiben unveraendert. Seit
+ * v0.15 wird ein aktiver Reply bounded entleert, bevor ein neues Kommando
+ * abgerufen wird.
  */
 #ifndef CANCASE_USB_TRANSPORT_H
 #define CANCASE_USB_TRANSPORT_H
@@ -33,13 +34,14 @@
 
 #define USB_TRANSPORT_CMD_MAX   64u    /* Bootcode-Kommandopuffer */
 #define USB_TRANSPORT_REPLY_MAX 512u   /* ctx-Kapazitaet 0x724-0x524 */
+#define USB_TRANSPORT_DRAIN_MAX 7u     /* max. 416-B-Reply = 7 Chunks */
 #define USB_TRANSPORT_HDR       16u
 #define USB_TRANSPORT_RXQ_N     16u    /* RX-Records (Ring, ueberschreibt
                                         aeltesten bei Vollstand) */
 #define USB_TRANSPORT_RXQ_REC   20u    /* Bytes je Record (Layout: Aufrufer) */
 
-/* Service-Ruf: Reply-Chunks entleeren (Bootcode 0x14d30 1:1) und ggf.
- * ein Host-Kommando holen. Rueckgabe: Laenge des Kommandos, 0 = keins. */
+/* Service-Ruf: aktiven Reply bounded entleeren und erst danach ggf. ein
+ * Host-Kommando holen. Rueckgabe: Laenge des Kommandos, 0 = keins. */
 int  usb_transport_poll(void);
 
 /* Gepolltes Kommando nach buf kopieren (cap >= Laenge von poll()).

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.16
-# Versions-Disziplin: FW-Ident v0.14, Config-Op 0x25; 0x22 ist reserviert
+# Stack: FW v0.15 (57596 B, md5 92adfae8bccf8fa5c81cb096128f7121) + xlcan v0.16
+# Versions-Disziplin: FW-Ident v0.15, Config-Op 0x25; 0x22 ist reserviert
 # und darf niemals als Host-Kommando gesendet werden.
 # Branch feat/config-op-0x25 ab main 0ed7685.
-# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.14.
+# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.15.
 # Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
 # /lib/firmware) + Orakel-Stick (seriell, S6 = 500 kbit/s).
 # CH1 wird SEPARAT getestet (spaeter) — dieses Script fasst can1 nicht an.
@@ -25,8 +25,8 @@ ORACLE_DEV="${ORACLE_DEV:-/dev/ttyUSB0}"
 # alternativen, mit demselben Release-Pfad gebauten Image-Pfad ueberschrieben
 # werden; das root-eigene Altbuild-Verzeichnis firmware/build wird nicht benutzt.
 FW_BIN="${FW_BIN:-$REPO/kernel/xlcan/fw/cancase-openfw.bin}"
-FW_MD5="69adc4b6e3af7ff86dce13528958be0f"
-FW_SIZE=57420
+FW_MD5="92adfae8bccf8fa5c81cb096128f7121"
+FW_SIZE=57596
 
 # Root-Anhebung: env-Variable bewusst per 'sudo env' durchreichen
 if [ "$(id -u)" != "0" ]; then
@@ -93,7 +93,7 @@ s0_prereq() {
   md5=$(md5sum "$FW_BIN" | cut -d' ' -f1)
   sz=$(stat -c%s "$FW_BIN")
   if [ "$md5" = "$FW_MD5" ] && [ "$sz" = "$FW_SIZE" ]; then
-    pass "FW-Bin: $sz B, md5 $md5 (v0.14-Stand, feat/config-op-0x25)"
+    pass "FW-Bin: $sz B, md5 $md5 (v0.15-Stand, feat/config-op-0x25)"
   else
     fail "FW-Bin stimmt NICHT: $sz B / $md5 (erwartet $FW_SIZE / $FW_MD5)"; return 1
   fi
@@ -139,7 +139,7 @@ s0_prereq() {
   # Bind-POLLEN statt fixem sleep: FW-Load kann laenger dauern / Enter zu frueh
   local bound=0 ident_ok=0 i
   for i in $(seq 1 30); do
-    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0.14|FW v0\.14, 2 Kanaele, bin-TX' 2>/dev/null; then
+    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0.15|FW v0\.15, 2 Kanaele, bin-TX' 2>/dev/null; then
       ident_ok=1
     fi
     if [ -e /sys/class/net/can0 ]; then bound=1; fi
@@ -150,9 +150,9 @@ s0_prereq() {
     fail "Kein Bind nach 30 s — Replug wirklich gemacht? (CANcase, NICHT Orakel-Stick)"; return 1
   fi
   if [ "$ident_ok" != "1" ]; then
-    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.14"; return 1
+    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.15"; return 1
   fi
-  pass "Bind: dmesg zeigt Ident v0.14"
+  pass "Bind: dmesg zeigt Ident v0.15"
   if [ ! -e /sys/class/net/can0 ]; then
     fail "can0 existiert nicht trotz Bind-Zeile"; return 1
   fi
@@ -474,10 +474,10 @@ s13_config_op() {
   rc=$?
   echo "$out" >> "$LOG"
   echo "$out" | tail -20
-  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.14"; then
-    pass "Probe-Monitor: Ident v0.14 (FW-Size/MD5 in Stufe 0 gruen)"
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.15"; then
+    pass "Probe-Monitor: Ident v0.15 (FW-Size/MD5 in Stufe 0 gruen)"
   else
-    fail "Probe-Monitor ROT (rc=$rc, Ident v0.14 fehlt oder Transportfehler)"
+    fail "Probe-Monitor ROT (rc=$rc, Ident v0.15 fehlt oder Transportfehler)"
     return 1
   fi
 
@@ -513,7 +513,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.16${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.15 + xlcan v0.16${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"

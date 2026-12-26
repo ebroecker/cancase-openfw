@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 57420 B |
-| md5 | `69adc4b6e3af7ff86dce13528958be0f` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.14` |
-| ELF | text 57336 / data 84 / bss 844 |
+| Size | 57596 B |
+| md5 | `92adfae8bccf8fa5c81cb096128f7121` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.15` |
+| ELF | text 57512 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -47,6 +47,12 @@ then `can_send_frame()` runs and reports its real result through op 0x46.
 All other ops and the backend file names remain unchanged.
 
 ## History
+
+Firmware v0.15 drains an active multi-chunk reply with a bounded service
+loop before fetching another command. This prevents silent reply drops and
+the resulting host timeout/retry cascade. The drain-gate timing is unchanged
+and also follows the final chunk of a multi-chunk reply. Transport addresses,
+CAN engine and op handlers are unchanged.
 
 Firmware v0.14 moves configuration from op 0x22 to op 0x25. Op 0x22 is
 reserved and must never be sent as a host command.

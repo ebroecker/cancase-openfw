@@ -31,7 +31,7 @@
 2. **firmware/ (openfw)** — free standard application: superloop,
    binary bulk command protocol, SJA1000 CAN driver, automatic
    bus-off recovery. RAM-resident; identifies itself via op 0x33 as
-   `openfw cancase-openfw v0.14`.
+   `openfw cancase-openfw v0.15`.
 
 3. **kernel/xlcan** — SocketCAN netdevs on top of openfw v0.14 or newer:
    bind gates on the firmware identity prefix and version, automatic load

@@ -1,11 +1,20 @@
 /* usb_transport.c, Layer 1: bootcode USB transport (device side).
  *
- * 1:1 aus usb_backend_slcan.c (Stand 0177e0dc) uebernommen — KEIN
- * Verhaltensfix. Alle Adressen, Kapazitaeten, der Chunk-Drain und die
- * Drain-Gate-Pause sind unveraendert (Rohdaten: phase-D/transport/strict/).
+ * Chunking, Kapazitaeten, Transport-Adressen und Drain-Gate-Pause bleiben
+ * unveraendert. v0.15 ergaenzt nur einen bounded Reply-Drain vor dem
+ * naechsten Kommandoabruf.
  */
 #include "cancase/usb_transport.h"
 
+#ifdef HOST_TESTS
+#include "usb_transport_host.h"
+#define BC_RECV     host_usb_recv
+#define BC_DISPATCH host_usb_dispatch
+#define BC_SEND     host_usb_send
+static uintptr_t ctx_ptr(void) {
+    return (uintptr_t)host_usb_ctx;
+}
+#else
 /* ---- bootcode transport primitives (proven addresses) ------------------- */
 #define BC_RECV     ((int (*)(uint32_t *))0x0101491Cu)
 #define BC_DISPATCH ((void (*)(void *))0x010101E0u)
@@ -13,12 +22,13 @@
 #define DEV_SLOT    0x0000A380u
 #define CTX_OFF     0x48u
 
-static uint32_t ctx_ptr(void) {
-    return *(volatile uint32_t *)DEV_SLOT + CTX_OFF;
+static uintptr_t ctx_ptr(void) {
+    return (uintptr_t)*(volatile uint32_t *)DEV_SLOT + CTX_OFF;
 }
+#endif
 
 void usb_transport_send(const uint8_t *data, const uint32_t len) {
-    uint32_t c = ctx_ptr();
+    uintptr_t c = ctx_ptr();
     volatile uint32_t *off_p = (volatile uint32_t *)(uintptr_t)(c + 0x724);
     volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
@@ -46,22 +56,28 @@ void usb_transport_send(const uint8_t *data, const uint32_t len) {
     BC_SEND();                           /* erster Chunk geht sofort raus */
 }
 
-/* bootcode 0x14d30 1:1: Service-Routine zum Entleeren der Reply-Chunks.
- * Wird von usb_transport_poll() am Anfang aufgerufen (vor BC_RECV). */
+/* Unveraendertes Drain-Gate: ~0,3 ms zwischen Chunk-Pushs und nach dem
+ * letzten Chunk eines mehretchunkigen Replies. */
+static void usb_drain_gate(void) {
+#ifdef HOST_TESTS
+    host_usb_drain_gate();
+#else
+    volatile uint32_t n = 2000u;
+    while (n--) { }
+#endif
+}
+
+/* Service-Routine zum Entleeren der Reply-Chunks. Wird von
+ * usb_transport_poll() vor jedem Kommandoabruf aufgerufen. */
 static void usb_send_service(void) {
-    uint32_t c = ctx_ptr();
+    uintptr_t c = ctx_ptr();
     volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
     if (*act_p != 1u) return;
     if (*pen_p != 0u) {
-        /* Drain-Gate (live belegt, regression_0x50.log Lauf 3): pushen wir
-         * Chunks schneller, als die FPGA-FIFO entleert, kommt der USB-Stream
-         * um die Stale-Reste des Vorgaenger-Transfers VERSCHOBEN an
-         * (Prefix-Garbage 81 81/aa aa/76 76, Reply-Ende 2 B hinten nach).
-         * 64 B = 43 us @ USB fullspeed; konservative ~0.3 ms Pause zwischen
-         * den Pushs (Bootcode-Main-Loop-Takt war aehnlich langsam). */
-        volatile uint32_t n = 2000u;
-        while (n--) { }
+        /* Pushen wir Chunks schneller, als die FPGA-FIFO entleert, kommt
+         * der USB-Stream verschoben mit Prefix-Garbage an. */
+        usb_drain_gate();
         BC_SEND();                       /* naechster Chunk */
     } else {
         *act_p = 0u;                     /* Reply vollstaendig zugestellt */
@@ -118,10 +134,32 @@ static int     s_cmd_len;
 
 int usb_transport_poll(void) {
     uint32_t plen = 0;
-    usb_send_service();                  /* bootcode 0x14d30 1:1: pending
-                                        Reply-Chunks entleeren VOR dem
-                                        naechsten Kommando */
+    uintptr_t c = ctx_ptr();
+    volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
+    volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
+
     s_cmd_len = 0;
+    /* v0.15: Niemals ein neues Kommando abrufen, solange eine Antwort
+     * noch aktiv ist. Sonst kann usb_transport_send() diese Antwort still
+     * verwerfen; der Host laeuft dann in Timeout/Retry und verstaerkt den
+     * Reply-Stau. Maximal sieben Service-Durchlaeufe decken einen
+     * 416-B-Reply (7 Chunks) ab. Bei etwa 0,3 ms Drain-Gate je Chunk sind
+     * das rund 2-3 ms zusaetzliche Worst-Case-Latenz. Bleibt die Antwort
+     * danach aktiv, wird erst im naechsten Poll weiter entleert; es gibt
+     * keinen unbegrenzten Wait und keinen Kommandoabruf. */
+    for (unsigned i = 0; i < USB_TRANSPORT_DRAIN_MAX && *act_p != 0u; i++) {
+        usb_send_service();
+        /* Der bisherige Main-Loop-Takt liess nach dem letzten Chunk noch
+         * Zeit, bevor active geloescht und das naechste Kommando geholt
+         * wurde. Der bounded Loop darf diese Pause nicht auslassen, sonst
+         * kann der folgende Reply den finalen Chunk im FIFO ueberholen.
+         * Ein Einzelchunk-Reply kommt hier mit pen==0 herein: service
+         * loescht active sofort, es gibt dort keine zusaetzliche Latenz. */
+        if (*act_p == 1u && *pen_p == 0u)
+            usb_drain_gate();
+    }
+    if (*act_p != 0u)
+        return 0;
     if (BC_RECV(&plen) != 0 || plen == 0)
         return 0;
     if (plen > USB_TRANSPORT_CMD_MAX) plen = USB_TRANSPORT_CMD_MAX;
@@ -141,7 +179,7 @@ const uint8_t *usb_transport_cmd(void) {
 }
 
 void usb_transport_diag_ctx(uint8_t out[24]) {
-    uint32_t c = ctx_ptr();
+    uintptr_t c = ctx_ptr();
     uint32_t f000 = *(volatile uint32_t *)(uintptr_t)(c + 0x00);
     uint32_t f004 = *(volatile uint32_t *)(uintptr_t)(c + 0x04);
     uint32_t f724 = *(volatile uint32_t *)(uintptr_t)(c + 0x724);

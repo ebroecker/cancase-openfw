@@ -4,13 +4,13 @@ Linux kernel module: turns a CANcase XL running the openfw firmware
 into regular SocketCAN interfaces (`can0` and `can1`). `candump`, `cansend`,
 `ip -details link show` — all standard tooling.
 
-**Basis:** firmware v0.14 (openfw) with xlcan v0.16; the driver speaks
+**Basis:** firmware v0.15 (openfw) with xlcan v0.16; the driver speaks
 the proven bulk command protocol (see docs/PROTOCOL.md) and requires
 firmware >= 0.14. Not a gs_usb fork: EP0-OUT data stages
 are proven impossible in the running mode of the USB engine (m53-m58)
 — see docs/CONCEPT.md.
 
-**Config op:** FW v0.14 and xlcan v0.16 use op 0x25. Op 0x22 is reserved
+**Config op:** FW v0.15 and xlcan v0.16 use op 0x25. Op 0x22 is reserved
 and must never be sent as a host command.
 
 ## Prerequisites
@@ -55,7 +55,7 @@ bitrate), `--interval` (send spacing), `--listen SECONDS`,
 
 ## Firmware loading (automatic since v0.1n)
 
-Firmware v0.14 runs RAM-resident: every replug discards it —
+Firmware v0.15 runs RAM-resident: every replug discards it —
 afterwards the **boot code** runs (USB config 1). Since v0.1n the
 driver reloads it by itself: the probe detects config 1, fetches the
 image via `request_firmware()` from `/lib/firmware/cancase-openfw.bin`,
@@ -68,8 +68,8 @@ One-time setup:
 
 ```
 sudo cp fw/cancase-openfw.bin /lib/firmware/
-#   (image: openfw cancase-openfw v0.14, 57420 B,
-#    md5 69adc4b6e3af7ff86dce13528958be0f)
+#   (image: openfw cancase-openfw v0.15, 57596 B,
+#    md5 92adfae8bccf8fa5c81cb096128f7121)
 ```
 
 What a replug looks like (fully automatic, watch only):
@@ -79,9 +79,9 @@ sudo dmesg -w
 #  xlcan 1-2:1.0: Boot code in config 1: switch to config 2
 #              requested, firmware load follows
 #  xlcan 1-2:2.0: Boot code in config 2: loading openfw
-#  xlcan 1-2:2.0: openfw (57420 B) loaded to RAM and started -
+#  xlcan 1-2:2.0: openfw (57596 B) loaded to RAM and started -
 #              identity bind follows
-#  xlcan 1-2:2.0: FW v0.14, 2 Kanaele, bin-TX
+#  xlcan 1-2:2.0: FW v0.15, 2 Kanaele, bin-TX
 #  xlcan 1-2:2.0 can0: CANcase XL netdev ch0 (FW ident: openfw ...)
 #  xlcan 1-2:2.0 can1: CANcase XL netdev ch1 (FW ident: openfw ...)
 sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
@@ -173,7 +173,7 @@ cd test
 sudo python3 xlcan_probe.py            # identity + diagnostics
 sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
 ```
-Green = identity is exactly `openfw cancase-openfw v0.14`, ops 0x25/0x23/0x21 answer
+Green = identity is exactly `openfw cancase-openfw v0.15`, ops 0x25/0x23/0x21 answer
 cleanly. Only load the driver once D0 is green. (Before D0, if
 needed: `sudo rmmod xlcan`.)
 
@@ -235,13 +235,13 @@ bitrate 250000 && sudo ip link set can0 up`.
 Listen-only: `sudo ip link set can0 down && sudo ip link set can0
 type can bitrate 500000 listen-only on && sudo ip link set can0 up`.
 
-### Dual CAN channels (firmware v0.14 and xlcan v0.16)
+### Dual CAN channels (firmware v0.15 and xlcan v0.16)
 
 One USB interface provides two independent SocketCAN netdevs, normally
 `can0` and `can1`. xlcan v0.16 requires firmware v0.14 or newer; older
 firmware is rejected at bind time instead of silently losing features.
-The bind log reports `FW v0.14, 2 Kanaele, bin-TX` (with the detected
-version).
+The bind log reports `FW v0.15, 2 Kanaele, bin-TX` with the current image
+(the detected version is printed).
 
 ```bash
 sudo ip link set can0 type can bitrate 500000
@@ -279,6 +279,13 @@ using heap buffers owned by the driver. This reduces per-poll URB
 allocation overhead without changing the 20 ms RX timeout, adaptive
 drains, or the 10 ms idle-wake cap. All other operations, including op
 0x46 diagnostics, remain synchronous `usb_bulk_msg` transfers.
+
+Firmware v0.15 drains an active reply with at most seven service passes
+before fetching another command. If the reply is still active, command
+fetch is deferred to the next poll instead of dropping the new reply. The
+0.3 ms drain-gate timing is unchanged and also follows the final chunk of
+a multi-chunk reply, preventing the next command from overtaking it; a
+maximum-size 416-byte reply can add roughly 2–3 ms worst-case latency.
 
 This is **not firmware push**: the engine exposes only bulk endpoints
 0x01/0x81, and every 0x21 exchange remains command followed by reply.
@@ -343,7 +350,7 @@ remain visible in the loss/drop counters; TX completion via op 0x23 is
 independent of echo delivery. Triple-sampling uses BTR1.SAM and is
 rejected with `-EOPNOTSUPP` above 500 kbit/s.
 
-### Bus-off recovery and error counters (xlcan v0.16 / firmware v0.14)
+### Bus-off recovery and error counters (xlcan v0.16 / firmware v0.15)
 
 xlcan v0.16 requests the firmware **NOTIFY** policy through op 0x25
 flags bit 1 = 0. A bus-off delta therefore puts the corresponding netdev
@@ -366,8 +373,10 @@ bytes `[26]`/`[27]`, exposed as `berr-counter` by
 96 (warning) and 127 (passive).
 
 **Compatibility:** xlcan v0.16 accepts only firmware >= 0.14 and the fixed
-42-byte op-0x46 reply layout. The v0.14 image in this branch has passed
+42-byte op-0x46 reply layout. The v0.15 image in this branch has passed
 host tests and `probe-build`; hardware validation is a separate pending step.
+V0.15 adds bounded reply draining before command fetch to avoid reply-drop
+timeout cascades; this does not change the wire format.
 
 ### CAN error message frames (M4)
 
@@ -443,12 +452,12 @@ xlcan/
 │   ├── CONCEPT.md     architecture, decisions, phases, limits
 │   └── PROTOCOL.md    wire format (proven facts with sources)
 ├── fw/
-│   └── cancase-openfw.bin   openfw v0.14 (57420 B,
-│                            md5 69adc4b6e3af7ff86dce13528958be0f)
+│   └── cancase-openfw.bin   openfw v0.15 (57596 B,
+│                            md5 92adfae8bccf8fa5c81cb096128f7121)
 └── test/
     ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
     ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)
     └── xlcan_smoketest.sh  D0-D2, staged
 ```
 
-Version: xlcan v0.16 with openfw v0.14 or newer (hard FW >= 0.14 bind gate, dual CAN channels, asynchronous URB RX transport without firmware push, ltick-correlated software RX timestamps, binary-only op 0x23 TX, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity prefix remains "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0
+Version: xlcan v0.16 with openfw v0.15 as the acceptance image (hard FW >= 0.14 bind gate, dual CAN channels, asynchronous URB RX transport without firmware push, bounded FW reply drain since v0.15, ltick-correlated software RX timestamps, binary-only op 0x23 TX, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity prefix remains "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0

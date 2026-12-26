@@ -1,13 +1,17 @@
-# xlcan — wire protocol of the openfw firmware v0.14
+# xlcan — wire protocol of the openfw firmware v0.15
 
 This document describes the wire protocol implemented by the openfw
-v0.14 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
+v0.15 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
 requires firmware >= 0.14. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
 gates are retained only in section 6 (History). FW v0.14 moves configuration
 from op 0x22 to op 0x25. Op 0x22 is reserved and must never be sent as a
-host command. The host test suite and `probe-build` pass, while hardware
+host command. FW v0.15 additionally drains an active reply with at most
+seven service passes before fetching another command; a still-active reply
+defers the command fetch to the next poll. The 0.3 ms drain gate is
+unchanged and also follows the final chunk of a multi-chunk reply, so the
+next command cannot overtake that chunk. The host test suite and `probe-build` pass, while hardware
 validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 FW v0.9 adds optional op 0x48, reports CAN error state in op 0x46 byte [3],
@@ -77,7 +81,7 @@ Total reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.14`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.15`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver. xlcan v0.16 additionally requires
   a parseable firmware version >= 0.14 after the identity-prefix check.
