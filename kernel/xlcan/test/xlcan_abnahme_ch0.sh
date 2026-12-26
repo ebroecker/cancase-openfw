@@ -366,8 +366,9 @@ s8_errframes() {
 
 # ---------------------------------------------------------------- Stufe 9
 s9_loopback() {
-  # Option B: kein lokales Echo; ON und OFF erwarten genau ein FW-RX-Echo.
-  stage 9 "Loopback via 0x25: FW-RX-Echo ON/OFF jeweils exakt 1x"
+  # Beweis 2026-12-26, Phasen 1/3 und V1/V2: Kernel-Local-Loopback ist
+  # immer aktiv; die FW liefert nur bei HW-Loopback ON ein zusaetzliches Echo.
+  stage 9 "Loopback: ON=2x (Kernel+FW), OFF=1x (nur Kernel)"
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback on
   run ip link set can0 up
@@ -377,9 +378,11 @@ s9_loopback() {
   run cansend can0 321#11223344
   wait $cp 2>/dev/null || true
   local n; n=$(frmn 321 11223344 "$RUN/lb.candump")
-  if [ "$n" = "1" ]; then pass "Loopback ON: genau 1x via FW-RX ohne Bus"
-  elif [ "$n" = "0" ]; then fail "Loopback ON: kein FW-RX-Echo (STM+SRR?)"
-  else fail "Loopback ON: Frame ${n}x statt 1 via FW-RX"; fi
+  if [ "$n" = "2" ]; then
+    pass "Loopback ON: genau 2x (Kernel-Echo + FW-HW-Echo)"
+  else
+    fail "Loopback ON: $n Frames statt 2 (Kernel-Echo + FW-HW-Echo)"
+  fi
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback off
   run ip link set can0 up
@@ -390,9 +393,9 @@ s9_loopback() {
   wait $c2 2>/dev/null || true
   n=$(frmn 321 55667788 "$RUN/lboff.candump")
   if [ "$n" = "1" ]; then
-    pass "Loopback OFF: genau 1x via FW-RX (kein lokales Echo)"
+    pass "Loopback OFF: genau 1x (nur Kernel-Local-Loopback)"
   else
-    fail "Loopback OFF: $n Frames statt 1 via FW-RX — gefangene Zeilen:"
+    fail "Loopback OFF: $n Frames statt 1 (nur Kernel-Echo) — gefangene Zeilen:"
     sed 's/^/        /' "$RUN/lboff.candump" 2>/dev/null | head -5
   fi
 }

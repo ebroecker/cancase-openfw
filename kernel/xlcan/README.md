@@ -342,10 +342,12 @@ sudo ip link set can0 up
 ```
 
 Loopback uses SJA1000 MOD.STM together with CMR.SRR for transmission.
-In every mode the firmware returns own-TX frames through the normal RX
-path. Since xlcan v0.16 the driver generates **no local TX echo** (Option
-B); the firmware RX path is the only echo source, so `candump` shows one
-frame per transmission unless the firmware RX ring overflows. Ring losses
+The SocketCAN kernel local loopback is always active. The firmware returns
+own-TX frames through its normal RX path only when hardware loopback is
+enabled. Since xlcan v0.16 the driver generates **no additional local TX
+echo** (Option B). Consequently `candump` shows **2 frames with loopback
+ON** (kernel echo + firmware echo) and **1 frame with loopback OFF**
+(kernel echo only), unless the firmware RX ring overflows. Ring losses
 remain visible in the loss/drop counters; TX completion via op 0x23 is
 independent of echo delivery. Triple-sampling uses BTR1.SAM and is
 rejected with `-EOPNOTSUPP` above 500 kbit/s.

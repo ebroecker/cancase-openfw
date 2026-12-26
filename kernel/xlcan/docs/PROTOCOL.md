@@ -164,6 +164,19 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   record with its source channel; uninitialized channels are not polled.
   The record layout is unchanged by xlcan v0.9.
 
+### Own-TX-Echo-Verhalten (SocketCAN)
+- The kernel local loopback is always active (SocketCAN standard), independently
+  of the firmware. The driver does not inject an additional local TX echo
+  (Option B remains unchanged).
+- Firmware hardware loopback (op 0x25 flag bit 2) additionally returns the
+  transmitted frame as an RX record. Consequently `candump` shows **2x with
+  loopback ON** (kernel echo + firmware echo) and **1x with loopback OFF**
+  (kernel echo only).
+- With hardware loopback OFF, the firmware returns no own-TX record in normal
+  mode (Phase-3 proof, 2026-12-26). Evidence from phases 1/3 and V1/V2:
+  probe ON=1x, probe OFF=0x, driver ON=2x, driver OFF=1x. Loopback-ON-2x is
+  therefore works-as-designed, not a duplicate-delivery defect.
+
 ### op 0x25 — configuration
 - Command payload: exactly 9 B for xlcan v0.16:
 
