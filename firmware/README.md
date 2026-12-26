@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 57596 B |
-| md5 | `92adfae8bccf8fa5c81cb096128f7121` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.15` |
-| ELF | text 57512 / data 84 / bss 844 |
+| Size | 57632 B |
+| md5 | `ac02af34f1e8a6b626d5484e5ec612ba` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.16` |
+| ELF | text 57548 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -47,6 +47,11 @@ then `can_send_frame()` runs and reports its real result through op 0x46.
 All other ops and the backend file names remain unchanged.
 
 ## History
+
+Firmware v0.16 bounds the RX drain to at most 8 frames per channel and
+superloop pass (16 total across CH0/CH1). This keeps the USB service in the
+cooperative loop during sustained CAN floods. Timing, CAN engine, op handlers
+and the v0.15 transport flow control are unchanged.
 
 Firmware v0.15 drains an active multi-chunk reply with a bounded service
 loop before fetching another command. This prevents silent reply drops and

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW v0.15.
+"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW v0.16.
 
 PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x25/
 0x23/0x24/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
@@ -32,7 +32,7 @@ except ImportError:
 VID, PID = 0x1248, 0x1001
 EP_OUT, EP_IN = 0x01, 0x81
 CFG_REQUIRED = 2
-EXPECTED_IDENT = "openfw cancase-openfw v0.15"
+EXPECTED_IDENT = "openfw cancase-openfw v0.16"
 REPLY_CAP = 512
 DRAIN_MAX_READS = 8
 IO_TIMEOUT_MS = 200
