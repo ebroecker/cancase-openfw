@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.13
+# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.14
 # Versions-Disziplin: FW-Ident v0.14, Config-Op 0x25; 0x22 ist reserviert
 # und darf niemals als Host-Kommando gesendet werden.
 # Branch feat/config-op-0x25 ab main 0ed7685.
@@ -92,7 +92,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.13" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.13"; return 1; }
+  [ "$ver" = "0.14" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.14"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -114,7 +114,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.13 geladen (insmod)"
+    pass "xlcan v0.14 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -157,6 +157,8 @@ s1_up() {
   # Listen-Only/Loopback persistieren ueber down/up: hier immer mit aus
   run ip link set can0 type can bitrate 500000 listen-only off loopback off
   run ip link set can0 up
+  info "up loest 0x25-Re-Init aus; frische Diagnose nach >1,5 s bewerten"
+  sleep 2
   local st; st=$(can_state)
   [ "$st" = "ERROR-ACTIVE" ] && pass "can0 up, state ERROR-ACTIVE" \
     || fail "can0 state '$st' (erwartet ERROR-ACTIVE)"
@@ -222,12 +224,14 @@ s4_d5() {
 
 # ---------------------------------------------------------------- Stufe 5
 s5_details() {
-  stage 5 "ip -details: berr-Counter + State"
-  local out; out=$(ip -details link show can0)
-  if echo "$out" | grep -q "berr-counter"; then
-    pass "berr-counter lesbar: $(echo "$out" | grep -o 'berr-counter [^ ]* [^ ]*')"
+  stage 5 "ip -details: frische berr-Counter + State nach 0x25-Re-Init"
+  local out berr
+  out=$(ip -details link show can0)
+  berr=$(echo "$out" | grep -o 'berr-counter tx [0-9]* rx [0-9]*' | head -1)
+  if [ "$berr" = "berr-counter tx 0 rx 0" ]; then
+    pass "berr nach 0x25-Re-Init und Verkehr frisch/sauber: $berr"
   else
-    fail "kein berr-counter in ip -details"
+    fail "berr fehlt oder unerwartet: ${berr:-ENODATA} (erwartet tx 0 rx 0)"
   fi
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "State ERROR-ACTIVE" || fail "State nicht ERROR-ACTIVE"
 }
@@ -280,7 +284,7 @@ s6_busoff() {
   # Wiederherstellung: Re-Init per down/up (sja_full_init nullt TEC+REC)
   run ip link set can0 down
   run ip link set can0 up
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Re-Init (down/up): zurueck in ERROR-ACTIVE (TEC/REC genullt)" \
     || fail "down/up brachte kein ERROR-ACTIVE ($(can_state))"
   warn "Bus-Off-Policy (NOTIFY) und Auto-Recovery sind NUR mit dominanter Stoerung pruefbar (separater manueller Test: CAN_H<->GND kurz oder H<->L bruecken)"
@@ -306,7 +310,7 @@ s7_restart_ms() {
   # restart-ms wirkt nur auf BUS-OFF → Auto-Recovery ist OHNE
   # dominante Stoerung nicht pruefbar (Hinweis, kein FAIL).
   for i in $(seq 1 60); do run cansend can0 123#AA; done
-  sleep 1
+  sleep 2
   st=$(can_state)
   txv=$(ip -details link show can0 2>/dev/null | grep -o 'berr-counter tx [0-9]*' | awk '{print $3}')
   [ "$st" = "ERROR-PASSIVE" ] && pass "erneut ERROR-PASSIVE induziert (TEC=${txv:-?})" \
@@ -315,7 +319,7 @@ s7_restart_ms() {
   sleep 2
   run ip link set can0 down
   run ip link set can0 up
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Re-Init: Normalbetrieb wiederhergestellt" \
     || fail "kein ERROR-ACTIVE nach down/up ($(can_state))"
   run ip link set can0 down
@@ -325,7 +329,7 @@ s7_restart_ms() {
   ask "Kabel dran?"
   sleep 1
   run ip link set can0 type can restart
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Normalbetrieb wiederhergestellt" || warn "state $(can_state)"
 }
 
@@ -408,6 +412,7 @@ s11_3samples() {
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 triple-sampling on
   run ip link set can0 up
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "3-Samples @ 500k: akzeptiert + aktiv" \
     || fail "3-Samples @ 500k abgelehnt/kein ACTIVE ($(can_state))"
   run ip link set can0 down
@@ -494,7 +499,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.13${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.14${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"

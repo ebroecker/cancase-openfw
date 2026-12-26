@@ -74,6 +74,9 @@
  *
  * v0.13: Config-Op 0x22 -> 0x25, FW-Minimum v0.14. 0x22 ist reserviert
  * und darf nicht als Host-Kommando gesendet werden.
+ *
+ * v0.14: berr-Snapshotlogik und explizite Start/Stop-Kette mit Config-Op
+ * 0x25 konsolidiert.
  */
 
 #include <linux/module.h>
@@ -100,7 +103,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.13");
+MODULE_VERSION("0.14");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -1746,38 +1749,64 @@ static int xlcan_worker(void *data)
 
 /* ---- Netdev-Operations -------------------------------------------------- */
 
+static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode);
+
 static int xlcan_ndo_open(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct xlcan_usb *usb = priv->usb;
 	int ret;
 
-	/* open_candev() bleibt in worker_lock: Disconnect kann waehrend der
-	 * FW-Config weder den Worker stoppen noch usb/priv freigeben. Der
-	 * Worker ist durch cmd_lock waehrend dieser Config ohnehin serialisiert. */
+	/* open_candev() und die FW-Config bleiben in worker_lock: Disconnect
+	 * kann weder den Worker stoppen noch usb/priv waehrend des Starts
+	 * freigeben. Der Worker ist durch cmd_lock serialisiert. */
 	mutex_lock(&usb->worker_lock);
 	if (usb->disconnecting || !usb->worker) {
 		mutex_unlock(&usb->worker_lock);
 		return -ENODEV;
 	}
-	ret = open_candev(ndev);	/* ruft can_start → MODE_START */
-	if (!ret) {
-		netif_start_queue(ndev);
-		wake_up_process(usb->worker);
+	ret = open_candev(ndev);
+	if (ret) {
+		mutex_unlock(&usb->worker_lock);
+		return ret;
 	}
+
+	/* Kernel 7.0 hat kein can_start(): open_candev() ruft den Mode-
+	 * Callback nicht. Jedes up startet deshalb explizit mit 0x25 die FW
+	 * neu (Counter-Clear und Bitrate) und setzt channel_up erst nach
+	 * Erfolg. Ein fehlgeschlagener Start darf kein operatives up sein. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_START);
+	if (ret) {
+		/* Auch ein fehlgeschlagener Re-Start beendet die alte
+		 * Start-Historie: danach UNKNOWN statt irrefuehrend STOPPED. */
+		priv->channel_up = false;
+		netif_stop_queue(ndev);
+		close_candev(ndev);
+		mutex_unlock(&usb->worker_lock);
+		return ret;
+	}
+	netif_start_queue(ndev);
+	wake_up_process(usb->worker);
 	mutex_unlock(&usb->worker_lock);
-	return ret;
+	return 0;
 }
 
 static int xlcan_ndo_stop(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct sk_buff *skb;
+	int ret;
 
 	netif_stop_queue(ndev);
 	while ((skb = skb_dequeue(&priv->txq)))
 		dev_kfree_skb(skb);
-	close_candev(ndev);		/* can_stop → MODE_STOP (Host-Seite) */
+	/* Kernel 7.0: close_candev() ruft weder can_stop() noch MODE_STOP.
+	 * Der Stop bleibt host-seitig ohne 0x25; diag-Invalidation bleibt
+	 * im STOP-Zweig. Ein Fehler darf den Stop nicht abbrechen. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_STOP);
+	if (ret)
+		netdev_err(ndev, "CAN MODE_STOP fehlgeschlagen: %d\n", ret);
+	close_candev(ndev);
 	return 0;
 }
 
@@ -1873,7 +1902,7 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	priv->cur_bitrate = bitrate;
 	if (priv->channel_up && netif_running(ndev)) {
 		mutex_lock(&priv->usb->cmd_lock);
-		/* Auch dieser 0x22-Reinit macht den bisherigen Snapshot alt. */
+		/* Auch dieser 0x25-Reinit macht den bisherigen Snapshot alt. */
 		xlcan_diag_invalidate(priv);
 		ret = xlcan_fw_config(priv, bitrate);
 		mutex_unlock(&priv->usb->cmd_lock);
@@ -1881,7 +1910,7 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	return ret;
 }
 
-/* channel_up bedeutet "op 0x22 war erfolgreich", nicht "netdev laeuft".
+/* channel_up bedeutet "op 0x25 war erfolgreich", nicht "netdev laeuft".
  * Erst die Kombination mit netif_running() ist der aktive Kanal. So bleibt
  * nach einem bewussten Stop channel_up als Historie fuer STOPPED erhalten. */
 static bool xlcan_channel_active(struct xlcan_priv *priv)
@@ -2166,7 +2195,7 @@ static int xlcan_probe(struct usb_interface *intf,
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.13 benoetigt "
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.14 benoetigt "
 			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
@@ -2174,7 +2203,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 	if (fw_major == 0 && fw_minor < 14) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.13 benoetigt FW >= v0.14 "
+			"FW v%u.%u zu alt: xlcan 0.14 benoetigt FW >= v0.14 "
 			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;

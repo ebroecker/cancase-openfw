@@ -1,7 +1,7 @@
 # xlcan — wire protocol of the openfw firmware v0.14
 
 This document describes the wire protocol implemented by the openfw
-v0.14 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.13
+v0.14 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.14
 requires firmware >= 0.14. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
@@ -79,7 +79,7 @@ Total reply length <= 512 B.
 - Command: plen = 0.
 - Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.14`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
-  -> a natural bind gate for the driver. xlcan v0.13 additionally requires
+  -> a natural bind gate for the driver. xlcan v0.14 additionally requires
   a parseable firmware version >= 0.14 after the identity-prefix check.
 
 ### op 0x20 — REMOVED in FW v0.8
@@ -159,7 +159,7 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   The record layout is unchanged by xlcan v0.9.
 
 ### op 0x25 — configuration
-- Command payload: exactly 9 B for xlcan v0.13:
+- Command payload: exactly 9 B for xlcan v0.14:
 
 ```
 [0..3] u32 bitrate LE  (0 selects the 500000 bit/s default)
@@ -176,7 +176,7 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   Re-initializing CH0 preserves the direction/warm-value registers of an
   active CH1; the original CH0-only sequence is unchanged when CH1 is off.
   A channel value above 1 is rejected without re-initializing either channel.
-  xlcan v0.13 requests NOTIFY by clearing bit 1 for both channels.
+  xlcan v0.14 requests NOTIFY by clearing bit 1 for both channels.
 - Reply payload: 1 result byte: `0` = ok, `1` = can_init_channel failed,
   `2` = invalid channel (header status stays 0).
 - Op 0x25 replaces the former configuration op 0x22 in FW v0.14. Op 0x22

@@ -37,9 +37,9 @@ The stale-object trap is documented in a Makefile comment
 
 | Driver | Minimum firmware | CAN TX |
 |---|---|---|
-| xlcan v0.13 | openfw **v0.14 or newer** | op 0x23 binary only |
+| xlcan v0.14 | openfw **v0.14 or newer** | op 0x23 binary only |
 
-**xlcan v0.13 requires FW >= v0.14.** Configuration uses op 0x25; op 0x22
+**xlcan v0.14 requires FW >= v0.14.** Configuration uses op 0x25; op 0x22
 is reserved and must not be sent. Firmware v0.8 removes the ASCII
 op-0x20 handler, its parser/formatter, and the associated tests. Op 0x23
 keeps the deferred reply discipline: the parse status is returned first,
