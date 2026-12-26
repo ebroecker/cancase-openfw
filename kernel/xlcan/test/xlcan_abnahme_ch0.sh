@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.14
+# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.15
 # Versions-Disziplin: FW-Ident v0.14, Config-Op 0x25; 0x22 ist reserviert
 # und darf niemals als Host-Kommando gesendet werden.
 # Branch feat/config-op-0x25 ab main 0ed7685.
@@ -92,7 +92,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.14" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.14"; return 1; }
+  [ "$ver" = "0.15" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.15"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -114,7 +114,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.14 geladen (insmod)"
+    pass "xlcan v0.15 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -499,7 +499,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.14${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.15${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"

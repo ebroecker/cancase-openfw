@@ -77,6 +77,9 @@
  *
  * v0.14: berr-Snapshotlogik und explizite Start/Stop-Kette mit Config-Op
  * 0x25 konsolidiert.
+ *
+ * v0.15: Nur der Reply-Read des Config-Ops 0x25 wartet 500 ms auf die
+ * Antwort nach dem Re-Init; alle anderen Op-Timeouts bleiben unveraendert.
  */
 
 #include <linux/module.h>
@@ -103,7 +106,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.14");
+MODULE_VERSION("0.15");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -122,6 +125,7 @@ MODULE_VERSION("0.14");
 #define XLCAN_CHUNK			64	/* BC_SEND-Chunk (FPGA-FIFO)	*/
 #define XLCAN_REPLY_CAP			512	/* send_reply-Kapazitaet FW	*/
 #define XLCAN_IO_TIMEOUT_MS		50	/* pro Einzel-Read/-Write	*/
+#define XLCAN_CONFIG_REPLY_TMO_MS	500	/* nur 0x25: Reply nach Re-Init */
 #define XLCAN_REPLY_BUDGET_MS		500	/* Budget je Kommando		*/
 #define XLCAN_RESYNC_IDLE_MS		30	/* Drain: 2x Idle-Reads	*/
 /* op 0x21 bei leerem Ring: FW antwortet GAR NICHT (bewiesen 2026-12-22:
@@ -1074,8 +1078,15 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	put_unaligned_le32(bitrate, &payload[0]);
 	put_unaligned_le32(flags, &payload[4]);
 	payload[8] = priv->ch;
-	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, 9,
-			 reply, XLCAN_REPLY_CAP);
+	/* 0x25-Antwort kommt erst nach can_init_channel (Teardown-Busy-Wait
+	 * 50 ms + sja_full_init + Engine-Dances ~60 ms). Das 50-ms-Budget
+	 * produziert garantiert -110; die verspaetete Reply kollidiert danach
+	 * mit dem 0x21-Poll (Op-Mismatch 0x25 statt 0x21) -> Desync-Kaskade.
+	 * Bewiesen im Abnahme-Lauf 2026-12-26. Nur dieser Op bekommt 500 ms;
+	 * 0x21/0x23/0x46 behalten ihre bisherigen Timeouts. */
+	len = xlcan_xfer_tmo(priv, XLCAN_OP_CONFIG, payload, 9,
+			     reply, XLCAN_REPLY_CAP,
+			     XLCAN_CONFIG_REPLY_TMO_MS);
 	if (len < 0)
 		return len;
 	if (len != XLCAN_REPLY_HDR + 1 ||
@@ -2195,7 +2206,7 @@ static int xlcan_probe(struct usb_interface *intf,
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.14 benoetigt "
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.15 benoetigt "
 			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
@@ -2203,7 +2214,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 	if (fw_major == 0 && fw_minor < 14) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.14 benoetigt FW >= v0.14 "
+			"FW v%u.%u zu alt: xlcan 0.15 benoetigt FW >= v0.14 "
 			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
