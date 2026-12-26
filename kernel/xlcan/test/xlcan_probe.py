@@ -19,6 +19,7 @@ Nutzung:
 import sys
 import time
 import argparse
+import atexit
 import struct
 
 try:
@@ -40,6 +41,31 @@ REPLY_BUDGET_S = 2.0
 
 def log(msg):
     print("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
+
+
+def _rawdump_flush(dev):
+    """Anzahl aufeinanderfolgender identischer Dumps nachziehen."""
+    repeats = getattr(dev, "_xlcan_rawdump_repeats", 0)
+    if not repeats:
+        return
+    op, got, hexdata = dev._xlcan_rawdump_last
+    log("RAWDUMP op=0x%02X got=%d: %s (+%d identische Wiederholungen)" %
+        (op, got, hexdata, repeats))
+    dev._xlcan_rawdump_repeats = 0
+
+
+def _rawdump(dev, op, buf):
+    """Erste 32 Bytes ausgeben, nur identische Folgen zusammenfassen."""
+    got = len(buf)
+    hexdata = buf[:32].hex()
+    key = (op, got, hexdata)
+    if getattr(dev, "_xlcan_rawdump_last", None) == key:
+        dev._xlcan_rawdump_repeats += 1
+        return
+    _rawdump_flush(dev)
+    log("RAWDUMP op=0x%02X got=%d: %s" % (op, got, hexdata))
+    dev._xlcan_rawdump_last = key
+    dev._xlcan_rawdump_repeats = 0
 
 
 def reply_ident(reply):
@@ -77,6 +103,7 @@ def attach():
         except usb.core.USBError:
             pass
     log("Attach OK: config=2, EP geleert (kein set_configuration)")
+    atexit.register(_rawdump_flush, dev)
     return dev
 
 
@@ -118,6 +145,7 @@ def _send_op_once(dev, op, payload):
     cmd = struct.pack("<HHI", op, 0, len(payload)) + payload
     dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
     buf = b""
+    marker_dumped = False
     deadline = time.monotonic() + REPLY_BUDGET_S
     while time.monotonic() < deadline:
         if len(buf) >= REPLY_CAP:
@@ -134,10 +162,15 @@ def _send_op_once(dev, op, payload):
                 break
             raise
         buf += chunk
+        if (not marker_dumped and len(buf) >= 2 and
+                buf[0:2] != b"\x90\x00"):
+            _rawdump(dev, op, buf)
+            marker_dumped = True
         if len(buf) >= 16 and buf[0:2] == b"\x90\x00":
             (rop,) = struct.unpack_from("<H", buf, 4)
             (rlen,) = struct.unpack_from("<I", buf, 12)
             if rop != op:
+                _rawdump(dev, op, buf)
                 log("WARN: Op-Mismatch (0x%04X statt 0x%04X) — Desync?" %
                     (rop, op))
                 return None
@@ -146,6 +179,8 @@ def _send_op_once(dev, op, payload):
                 return None
             if len(buf) >= 16 + rlen:
                 return buf
+    if buf:
+        _rawdump(dev, op, buf)
     if len(buf) >= 16:
         log("WARN: Antwort unvollstaendig (%d B)" % len(buf))
     return None
