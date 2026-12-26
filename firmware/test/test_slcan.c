@@ -122,6 +122,21 @@ static void t_diag_ch1(void)
                                     (can_channel_t)2) == -1);
 }
 
+static void t_diag_init_rc(void)
+{
+    uint8_t reply[SLCAN_DIAG_REPLY_LEN];
+    const uint8_t *p = reply + 16;
+
+    can_test_reset();
+    host_sja_mock_reset();
+    can_test_set_state(CAN_CH0, CAN_ST_STOPPED);
+    usb_backend_diag_set_can_init_ch(CAN_CH0, CAN_INIT_ERR_COUNTER_VERIFY);
+    CHECK(slcan_build_diag_reply_ch(reply, sizeof reply, CAN_CH0) ==
+          (int)SLCAN_DIAG_REPLY_LEN);
+    CHECK(p[2] == 0xFEu && (int8_t)p[2] == CAN_INIT_ERR_COUNTER_VERIFY);
+    usb_backend_diag_set_can_init_ch(CAN_CH0, 0);
+}
+
 static void t_tx_trace_reply(void)
 {
     uint8_t reply[SLCAN_TX_TRACE_REPLY_LEN];
@@ -224,6 +239,7 @@ int main(void)
     t_channel_selectors();
     t_bin_tx();
     t_diag_ch1();
+    t_diag_init_rc();
     t_diag_v4_layout();
     t_tx_trace_reply();
     t_rx_channel_tags();

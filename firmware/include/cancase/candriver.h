@@ -18,7 +18,10 @@ typedef enum {
 } can_error_state_t;
 
 /* can_send_frame()-Ergebnis: Submission und tatsaechlicher TX-Abschluss
- * werden getrennt gemeldet. Negative Werte sind Fehler, 0 bestaetigt TI. */
+ * werden getrennt gemeldet. 0 = TCS+TI mit TEC<128; -2 = TBS-Timeout,
+ * -3 = Completion-Timeout (nach endlichem AT/Self-Heal), -6 = TI ohne TCS
+ * oder Error-Passive-Abort via TEC>=128. RXERR/REC vetoed niemals ein
+ * TX-Verdikt; es wirkt weiter ueber can_error_state_from_counters(). */
 typedef enum {
     CAN_TX_OK = 0,
     CAN_TX_ERR_STATE = -1,
@@ -89,6 +92,14 @@ typedef struct {
 } can_config_t;
 
 /* ---- lifecycle ---------------------------------------------------------- */
+/* can_init_channel()/can_busoff_recovery(): -1 = bestehender Init-Fehler,
+ * -2 = TEC/REC auch nach dem einen Post-Start-Retry nicht verifiziert.
+ * Der Wert landet als int8 in 0x46 Payload[2] (can_init_rc). */
+typedef enum {
+    CAN_INIT_ERR_GENERIC = -1,
+    CAN_INIT_ERR_COUNTER_VERIFY = -2
+} can_init_result_t;
+
 int  can_init_channel(can_channel_t ch, const can_config_t *cfg);
 int  sja_full_init(can_channel_t ch, const can_config_t *cfg);
 int  can_clear_error_counters(can_channel_t ch); /* nur RM + TEC/REC */

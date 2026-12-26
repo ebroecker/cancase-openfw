@@ -13,10 +13,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.16";
+    "openfw cancase-openfw v0.17";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.16-selftest";
+    "openfw cancase-openfw v0.17-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */
@@ -53,8 +53,12 @@ static void task_can_health(void) {
             continue;
         can_get_status((can_channel_t)ch, &st);
         if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80) &&
-            can_busoff_get_policy((can_channel_t)ch) == CAN_BUSOFF_AUTO)
-            can_busoff_recovery((can_channel_t)ch); /* AUTO (11.3) */
+            can_busoff_get_policy((can_channel_t)ch) == CAN_BUSOFF_AUTO) {
+            /* AUTO (11.3): auch das Recovery-Ergebnis muss in 0x46[2]
+             * sichtbar bleiben, insbesondere das eigene Post-Check -2. */
+            int rc = can_busoff_recovery((can_channel_t)ch);
+            usb_backend_diag_set_can_init_ch((can_channel_t)ch, rc);
+        }
         usb_backend_slcan.on_status((can_channel_t)ch, &st);
     }
 }
@@ -144,7 +148,7 @@ int main(void)
 #ifndef CANCASE_NO_CANINIT
     if (hal_rc == HAL_OK) {
         int rc = can_init_channel(CAN_CH0, &cfg);
-        usb_backend_diag_set_can_init(rc);   /* 0 ok / -1 sja / -1 engine */
+        usb_backend_diag_set_can_init(rc);   /* 0 ok / -1 Init / -2 Post-Check */
     } else
 #endif
     {

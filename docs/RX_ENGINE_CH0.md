@@ -112,6 +112,72 @@ by changing unrelated RX or USB-transport constants.
   remain pending; no hardware success is claimed here. The acceptance script
   pins this image and requires an explicit v0.11 bind identity.
 
+## FW v0.12 stall self-heal and error-model fixes
+
+- **0x24 versus full init:** op 0x24 uses paced `SJA_WRITE` accesses, touches
+  only MOD/TEC/REC, leaves reset mode immediately after the counter writes,
+  and does not change the transceiver. The full init previously wrote TEC/REC
+  directly through `can[]`, with CMR/IER/OCR/CDR/filter/BTR accesses around
+  them and engine/transceiver start afterwards. V0.12 keeps those other init
+  steps unchanged but uses the paced 0x24 counter-access path plus readback.
+  A mismatch causes exactly one reset-mode toggle and write retry; a second
+  mismatch fails init through the existing IER/AIC cleanup path.
+- The existing 10 x 1 ms completion poll is unchanged. Its timeout/BUS path
+  without TCS now issues CMR.AT and polls up to 10 x 1 ms for `TBS=1 && TS=0`.
+  If that fails, one bounded escalation performs CMR.AT, transceiver disable,
+  50 ms wait, re-enable, and a second verify. The trace and rc retain the
+  pre-heal verdict; there is no heal loop.
+- TX success is now `TCS && TI && TEC<128`. REC no longer vetoes TX success
+  and continues to affect only the reported error state. Thus a confirmed
+  frame with REC>=128 returns `rc=0` while the status can remain ERROR-PASSIVE.
+- IER changed from `0xA7` to `0xA3`, removing EIE. Error-warning information
+  remains available through op-0x46 polling; re-enabling EIE needs a separate
+  AIC review.
+- Release image: 58400 B, MD5 `74992a42c9ba1bf596c79e9beb2d60ef`, identity
+  `openfw cancase-openfw v0.12`. All host suites and `probe-build` pass.
+  Hardware tests E-T0 through E-T5 remain pending; no hardware healing is
+  claimed by this software-only change.
+
+## FW v0.13 post-start verification and final stall escalation
+
+- **Hardware evidence from the first v0.12 acceptance:** REC clearing and
+  the REC-independent TX success verdict work. TEC could nevertheless be
+  nonzero after later init steps even though the earlier RM readback was
+  zero. False completion was disproved: cable disconnected returns `-3`,
+  and reconnecting the cable returns `rc=0` in one poll.
+- **Source analysis:** `engine_channel_start()` and the HAL warm-value path
+  contain no CMR.TR and no direct TXERR write. An isolated `diag_legacy.c`
+  comment calls `0x1c` a TXERR RM alias, but there is not enough evidence
+  to change the register model based on that comment alone. The alias
+  remains unchanged and the operational state is measured directly.
+- After every `engine_channel_start()`, v0.13 reads TEC and REC live outside
+  reset mode. A nonzero value permits exactly one RM-toggle/clear/RM-exit
+  retry followed by another live read. Persistent mismatch returns the
+  distinct `can_init_rc=-2` through op-0x46 payload byte `[2]`; op 0x22 keeps
+  its generic nonzero reply. The failure path clears IER/AIC, disables the
+  transceiver and forces RM for STOPPED; if RM cannot be established, OFF
+  blocks further SJA access. Bus-off recovery uses the same gate and the
+  automatic caller records its result in op-0x46 payload byte `[2]`.
+- **Selected lone-node option (b):** after the existing AT verify and the
+  teardown/re-enable verify both fail, exactly one final RM toggle is
+  allowed. RM is left again before a third bounded TBS/TS verify. There is
+  no heal loop and the trace/rc remain the pre-heal values. If the toggle or
+  final RM exit fails, no third "operational" verify runs; the common failure
+  stop disables IRQ/transceiver and establishes RM/STOPPED or the OFF fallback.
+  This is an intrusive configuration change and is restricted to the existing
+  `-3`/`-4` path without TCS/BS. Host mocks cover healing and persistent lock;
+  hardware effectiveness is not yet claimed.
+- Correction for the trace interpretation: `ir=0x80` is EWI in the current
+  register model, not BEI (`0x20`).
+- The post-BUS-OFF USB `EPROTO` observation remains **OPEN**. Reproduce
+  without touching the device and capture dmesg before/after; no transport
+  code was changed for that unproven correlation.
+- Release image: 59288 B, MD5 `cd241b6dd1efe9acd1765a8c8ace821c`, identity
+  `openfw cancase-openfw v0.13`. The v0.13 identity is used because the
+  existing driver accepts only strict major.minor tokens; the development
+  branch remains `feat/fw-v0.12.1`. Host tests, ASan/UBSan and `probe-build`
+  pass. Hardware re-acceptance with a properly terminated bus remains pending.
+
 ## Invalid evidence excluded
 
 Earlier zero-RX measurements in this session were made while CH0 was not

@@ -1,7 +1,7 @@
-# xlcan — wire protocol of the openfw firmware v0.16
+# xlcan — wire protocol of the openfw firmware v0.17
 
 This document describes the wire protocol implemented by the openfw
-v0.16 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
+v0.17 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
 requires firmware >= 0.14. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
@@ -22,6 +22,12 @@ BUS-verdict TX completions after the poll window. Protocol/interface changes
 require an identity version bump; different protocol behavior must never share
 the same firmware identity. The explicitly reviewed 22:30 CMR.AT repair is an
 exception to the general behavior-change bump rule and keeps identity v0.9.
+FW v0.17 adds live post-start TEC/REC verification with a distinct
+`can_init_rc=-2` failure and one final bounded RM-toggle escalation for an
+otherwise persistent TX stall. Protocol/interface changes require an identity
+version bump; different protocol behavior must never share the same firmware
+identity. The development branch is `feat/fw-v0.17-legacy-port`; the image
+uses v0.17.
 
 ## 1. USB basics
 
@@ -83,7 +89,7 @@ Total reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.16`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.17`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver. xlcan v0.16 additionally requires
   a parseable firmware version >= 0.14 after the identity-prefix check.
@@ -129,21 +135,32 @@ The same frame on CH1 changes only byte 3:
 - In the TX-completion branch, `can_send_frame()` waits after CMR for up to
   ten 1-ms polls for SR.TCS or SR.BS and then samples ECC before IR. The
   reply-first discipline is unchanged. `last_tx_rc` is now the completion
-  result, not merely successful submission: `0` = TCS+TI below error-passive
-  (TEC/REC < 128, including WARNING),
+  result, not merely successful submission: `0` = TCS+TI with TEC < 128
+  (REC does not affect the TX verdict),
   `-1` = invalid channel state, `-2` = TBS timeout before CMR, `-3` = no
   completion within the poll window, `-4` = BEI/bus error, `-5` = SR.BS,
-  `-6` = TCS without a valid success indication (including error-passive
-  abort). A `-3` timeout does not prove that no frame was sent. After saving
-  the pre-abort trace, FW v0.9 issues exactly one CMR.AT when the poll window
-  is exhausted with either a timeout (`-3`) or BUS verdict (`-4`) to release
-  automatic retransmission; `rc` and `polls` remain unchanged. OK,
-  NOT_CONFIRMED, and bus-off branches do not issue this additional abort.
-  TI without TCS is an abort (`-6`), not a timeout. A confirmed TCS+TI below
-  error-passive remains success even when BEI is also pending (BEI can belong
-  to RX or an earlier error); BEI is still decoded and counted as a bus-error
-  event. TEC/REC are not written in Normal Mode; both are cleared only during
-  reset-mode initialization.
+  `-6` = TI without TCS or error-passive abort via TEC >= 128, never via REC.
+  A `-3` timeout does not prove that no frame was sent. After saving the
+  pre-abort trace, FW v0.17 issues CMR.AT when the poll window is exhausted
+  with either a timeout (`-3`) or BUS verdict (`-4`) and no TCS/BS is present,
+  then verifies `TBS=1 && TS=0` with up to ten 1-ms polls. If still locked,
+  exactly one escalation performs CMR.AT, transceiver disable, a 50-ms wait,
+  re-enable, and a second bounded verify. If still locked, one final RM
+  toggle is permitted; RM must be left successfully before a third bounded
+  verify. A toggle/exit failure skips that verify and enters the common
+  failure stop (RM/STOPPED, or OFF if RM cannot be established). `rc` and
+  `polls` retain the pre-heal verdict and no heal loop exists.
+  OK, NOT_CONFIRMED, and bus-off branches do not issue this additional abort.
+  A confirmed TCS+TI below TEC error-passive remains success even when BEI or
+  REC>=128 is present (BEI can belong to RX or an earlier error); BEI is still
+  decoded and counted as a bus-error event. TEC/REC are not written in Normal
+  Mode; they are cleared during reset-mode initialization and op 0x24. Full
+  init verifies both RM readbacks and permits one bounded RM retry. Since
+  v0.17, TEC/REC are also read live after engine start; one bounded retry is
+  allowed and a persistent mismatch reports `can_init_rc=-2` in op-0x46
+  payload byte `[2]`. Failure stops with RM set and the transceiver disabled;
+  OFF is the fallback if RM cannot be established. Automatic bus-off recovery
+  records its result in the same diagnostic field.
 
 ### op 0x21 — RX poll
 - Command: plen = 0.
@@ -214,8 +231,10 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 ```
 
 The complete reply is 16 + 42 = 58 B and fits in one 64 B USB chunk.
-The ECC/ALC values are snapshots taken when an error IR flag is decoded;
-the counters are cumulative and maintained per channel. xlcan v0.9 checks
+`can_init_rc` is a signed int8: `-1` is the generic init failure and `-2`
+means that live TEC/REC verification after engine start still failed after
+its single bounded retry. The ECC/ALC values are snapshots taken when an
+error IR flag is decoded; the counters are cumulative and maintained per channel. xlcan v0.9 checks
 this fixed 42-B layout and has no older reply-length variants. Byte [24]
 retains the lifecycle state (`4` = OPERATIONAL); the driver uses this echo
 for its existing lifecycle check, while byte [3] reports the CAN error state.
