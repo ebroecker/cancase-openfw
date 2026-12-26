@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 57632 B |
-| md5 | `ac02af34f1e8a6b626d5484e5ec612ba` |
+| Size | 59500 B |
+| md5 | `08ce8cd002d4cb4b1b02faeaae55cd58` |
 | Identity (op 0x33) | `openfw cancase-openfw v0.17` |
-| ELF | text 57548 / data 84 / bss 844 |
+| ELF | text 59416 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
