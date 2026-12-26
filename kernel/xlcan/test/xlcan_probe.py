@@ -139,19 +139,35 @@ def _retryable_op(op):
     return op in (0x33, 0x48)
 
 
-def _send_op_once(dev, op, payload):
-    """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
-    Antwort akkumulieren, 0x90-Marker + op-Echo pruefen."""
-    # Nur Diagnose-State fuer Partial-Messungen wie P50; kein Kontrollfluss.
-    dev._xlcan_last_op = op
+def _reset_last_reply(dev):
+    """Diagnose-State fuer Timeout-Ursache und Partial-Messungen."""
+    dev._xlcan_last_op = None
     dev._xlcan_last_got = 0
     dev._xlcan_last_reply_op = None
     dev._xlcan_last_reply_len = None
+    dev._xlcan_last_read_timeout = False
+    dev._xlcan_last_write_error = None
+
+
+def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
+                  reply_budget_s=None):
+    """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
+    Antwort akkumulieren, 0x90-Marker + op-Echo pruefen."""
+    _reset_last_reply(dev)
+    dev._xlcan_last_op = op
+    if read_timeout_ms is None:
+        read_timeout_ms = IO_TIMEOUT_MS
+    if reply_budget_s is None:
+        reply_budget_s = REPLY_BUDGET_S
     cmd = struct.pack("<HHI", op, 0, len(payload)) + payload
-    dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
+    try:
+        dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
+    except usb.core.USBError as e:
+        dev._xlcan_last_write_error = e
+        raise
     buf = b""
     marker_dumped = False
-    deadline = time.monotonic() + REPLY_BUDGET_S
+    deadline = time.monotonic() + reply_budget_s
     while time.monotonic() < deadline:
         if len(buf) >= REPLY_CAP:
             if op in (0x47, 0x50):
@@ -163,9 +179,10 @@ def _send_op_once(dev, op, payload):
             # Der volle Restbudget-Read darf mehrere Pakete zusammenfassen
             # und endet sauber am Short-Packet (Treiber-v0.1l-Analogie).
             chunk = bytes(dev.read(EP_IN, REPLY_CAP - len(buf),
-                                   IO_TIMEOUT_MS))
+                                   read_timeout_ms))
         except usb.core.USBError as e:
             if _is_timeout(e):
+                dev._xlcan_last_read_timeout = True
                 break
             raise
         buf += chunk
@@ -198,8 +215,10 @@ def _send_op_once(dev, op, payload):
     return None
 
 
-def send_op(dev, op, payload=b""):
+def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
+            reply_budget_s=None):
     """Seiteneffektfreie Ops mit genau einem Retry nach sauberem Drain."""
+    _reset_last_reply(dev)
     if getattr(dev, "_xlcan_desync", False):
         log("WARN: Transport desynchronisiert — Drain vor neuem Kommando")
         if not _drain_in(dev):
@@ -208,8 +227,12 @@ def send_op(dev, op, payload=b""):
 
     for attempt in range(2):
         try:
-            return _send_op_once(dev, op, payload)
+            return _send_op_once(
+                dev, op, payload, read_timeout_ms=read_timeout_ms,
+                reply_budget_s=reply_budget_s)
         except usb.core.USBError as e:
+            if _is_flood_write(dev, e):
+                raise
             if not _is_overflow(e):
                 raise
             if attempt == 1:
@@ -227,6 +250,14 @@ def send_op(dev, op, payload=b""):
                 return None
             log("WARN: genau ein Retry fuer seiteneffektfreien Op 0x%02X" % op)
     return None
+
+
+def _is_idle_rx(dev, r):
+    """Nur reiner 0x21-Read-Timeout ohne Bytes ist bekanntes Idle."""
+    return (r is None and
+            getattr(dev, "_xlcan_last_op", None) == 0x21 and
+            getattr(dev, "_xlcan_last_read_timeout", False) and
+            getattr(dev, "_xlcan_last_got", 0) == 0)
 
 
 def tx_payload_from_slcan(line):
@@ -303,6 +334,11 @@ def _usb_rc(error):
     return -1 if rc is None else rc
 
 
+def _is_flood_write(dev, error):
+    return (getattr(dev, "_xlcan_flood_watch", False) and
+            getattr(dev, "_xlcan_last_write_error", None) is error)
+
+
 def _reply_layout_ok(dev, op, r, payload_len):
     """Header und exakte Gesamtlaenge fuer die neuen Diagnoseops pruefen."""
     if r is None:
@@ -317,46 +353,50 @@ def _reply_layout_ok(dev, op, r, payload_len):
     return valid
 
 
-def log_tctx(dev):
+def log_tctx(dev, ms=None):
     """0x47-Transportfenster ausgeben; Fehler nur diagnostisch melden."""
+    prefix = "" if ms is None else "FW ms=%d: " % ms
     try:
         r = send_op(dev, 0x47)
     except usb.core.USBError as e:
-        log("TCTX: FEHLER (rc=%s)" % _usb_rc(e))
+        if _is_flood_write(dev, e):
+            raise
+        log(prefix + "TCTX: FEHLER (rc=%s)" % _usb_rc(e))
         return None
     if r is None:
-        log("TCTX: FEHLER (rc=-1)")
+        log(prefix + "TCTX: FEHLER (rc=-1)")
         return None
     if not _reply_layout_ok(dev, 0x47, r, 44):
-        log("TCTX: FEHLER (rc=-2)")
+        log(prefix + "TCTX: FEHLER (rc=-2)")
         return None
 
     p = r[16:]
     cap, f004, off, pen, act = struct.unpack_from("<IIIII", p, 4)
     ring = struct.unpack_from("<BBB", p, 41)
-    log("TCTX: cap=0x%08x f004=0x%08x off=%u pen=%u act=%u ring=%u/%u/%u" %
+    log(prefix +
+        "TCTX: cap=0x%08x f004=0x%08x off=%u pen=%u act=%u ring=%u/%u/%u" %
         (cap, f004, off, pen, act, ring[0], ring[1], ring[2]))
 
     plausible = (off <= REPLY_CAP and pen <= REPLY_CAP and
                  act in (0, 1) and all(v < 16 for v in ring))
     if (not plausible and
             not getattr(dev, "_xlcan_tctx_paydump_done", False)):
-        log("TCTX: PAYDUMP " + p.hex())
+        log(prefix + "TCTX: PAYDUMP " + p.hex())
         dev._xlcan_tctx_paydump_done = True
     return p
 
 
-def measure_p50(dev, n=200):
+def measure_p50(dev, n=200, ms=None):
     """0x50 vermessen (u16-N); got zaehlt nur zuordenbare 0x50-Bytes."""
+    prefix = "" if ms is None else "FW ms=%d: " % ms
     expected = 16 + n
     rc = 0
-    dev._xlcan_last_op = None
-    dev._xlcan_last_got = 0
-    dev._xlcan_last_reply_op = None
-    dev._xlcan_last_reply_len = None
+    _reset_last_reply(dev)
     try:
         r = send_op(dev, 0x50, struct.pack("<H", n))
     except usb.core.USBError as e:
+        if _is_flood_write(dev, e):
+            raise
         r = None
         rc = _usb_rc(e)
     if r is None and rc == 0:
@@ -369,32 +409,46 @@ def measure_p50(dev, n=200):
         got = getattr(dev, "_xlcan_last_got", 0)
     else:
         got = 0
-    log("P50 N=%d: got=%d B (erwartet %d) drop=%d B" %
+    log(prefix + "P50 N=%d: got=%d B (erwartet %d) drop=%d B" %
         (n, got, expected, expected - got))
     if rc != 0:
-        log("P50 N=%d: FEHLER (rc=%s)" % (n, rc))
+        log(prefix + "P50 N=%d: FEHLER (rc=%s)" % (n, rc))
         return None
     if not _reply_layout_ok(dev, 0x50, r, n):
-        log("P50 N=%d: FEHLER (rc=-2)" % n)
+        log(prefix + "P50 N=%d: FEHLER (rc=-2)" % n)
         return None
     return r
 
 
-def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
-    """Dauerbetrieb wie spaeter der Treiber: RX-Poll-Loop + 1s-Diagnose-
-    Zyklus (0x46/0x47) mit Ring-Overflow-Erkennung, optional periodischer
-    TX und genau einer 0x50-Messung nach dem ersten 0x21-Ausfall."""
+def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
+            flood_watch=False):
+    """RX-Monitor mit Idle-Erkennung; optional dichte ms-Flut-Timeline."""
     delivered = 0                 # Frames, die wir aus 0x21 geholt haben
     delivered_at_diag = 0
     fw_rx = None                  # 0x46-rx_count-Baseline
     lost_total = 0
     polls = empty = timeouts = 0
+    idle_polls = 0
     t0 = time.monotonic()
     end = t0 + seconds
     next_diag = t0
     next_tx = t0 + (tx_every if tx_every else 1e9)
     interrupted = False
     p50_done = False
+    next_tctx = t0
+    next_rx = t0
+    fw_stumm_logged = False
+    dev._xlcan_flood_watch = flood_watch
+    dev._xlcan_flood_dead_ms = None
+
+    def ms_now():
+        return int((time.monotonic() - t0) * 1000)
+
+    def event_log(message):
+        if flood_watch:
+            log("FW ms=%d: %s" % (ms_now(), message))
+        else:
+            log(message)
 
     def dump_records(r):
         nonlocal delivered
@@ -404,7 +458,8 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
             ltick, ch, ext, rtr, dlc, cid = struct.unpack_from(
                 "<IBBBBI", rec, 0)
             data = rec[12:12 + dlc]
-            log("  RX: tick=%d ch=%d id=0x%X ext=%d rtr=%d dlc=%d "
+            prefix = "FW ms=%d: " % ms_now() if flood_watch else "  "
+            log(prefix + "RX: tick=%d ch=%d id=0x%X ext=%d rtr=%d dlc=%d "
                 "data=%s" % (ltick, ch, cid, ext, rtr, dlc,
                              data.hex().upper()))
         delivered += n
@@ -417,11 +472,11 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
         while time.monotonic() < end:
             now = time.monotonic()
 
-            # Diagnosezyklus (1 s): Zaehler + Ring-Overflow-Rechnung
+            # Diagnosezyklus: normal 1 s, flood-watch alle 20 ms.
             if now >= next_diag:
-                next_diag = now + 1.0
+                next_diag = now + (0.020 if flood_watch else 1.0)
                 r = send_op(dev, 0x46, b"\0")
-                if r is not None and len(r) >= 16 + 42:
+                if not flood_watch and r is not None and len(r) >= 16 + 42:
                     p = r[16:]
                     txc, rxc, bo = struct.unpack_from("<III", p, 4)
                     (last_txrc,) = struct.unpack_from("<i", p, 19)
@@ -443,7 +498,23 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                         % (rxc, rx_delta, txc, bo, last_txrc, p[26], p[27],
                            p[3], p[24], tx_trace_text(trace),
                            p[16], p[17], p[18], max(0, lost)))
-                log_tctx(dev)
+                if flood_watch:
+                    if r is not None and len(r) >= 16 + 42:
+                        p = r[16:]
+                        rxc = struct.unpack_from("<I", p, 8)[0]
+                        log("FW ms=%d: 0x46 ok (rx=%d fw_state=%d "
+                            "ring=%u/%u/%u)" %
+                            (ms_now(), rxc, p[24], p[16], p[17], p[18]))
+                    elif not fw_stumm_logged:
+                        fw_stumm_logged = True
+                        log("FW ms=%d: 0x46 STUMM" % ms_now())
+                else:
+                    log_tctx(dev)
+                if flood_watch:
+                    tctx_now = time.monotonic()
+                    if tctx_now >= next_tctx:
+                        next_tctx = tctx_now + 0.500
+                        log_tctx(dev, ms_now())
 
             # Periodischer TX (nur mit Orakel!)
             if tx_payload and now >= next_tx:
@@ -457,22 +528,37 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                         % r[16])
                     log_tx_trace(dev)
 
-            # RX-Poll
-            r = send_op(dev, 0x21)
-            if r is None or len(r) < 17:
-                timeouts += 1
-                log("0x21: keine Antwort (Transport?)")
-                if not p50_done:
-                    p50_done = True
-                    measure_p50(dev, 200)
-            else:
-                polls += 1
-                n = r[16]
-                if n:
-                    dump_records(r)
+            # RX-Poll: nur der Leer-Poll bekommt einen kurzen Read-Timeout.
+            rx_now = time.monotonic()
+            if not flood_watch or rx_now >= next_rx:
+                if flood_watch:
+                    next_rx = rx_now + 0.020
+                r = send_op(dev, 0x21, read_timeout_ms=30)
+                if _is_idle_rx(dev, r):
+                    idle_polls += 1
+                    event_log("0x21: idle (leerer Ring, bekanntes FW-Verhalten)")
+                elif r is None or len(r) < 17:
+                    timeouts += 1
+                    event_log("0x21: keine Antwort (Transport?)")
+                    if not p50_done:
+                        p50_done = True
+                        measure_p50(dev, 200,
+                                    ms_now() if flood_watch else None)
                 else:
-                    empty += 1
-            time.sleep(poll_ms / 1000.0)
+                    polls += 1
+                    n = r[16]
+                    if n:
+                        dump_records(r)
+                    else:
+                        empty += 1
+            time.sleep(0.001 if flood_watch else poll_ms / 1000.0)
+    except usb.core.USBError as e:
+        if not _is_flood_write(dev, e):
+            raise
+        dead_ms = ms_now()
+        dev._xlcan_flood_dead_ms = dead_ms
+        log("FW ms=%d: EP_OUT-TOD (write rc=%s)" %
+            (dead_ms, _usb_rc(e)))
     except KeyboardInterrupt:
         interrupted = True
         log("Strg-C — sauberer Abbruch")
@@ -480,9 +566,10 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
     rate = delivered / max(0.001, time.monotonic() - t0)
     print()
     log("SUMMARY: %d Frames empfangen (%.1f/s), %d Polls (%d leer), "
-        "%d Timeouts, %d Frames verloren (Ring-Overflow)%s" %
-        (delivered, rate, polls, empty, timeouts, lost_total,
+        "%d Timeouts, idle_polls=%d, %d Frames verloren (Ring-Overflow)%s" %
+        (delivered, rate, polls, empty, timeouts, idle_polls, lost_total,
          ", Strg-C" if interrupted else ""))
+    dev._xlcan_flood_watch = False
     return delivered, lost_total, timeouts
 
 
@@ -505,6 +592,9 @@ def main():
                          "Zyklus (candump-aehnlich, ohne Kernelmodul)")
     ap.add_argument("--poll-ms", type=int, default=10,
                     help="RX-Pollintervall im Monitor-Modus (ms, default 10)")
+    ap.add_argument("--flood-watch", action="store_true",
+                    help="dichte ms-Timeline: 0x46/0x21 alle 20 ms, "
+                         "TCTX alle 500 ms, sauberer EP_OUT-TOD-Abbruch")
     ap.add_argument("--tx-every", type=float, default=0.0, metavar="SEK",
                     help="im Monitor-Modus alle SEK Sekunden --tx senden "
                          "(NUR mit Orakel-Setup!)")
@@ -616,14 +706,20 @@ def main():
             sys.exit(1)
         monitor_tx_payload = tx_payload if args.tx and args.tx_every else None
         _, lost, to = monitor(dev, args.monitor, args.poll_ms,
-                              monitor_tx_payload, args.tx_every)
-        urteil.append("MONITOR GRUEN" if to == 0 else "MONITOR GELB")
+                              monitor_tx_payload, args.tx_every,
+                              flood_watch=args.flood_watch)
+        dead_ms = getattr(dev, "_xlcan_flood_dead_ms", None)
+        if dead_ms is not None:
+            urteil.append("MONITOR ROT — Flut-Tod bei ms=%d" % dead_ms)
+        else:
+            urteil.append("MONITOR GRUEN" if to == 0 else "MONITOR GELB")
         if lost > 0:
             log("HINWEIS: %d Frames im FW-Ring verloren — beim Treiber "
                 "waere das rx_dropped (fast_poll_ms senken hilft)" % lost)
 
-    # 0x46 Diagnose (immer)
-    r = send_op(dev, 0x46, b"\0")
+    # 0x46 Diagnose (immer, ausser nach sauber erkanntem Flut-Tod)
+    r = (None if getattr(dev, "_xlcan_flood_dead_ms", None) is not None
+         else send_op(dev, 0x46, b"\0"))
     if r is not None and len(r) >= 16 + 42:
         p = r[16:]
         err = p[3]
