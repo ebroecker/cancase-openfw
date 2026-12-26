@@ -142,6 +142,11 @@ def _retryable_op(op):
 def _send_op_once(dev, op, payload):
     """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
     Antwort akkumulieren, 0x90-Marker + op-Echo pruefen."""
+    # Nur Diagnose-State fuer Partial-Messungen wie P50; kein Kontrollfluss.
+    dev._xlcan_last_op = op
+    dev._xlcan_last_got = 0
+    dev._xlcan_last_reply_op = None
+    dev._xlcan_last_reply_len = None
     cmd = struct.pack("<HHI", op, 0, len(payload)) + payload
     dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
     buf = b""
@@ -149,6 +154,8 @@ def _send_op_once(dev, op, payload):
     deadline = time.monotonic() + REPLY_BUDGET_S
     while time.monotonic() < deadline:
         if len(buf) >= REPLY_CAP:
+            if op in (0x47, 0x50):
+                _rawdump(dev, op, buf)
             log("WARN: Antwortpuffer voll (%d B)" % len(buf))
             return None
         try:
@@ -162,6 +169,7 @@ def _send_op_once(dev, op, payload):
                 break
             raise
         buf += chunk
+        dev._xlcan_last_got = len(buf)
         if (not marker_dumped and len(buf) >= 2 and
                 buf[0:2] != b"\x90\x00"):
             _rawdump(dev, op, buf)
@@ -169,12 +177,16 @@ def _send_op_once(dev, op, payload):
         if len(buf) >= 16 and buf[0:2] == b"\x90\x00":
             (rop,) = struct.unpack_from("<H", buf, 4)
             (rlen,) = struct.unpack_from("<I", buf, 12)
+            dev._xlcan_last_reply_op = rop
+            dev._xlcan_last_reply_len = rlen
             if rop != op:
                 _rawdump(dev, op, buf)
                 log("WARN: Op-Mismatch (0x%04X statt 0x%04X) — Desync?" %
                     (rop, op))
                 return None
             if rlen > REPLY_CAP - 16:
+                if op in (0x47, 0x50):
+                    _rawdump(dev, op, buf)
                 log("WARN: ungueltige Reply-Laenge %u" % rlen)
                 return None
             if len(buf) >= 16 + rlen:
@@ -284,10 +296,94 @@ def log_tx_trace(dev, ch=0):
     return t
 
 
+def _usb_rc(error):
+    rc = getattr(error, "errno", None)
+    if rc is None:
+        rc = getattr(error, "backend_error_code", None)
+    return -1 if rc is None else rc
+
+
+def _reply_layout_ok(dev, op, r, payload_len):
+    """Header und exakte Gesamtlaenge fuer die neuen Diagnoseops pruefen."""
+    if r is None:
+        return False
+    valid = len(r) == 16 + payload_len
+    if valid:
+        valid = (r[0:2] == b"\x90\x00" and
+                 struct.unpack_from("<H", r, 4)[0] == op and
+                 struct.unpack_from("<I", r, 12)[0] == payload_len)
+    if not valid:
+        _rawdump(dev, op, r)
+    return valid
+
+
+def log_tctx(dev):
+    """0x47-Transportfenster ausgeben; Fehler nur diagnostisch melden."""
+    try:
+        r = send_op(dev, 0x47)
+    except usb.core.USBError as e:
+        log("TCTX: FEHLER (rc=%s)" % _usb_rc(e))
+        return None
+    if r is None:
+        log("TCTX: FEHLER (rc=-1)")
+        return None
+    if not _reply_layout_ok(dev, 0x47, r, 44):
+        log("TCTX: FEHLER (rc=-2)")
+        return None
+
+    p = r[16:]
+    cap, f004, off, pen, act = struct.unpack_from("<IIIII", p, 4)
+    ring = struct.unpack_from("<BBB", p, 41)
+    log("TCTX: cap=0x%08x f004=0x%08x off=%u pen=%u act=%u ring=%u/%u/%u" %
+        (cap, f004, off, pen, act, ring[0], ring[1], ring[2]))
+
+    plausible = (off <= REPLY_CAP and pen <= REPLY_CAP and
+                 act in (0, 1) and all(v < 16 for v in ring))
+    if (not plausible and
+            not getattr(dev, "_xlcan_tctx_paydump_done", False)):
+        log("TCTX: PAYDUMP " + p.hex())
+        dev._xlcan_tctx_paydump_done = True
+    return p
+
+
+def measure_p50(dev, n=200):
+    """0x50 vermessen (u16-N); got zaehlt nur zuordenbare 0x50-Bytes."""
+    expected = 16 + n
+    rc = 0
+    dev._xlcan_last_op = None
+    dev._xlcan_last_got = 0
+    dev._xlcan_last_reply_op = None
+    dev._xlcan_last_reply_len = None
+    try:
+        r = send_op(dev, 0x50, struct.pack("<H", n))
+    except usb.core.USBError as e:
+        r = None
+        rc = _usb_rc(e)
+    if r is None and rc == 0:
+        rc = -1
+    if r is not None:
+        got = len(r)
+    elif (getattr(dev, "_xlcan_last_op", None) == 0x50 and
+          getattr(dev, "_xlcan_last_reply_op", None) == 0x50 and
+          getattr(dev, "_xlcan_last_reply_len", None) == n):
+        got = getattr(dev, "_xlcan_last_got", 0)
+    else:
+        got = 0
+    log("P50 N=%d: got=%d B (erwartet %d) drop=%d B" %
+        (n, got, expected, expected - got))
+    if rc != 0:
+        log("P50 N=%d: FEHLER (rc=%s)" % (n, rc))
+        return None
+    if not _reply_layout_ok(dev, 0x50, r, n):
+        log("P50 N=%d: FEHLER (rc=-2)" % n)
+        return None
+    return r
+
+
 def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
     """Dauerbetrieb wie spaeter der Treiber: RX-Poll-Loop + 1s-Diagnose-
-    Zyklus (0x46) mit Ring-Overflow-Erkennung (rx-Delta vs. gelieferte
-    Frames), optional periodischer TX. Abbruch mit Strg-C."""
+    Zyklus (0x46/0x47) mit Ring-Overflow-Erkennung, optional periodischer
+    TX und genau einer 0x50-Messung nach dem ersten 0x21-Ausfall."""
     delivered = 0                 # Frames, die wir aus 0x21 geholt haben
     delivered_at_diag = 0
     fw_rx = None                  # 0x46-rx_count-Baseline
@@ -298,6 +394,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
     next_diag = t0
     next_tx = t0 + (tx_every if tx_every else 1e9)
     interrupted = False
+    p50_done = False
 
     def dump_records(r):
         nonlocal delivered
@@ -346,6 +443,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
                         % (rxc, rx_delta, txc, bo, last_txrc, p[26], p[27],
                            p[3], p[24], tx_trace_text(trace),
                            p[16], p[17], p[18], max(0, lost)))
+                log_tctx(dev)
 
             # Periodischer TX (nur mit Orakel!)
             if tx_payload and now >= next_tx:
@@ -364,6 +462,9 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0):
             if r is None or len(r) < 17:
                 timeouts += 1
                 log("0x21: keine Antwort (Transport?)")
+                if not p50_done:
+                    p50_done = True
+                    measure_p50(dev, 200)
             else:
                 polls += 1
                 n = r[16]
