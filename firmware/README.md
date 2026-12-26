@@ -1,7 +1,7 @@
 # firmware/ — openfw, the standard application
 
 Free CAN firmware (RAM-resident) for the CANcase XL: cooperative
-superloop, binary bulk command protocol (ops 0x21/0x22/
+superloop, binary bulk command protocol (ops 0x21/0x25/
 0x23/0x33/0x46), SJA1000 @ 8 MHz, configurable bus-off recovery
 (AUTO or host-controlled NOTIFY).
 
@@ -21,10 +21,10 @@ software checks; hardware validation is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 53776 B |
-| md5 | `22df64b376812bd401972e966746ccac` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.8` |
-| ELF | text 53692 / data 84 / bss 812 |
+| Size | 57632 B |
+| md5 | `ac02af34f1e8a6b626d5484e5ec612ba` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.16` |
+| ELF | text 57548 / data 84 / bss 844 |
 | Release target | `probe-build` (clean + EP0_PROBE=1 + -DCANCASE_NO_SELFTEST) |
 
 **Important:** plain `make` (without `probe-build`) builds a smaller
@@ -37,15 +37,30 @@ The stale-object trap is documented in a Makefile comment
 
 | Driver | Minimum firmware | CAN TX |
 |---|---|---|
-| xlcan v0.9 | openfw **v0.8 or newer** | op 0x23 binary only |
+| xlcan v0.16 | openfw **v0.14 or newer** | op 0x23 binary only |
 
-**xlcan v0.9 requires FW >= v0.8.** Firmware v0.8 removes the ASCII
+**xlcan v0.16 requires FW >= v0.14.** Configuration uses op 0x25; op 0x22
+is reserved and must not be sent. Firmware v0.8 removes the ASCII
 op-0x20 handler, its parser/formatter, and the associated tests. Op 0x23
 keeps the deferred reply discipline: the parse status is returned first,
 then `can_send_frame()` runs and reports its real result through op 0x46.
 All other ops and the backend file names remain unchanged.
 
 ## History
+
+Firmware v0.16 bounds the RX drain to at most 8 frames per channel and
+superloop pass (16 total across CH0/CH1). This keeps the USB service in the
+cooperative loop during sustained CAN floods. Timing, CAN engine, op handlers
+and the v0.15 transport flow control are unchanged.
+
+Firmware v0.15 drains an active multi-chunk reply with a bounded service
+loop before fetching another command. This prevents silent reply drops and
+the resulting host timeout/retry cascade. The drain-gate timing is unchanged
+and also follows the final chunk of a multi-chunk reply. Transport addresses,
+CAN engine and op handlers are unchanged.
+
+Firmware v0.14 moves configuration from op 0x22 to op 0x25. Op 0x22 is
+reserved and must never be sent as a host command.
 
 Firmware v0.3 added the op-0x22 flags bit-1 bus-off policy and TXERR/RXERR
 in op-0x46 bytes `[26]`/`[27]`. Firmware v0.4 extended that payload to

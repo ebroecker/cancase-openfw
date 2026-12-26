@@ -4,7 +4,7 @@
  *   - usb_transport.h (Bootcode-USB-Transport, kein BC_/ctx-Zugriff)
  *   - candriver.h     (CAN-Hardware-Schicht, keine SJA-Rohregister)
  * Enthaelt: Binaer-TX-Parsing, Diagnose-Replies, die Zuordnung der
- * Host-Kommandos (ops 0x33, 0x21, 0x22, 0x23, 0x46, 0x47, 0x48, 0x50), den
+ * Host-Kommandos (ops 0x33, 0x21, 0x25, 0x23, 0x46, 0x47, 0x48, 0x50), den
  * RX-Record-Umlauf und den Soft-Reboot (0x66). Legacy-Diagnose-Ops
  * (0x44, 0x45, 0x52, 0x6D) liegen in diag_legacy.c.
  *
@@ -37,7 +37,7 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch);
 #define SLCAN_TX_TRACE_REPLY_LEN   (16u + SLCAN_TX_TRACE_PAYLOAD_LEN)
 int slcan_build_tx_trace_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch);
 
-/* Optionale Kanalbytes: 0x22 ab Payload-Offset 8, 0x46/0x48 ab Offset 0.
+/* Optionale Kanalbytes: 0x25 ab Payload-Offset 8, 0x46/0x48 ab Offset 0.
  * Fehlende Bytes bedeuten aus Kompatibilitaetsgruenden CAN_CH0. */
 int slcan_config_channel(const uint8_t *payload, uint32_t pl2);
 int slcan_diag_channel(const uint8_t *payload, uint32_t pl2);

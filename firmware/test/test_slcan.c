@@ -80,7 +80,7 @@ static void t_channel_selectors(void)
 {
     uint8_t p[9] = {0};
 
-    /* Alte 0x22-Payloads ohne neuntes Byte und 0x46 ohne Kanalbyte. */
+    /* Config-Payloads ohne neuntes Byte und 0x46 ohne Kanalbyte. */
     CHECK(slcan_config_channel(p, 8) == CAN_CH0);
     CHECK(slcan_diag_channel(p, 0) == CAN_CH0);
 

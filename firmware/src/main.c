@@ -13,10 +13,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.11";
+    "openfw cancase-openfw v0.16";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.11-selftest";
+    "openfw cancase-openfw v0.16-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */
@@ -28,12 +28,17 @@ typedef struct {
     uint16_t    elapsed;
 } task_t;
 
+#define CANCASE_RX_MAX_PER_PASS 8u  /* Frames je Kanal und Superloop-Pass */
+
 static can_frame_t g_rx[2];
 static void task_can_rx(void) {
     /* can_poll_frame() ist fuer OFF-Kanaele bereits ohne SJA-Zugriff
-     * gesperrt. CH1 wird somit erst nach Host-0x22(ch=1) aktiv. */
+     * gesperrt. CH1 wird somit erst nach Host-0x25(ch=1) aktiv. */
     for (unsigned ch = 0; ch < 2; ch++) {
-        while (can_poll_frame((can_channel_t)ch, &g_rx[ch]))
+        for (unsigned i = 0;
+             i < CANCASE_RX_MAX_PER_PASS &&
+             can_poll_frame((can_channel_t)ch, &g_rx[ch]);
+             i++)
             usb_backend_slcan.on_rx((can_channel_t)ch, &g_rx[ch]);
     }
 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.11 (57420 B, md5 246e9f2866343b2ace0056dae50fc15a) + xlcan v0.10
-# Versions-Disziplin: FW-Ident v0.11 (Re-Init-Teardown + Fehlersicherheit,
-# Branch feat/reinit-wedge-fix). Hard-Gate: MD5 246e9f28… + Ident v0.11.
+# Stack: FW v0.16 (57632 B, md5 ac02af34f1e8a6b626d5484e5ec612ba) + xlcan v0.16
+# Versions-Disziplin: FW-Ident v0.16, Config-Op 0x25; 0x22 ist reserviert
+# und darf niemals als Host-Kommando gesendet werden.
+# Branch feat/config-op-0x25 ab main 0ed7685.
+# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.16.
 # Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
 # /lib/firmware) + Orakel-Stick (seriell, S6 = 500 kbit/s).
 # CH1 wird SEPARAT getestet (spaeter) — dieses Script fasst can1 nicht an.
@@ -19,14 +21,16 @@ set -u
 REPO="${REPO:-$HOME/devel/cancase-openfw}"
 TESTDIR="$REPO/kernel/xlcan/test"
 ORACLE_DEV="${ORACLE_DEV:-/dev/ttyUSB0}"
-# Review-Lauf direkt gegen das gebaute Image; lokale Release-BIN unveraendert.
-FW_BIN="$REPO/firmware/build/firmware.bin"
-FW_MD5="246e9f2866343b2ace0056dae50fc15a"
-FW_SIZE=57420
+# Review-Lauf gegen das versionierte Release-Binary. FW_BIN kann fuer einen
+# alternativen, mit demselben Release-Pfad gebauten Image-Pfad ueberschrieben
+# werden; das root-eigene Altbuild-Verzeichnis firmware/build wird nicht benutzt.
+FW_BIN="${FW_BIN:-$REPO/kernel/xlcan/fw/cancase-openfw.bin}"
+FW_MD5="ac02af34f1e8a6b626d5484e5ec612ba"
+FW_SIZE=57632
 
 # Root-Anhebung: env-Variable bewusst per 'sudo env' durchreichen
 if [ "$(id -u)" != "0" ]; then
-  exec sudo env REPO="$REPO" ORACLE_DEV="$ORACLE_DEV" "$0" "$@"
+  exec sudo env REPO="$REPO" ORACLE_DEV="$ORACLE_DEV" FW_BIN="$FW_BIN" "$0" "$@"
 fi
 
 # Frisches Run-Verzeichnis (kein Kampf mit alten root-Dateien in /tmp)
@@ -68,6 +72,19 @@ ipstat() { # $1 = Spalte (1=bytes 2=packets 3=errors 4=dropped 5=missed 6=mcast)
 # Hilfsfunktion: candump-Zeilen zaehlen (grep -c druckt selbst "0" bei 0 Treffern!)
 cdump_n() { local c; c=$(grep -c "$1" "$2" 2>/dev/null || true); echo "${c:-0}"; }
 
+# Nur exakt ID+Payload zaehlen; Fremd-/Errorframes sind kein Echo.
+frmn() { # $1 = CAN-ID, $2 = Payload kompakt hex, $3 = Datei
+  awk -v id="$1" -v payload="$2" '
+    {
+      line = toupper($0)
+      gsub(/[[:space:]]/, "", line)
+      if (line ~ ("CAN0" toupper(id) "\\[[0-9]+\\]" toupper(payload) "$"))
+        n++
+    }
+    END { print n + 0 }
+  ' "$3"
+}
+
 # ---------------------------------------------------------------- Stufe 0
 s0_prereq() {
   stage 0 "Voraussetzungen (FW-Datei, Modul bauen+signieren+laden, Replug)"
@@ -76,7 +93,7 @@ s0_prereq() {
   md5=$(md5sum "$FW_BIN" | cut -d' ' -f1)
   sz=$(stat -c%s "$FW_BIN")
   if [ "$md5" = "$FW_MD5" ] && [ "$sz" = "$FW_SIZE" ]; then
-    pass "FW-Bin: $sz B, md5 $md5 (v0.11-Stand, feat/reinit-wedge-fix)"
+    pass "FW-Bin: $sz B, md5 $md5 (v0.16-Stand, feat/config-op-0x25)"
   else
     fail "FW-Bin stimmt NICHT: $sz B / $md5 (erwartet $FW_SIZE / $FW_MD5)"; return 1
   fi
@@ -88,7 +105,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.10" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.10"; return 1; }
+  [ "$ver" = "0.16" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.16"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -110,7 +127,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.10 geladen (insmod)"
+    pass "xlcan v0.16 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -122,7 +139,7 @@ s0_prereq() {
   # Bind-POLLEN statt fixem sleep: FW-Load kann laenger dauern / Enter zu frueh
   local bound=0 ident_ok=0 i
   for i in $(seq 1 30); do
-    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0.11|FW v0\.11, 2 Kanaele, bin-TX' 2>/dev/null; then
+    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0\.16|FW v0\.16, 2 Kanaele, bin-TX' 2>/dev/null; then
       ident_ok=1
     fi
     if [ -e /sys/class/net/can0 ]; then bound=1; fi
@@ -133,9 +150,9 @@ s0_prereq() {
     fail "Kein Bind nach 30 s — Replug wirklich gemacht? (CANcase, NICHT Orakel-Stick)"; return 1
   fi
   if [ "$ident_ok" != "1" ]; then
-    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.11"; return 1
+    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.16"; return 1
   fi
-  pass "Bind: dmesg zeigt Ident v0.11"
+  pass "Bind: dmesg zeigt Ident v0.16"
   if [ ! -e /sys/class/net/can0 ]; then
     fail "can0 existiert nicht trotz Bind-Zeile"; return 1
   fi
@@ -153,6 +170,8 @@ s1_up() {
   # Listen-Only/Loopback persistieren ueber down/up: hier immer mit aus
   run ip link set can0 type can bitrate 500000 listen-only off loopback off
   run ip link set can0 up
+  info "up loest 0x25-Re-Init aus; frische Diagnose nach >1,5 s bewerten"
+  sleep 2
   local st; st=$(can_state)
   [ "$st" = "ERROR-ACTIVE" ] && pass "can0 up, state ERROR-ACTIVE" \
     || fail "can0 state '$st' (erwartet ERROR-ACTIVE)"
@@ -169,7 +188,7 @@ s2_d3() {
   local n; n=$(cdump_n "^  can0" "$RUN/d3.candump")
   [ "$n" = "50" ] && pass "D3: 50/50 Frames empfangen" \
     || { [ "$n" -ge 45 ] 2>/dev/null && warn "D3: nur $n/50 (>=45, Toleranz)" || fail "D3: nur $n/50 Frames"; }
-  # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x22->URB->netdev)
+  # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x25->URB->netdev)
   info "RX-Diagnose: rx_packets=$(ipstat 2) rx_dropped=$(ipstat 4) rx_errors=$(ipstat 3) (Soll: packets=50, dropped=0)"
 }
 
@@ -218,12 +237,14 @@ s4_d5() {
 
 # ---------------------------------------------------------------- Stufe 5
 s5_details() {
-  stage 5 "ip -details: berr-Counter + State"
-  local out; out=$(ip -details link show can0)
-  if echo "$out" | grep -q "berr-counter"; then
-    pass "berr-counter lesbar: $(echo "$out" | grep -o 'berr-counter [^ ]* [^ ]*')"
+  stage 5 "ip -details: frische berr-Counter + State nach 0x25-Re-Init"
+  local out berr
+  out=$(ip -details link show can0)
+  berr=$(echo "$out" | grep -o 'berr-counter tx [0-9]* rx [0-9]*' | head -1)
+  if [ "$berr" = "berr-counter tx 0 rx 0" ]; then
+    pass "berr nach 0x25-Re-Init und Verkehr frisch/sauber: $berr"
   else
-    fail "kein berr-counter in ip -details"
+    fail "berr fehlt oder unerwartet: ${berr:-ENODATA} (erwartet tx 0 rx 0)"
   fi
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "State ERROR-ACTIVE" || fail "State nicht ERROR-ACTIVE"
 }
@@ -276,7 +297,7 @@ s6_busoff() {
   # Wiederherstellung: Re-Init per down/up (sja_full_init nullt TEC+REC)
   run ip link set can0 down
   run ip link set can0 up
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Re-Init (down/up): zurueck in ERROR-ACTIVE (TEC/REC genullt)" \
     || fail "down/up brachte kein ERROR-ACTIVE ($(can_state))"
   warn "Bus-Off-Policy (NOTIFY) und Auto-Recovery sind NUR mit dominanter Stoerung pruefbar (separater manueller Test: CAN_H<->GND kurz oder H<->L bruecken)"
@@ -302,7 +323,7 @@ s7_restart_ms() {
   # restart-ms wirkt nur auf BUS-OFF → Auto-Recovery ist OHNE
   # dominante Stoerung nicht pruefbar (Hinweis, kein FAIL).
   for i in $(seq 1 60); do run cansend can0 123#AA; done
-  sleep 1
+  sleep 2
   st=$(can_state)
   txv=$(ip -details link show can0 2>/dev/null | grep -o 'berr-counter tx [0-9]*' | awk '{print $3}')
   [ "$st" = "ERROR-PASSIVE" ] && pass "erneut ERROR-PASSIVE induziert (TEC=${txv:-?})" \
@@ -311,7 +332,7 @@ s7_restart_ms() {
   sleep 2
   run ip link set can0 down
   run ip link set can0 up
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Re-Init: Normalbetrieb wiederhergestellt" \
     || fail "kein ERROR-ACTIVE nach down/up ($(can_state))"
   run ip link set can0 down
@@ -321,7 +342,7 @@ s7_restart_ms() {
   ask "Kabel dran?"
   sleep 1
   run ip link set can0 type can restart
-  sleep 1
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Normalbetrieb wiederhergestellt" || warn "state $(can_state)"
 }
 
@@ -345,7 +366,8 @@ s8_errframes() {
 
 # ---------------------------------------------------------------- Stufe 9
 s9_loopback() {
-  stage 9 "Loopback (STM+SRR): senden OHNE Bus, Echo exakt 1x"
+  # Option B: kein lokales Echo; ON und OFF erwarten genau ein FW-RX-Echo.
+  stage 9 "Loopback via 0x25: FW-RX-Echo ON/OFF jeweils exakt 1x"
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback on
   run ip link set can0 up
@@ -354,10 +376,10 @@ s9_loopback() {
   sleep 1
   run cansend can0 321#11223344
   wait $cp 2>/dev/null || true
-  local n; n=$(cdump_n "^  can0" "$RUN/lb.candump")
-  if [ "$n" = "1" ]; then pass "Loopback: Frame exakt 1x ohne Bus"
-  elif [ "$n" = "0" ]; then fail "Loopback: Frame kam NICHT zurueck (STM+SRR?)"
-  else fail "Loopback: Frame ${n}x (Doppel-Echo, Unterdrueckung versagt)"; fi
+  local n; n=$(frmn 321 11223344 "$RUN/lb.candump")
+  if [ "$n" = "1" ]; then pass "Loopback ON: genau 1x via FW-RX ohne Bus"
+  elif [ "$n" = "0" ]; then fail "Loopback ON: kein FW-RX-Echo (STM+SRR?)"
+  else fail "Loopback ON: Frame ${n}x statt 1 via FW-RX"; fi
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback off
   run ip link set can0 up
@@ -366,11 +388,11 @@ s9_loopback() {
   sleep 1
   run cansend can0 321#55667788
   wait $c2 2>/dev/null || true
-  n=$(cdump_n "^  can0" "$RUN/lboff.candump")
+  n=$(frmn 321 55667788 "$RUN/lboff.candump")
   if [ "$n" = "1" ]; then
-    pass "Loopback-Off: lokales Echo wieder da (1x)"
+    pass "Loopback OFF: genau 1x via FW-RX (kein lokales Echo)"
   else
-    fail "Loopback-Off: $n Frames statt 1 — gefangene Zeilen:"
+    fail "Loopback OFF: $n Frames statt 1 via FW-RX — gefangene Zeilen:"
     sed 's/^/        /' "$RUN/lboff.candump" 2>/dev/null | head -5
   fi
 }
@@ -404,6 +426,7 @@ s11_3samples() {
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 triple-sampling on
   run ip link set can0 up
+  sleep 2
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "3-Samples @ 500k: akzeptiert + aktiv" \
     || fail "3-Samples @ 500k abgelehnt/kein ACTIVE ($(can_state))"
   run ip link set can0 down
@@ -439,6 +462,44 @@ s12_ts() {
     || warn "fremde-ch-Warnungen im dmesg ($fc)"
 }
 
+# ---------------------------------------------------------------- Stufe 13
+s13_config_op() {
+  stage 13 "Config-Op 0x25: Monitor + 3x 250000 bit/s mit 0x33-Lebensbeweis"
+  local out rc i
+  run ip link set can0 down
+
+  # LETZTE Stufe: die Probe detacht den Kernel-Treiber. FW-Size und MD5
+  # wurden bereits in Stufe 0 gegen die Release-Pins geprueft.
+  out=$(cd "$TESTDIR" && python3 xlcan_probe.py --monitor 2 2>&1)
+  rc=$?
+  echo "$out" >> "$LOG"
+  echo "$out" | tail -20
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.16"; then
+    pass "Probe-Monitor: Ident v0.16 (FW-Size/MD5 in Stufe 0 gruen)"
+  else
+    fail "Probe-Monitor ROT (rc=$rc, Ident v0.16 fehlt oder Transportfehler)"
+    return 1
+  fi
+
+  # Kein Stromzyklus und kein Replug zwischen diesen drei Durchlaeufen.
+  for i in 1 2 3; do
+    info "0x25-Durchlauf $i/3: bitrate=250000, danach 0x33"
+    out=$(cd "$TESTDIR" && python3 xlcan_probe.py --bitrate 250000 2>&1)
+    rc=$?
+    echo "$out" >> "$LOG"
+    echo "$out" | tail -20
+    if [ "$rc" -eq 0 ] &&
+       echo "$out" | grep -q "op 0x25 bitrate=250000 listen=0: GRUEN" &&
+       echo "$out" | grep -q "op 0x33 nach 0x25: GRUEN"; then
+      pass "0x25 Durchlauf $i: r[16]=0 und 0x33 danach GRUEN"
+    else
+      fail "0x25 Durchlauf $i ROT (rc=$rc; Config- oder 0x33-Nachcheck fehlgeschlagen)"
+      return 1
+    fi
+  done
+  warn "Die Probe hat den Kernel-Treiber detacht — fuer weitere Netdev-Tests: Replug oder rmmod xlcan + insmod"
+}
+
 # ---------------------------------------------------------------- main
 FROM=0
 ONLY=""
@@ -450,15 +511,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts)
+STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.11 + xlcan v0.10${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.16 + xlcan v0.16${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"
 
 for i in "${!STAGES[@]}"; do
-  # Stufen-Nummerierung = GEDRUCKTE Nummern (0-12): --only 6 meint
+  # Stufen-Nummerierung = GEDRUCKTE Nummern (0-13): --only 6 meint
   # wirklich Stufe 6 (s6_busoff). Vorher zaehlte das Script 1-basiert
   # (1 = Stufe 0) — off-by-one gegenueber der Ausgabe!
   n=$i

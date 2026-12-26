@@ -15,15 +15,15 @@
  *              Drain-Gate-Pacing ~0.3 ms).
  *
  *   op 0x33 Ident, 0x23 Binaer-TX (16-B-Payload), 0x21 RX-Poll
- *   (20-B-Records), 0x22 Konfig (9 B inkl. Kanal), 0x46 Diagnose
- *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.8.
+ *   (20-B-Records), 0x25 Konfig (9 B inkl. Kanal), 0x46 Diagnose
+ *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.14.
  *
  * DESIGN-REGELN (Projekt-Akte):
  *   - KEIN set_configuration (wedged das Geraet; FW laeuft in Config 2,
  *     der Bootcode in Config 1 - beides ist GATE, nicht Einstellung).
  *   - KEIN op 0x66 / 0x10-0x66 (Soft-Reboot = WD-Reset = RAM-Image weg).
  *   - Bind NUR wenn aktive USB-Config == 2 UND op-0x33-Ident
- *     "openfw" enthaelt UND die Version >= 0.8 ist. Sonst -ENODEV
+ *     "openfw" enthaelt UND die Version >= 0.14 ist. Sonst -ENODEV
  *     (Bootcode gehoert dem fwloader; gleiche VID/PID fuer beide).
  *   - Bulk-Wedge ist der bekannte Fehlermodus: Transport-Resync mit
  *     Drain-Phase, niemals blind weiterschreiben. Heilung: Replug
@@ -71,6 +71,18 @@
  * deklarierte und tatsaechliche Laenge) und unvollständige Antworten nicht
  * mehr als Erfolg werten. TX mit 25-ms-Mindestabstand je Kanal takten,
  * ohne unter cmd_lock zu schlafen; dadurch bleibt der RX-Pfad ungedrosselt.
+ *
+ * v0.13: Config-Op 0x22 -> 0x25, FW-Minimum v0.14. 0x22 ist reserviert
+ * und darf nicht als Host-Kommando gesendet werden.
+ *
+ * v0.14: berr-Snapshotlogik und explizite Start/Stop-Kette mit Config-Op
+ * 0x25 konsolidiert.
+ *
+ * v0.15: Nur der Reply-Read des Config-Ops 0x25 wartet 500 ms auf die
+ * Antwort nach dem Re-Init; alle anderen Op-Timeouts bleiben unveraendert.
+ *
+ * v0.16: Option B — kein lokales TX-Echo mehr. Own-TX wird ausschliesslich
+ * als FW-RX-Record zugestellt; IFF_ECHO bleibt bewusst deaktiviert.
  */
 
 #include <linux/module.h>
@@ -97,7 +109,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.10");
+MODULE_VERSION("0.16");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -116,6 +128,7 @@ MODULE_VERSION("0.10");
 #define XLCAN_CHUNK			64	/* BC_SEND-Chunk (FPGA-FIFO)	*/
 #define XLCAN_REPLY_CAP			512	/* send_reply-Kapazitaet FW	*/
 #define XLCAN_IO_TIMEOUT_MS		50	/* pro Einzel-Read/-Write	*/
+#define XLCAN_CONFIG_REPLY_TMO_MS	500	/* nur 0x25: Reply nach Re-Init */
 #define XLCAN_REPLY_BUDGET_MS		500	/* Budget je Kommando		*/
 #define XLCAN_RESYNC_IDLE_MS		30	/* Drain: 2x Idle-Reads	*/
 /* op 0x21 bei leerem Ring: FW antwortet GAR NICHT (bewiesen 2026-12-22:
@@ -133,7 +146,7 @@ MODULE_VERSION("0.10");
 /* Firmware-ops (slcan_example.c) */
 #define XLCAN_OP_IDENT			0x33
 #define XLCAN_OP_RX_POLL		0x21
-#define XLCAN_OP_CONFIG			0x22
+#define XLCAN_OP_CONFIG			0x25
 #define XLCAN_OP_TX_BIN			0x23
 #define XLCAN_OP_DIAG			0x46
 
@@ -270,8 +283,18 @@ struct xlcan_priv {
 	unsigned long		next_diag;
 
 	u32			cur_bitrate;
-	bool			channel_up;	/* op 0x22 gelaufen		*/
+	bool			channel_up;	/* op 0x25 gelaufen		*/
 	unsigned long		next_tx;	/* fruehester naechster 0x23	*/
+
+	/* Letzter Live-Snapshot des 1-s-Diag-Pollers, nur zur Anzeige.
+	 * Kein Abnahmekriterium darf sich ohne Alterspruefung auf diesen
+	 * Cache stuetzen. Kein on-demand-0x46-Sync in den Gettern: Deren
+	 * Kontext kann atomar sein (Restart-Worker/Netzwerkpfade), URB-Sync
+	 * und Sleep sind dort unzulaessig. diag_seq schuetzt zusammen gehoerige
+	 * Felder vor gemischten Alt/Neu-Lesern. */
+	enum can_state		diag_state;
+	bool			diag_valid;
+	seqcount_t		diag_seq;
 };
 
 
@@ -1036,8 +1059,8 @@ static int xlcan_validate_ctrlmode(struct xlcan_priv *priv, u32 bitrate)
 	return 0;
 }
 
-/* op 0x22: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
- * FW >= 0.8: immer 9 B, das neunte Payload-Byte (cmd[16]) ist priv->ch.
+/* op 0x25: Bitrate + Listen-Only + Bus-Off-Policy + Ctrlmode + Kanal.
+ * FW >= 0.14: immer 9 B, das neunte Payload-Byte (cmd[16]) ist priv->ch.
  * Flags: Bit 0 = listen-only, Bit 1 = 0 (NOTIFY), Bit 2 = loopback,
  * Bit 3 = triple-sampling. Der Re-Init betrifft nur priv->ch. */
 static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
@@ -1058,21 +1081,28 @@ static int xlcan_fw_config(struct xlcan_priv *priv, u32 bitrate)
 	put_unaligned_le32(bitrate, &payload[0]);
 	put_unaligned_le32(flags, &payload[4]);
 	payload[8] = priv->ch;
-	len = xlcan_xfer(priv, XLCAN_OP_CONFIG, payload, 9,
-			 reply, XLCAN_REPLY_CAP);
+	/* 0x25-Antwort kommt erst nach can_init_channel (Teardown-Busy-Wait
+	 * 50 ms + sja_full_init + Engine-Dances ~60 ms). Das 50-ms-Budget
+	 * produziert garantiert -110; die verspaetete Reply kollidiert danach
+	 * mit dem 0x21-Poll (Op-Mismatch 0x25 statt 0x21) -> Desync-Kaskade.
+	 * Bewiesen im Abnahme-Lauf 2026-12-26. Nur dieser Op bekommt 500 ms;
+	 * 0x21/0x23/0x46 behalten ihre bisherigen Timeouts. */
+	len = xlcan_xfer_tmo(priv, XLCAN_OP_CONFIG, payload, 9,
+			     reply, XLCAN_REPLY_CAP,
+			     XLCAN_CONFIG_REPLY_TMO_MS);
 	if (len < 0)
 		return len;
 	if (len != XLCAN_REPLY_HDR + 1 ||
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_CONFIG, len);
 	/* Header-Status (0x03 = reject) und Init-Ergebnis im Payload-
-	 * Byte pruefen (slcan_example.c op 0x22: r[16] = init rc,
+	 * Byte pruefen (slcan_example.c op 0x25: r[16] = init rc,
 	 * 0 = ok, 1 = can_init_channel fehlgeschlagen). */
 	if (reply[2] != 0)
 		return -EIO;
 	if (reply[XLCAN_REPLY_HDR] != 0)
 		return -EIO;
-	/* Der erste TX nach jeder erfolgreichen 0x22-Konfiguration darf
+	/* Der erste TX nach jeder erfolgreichen 0x25-Konfiguration darf
 	 * sofort laufen; das Pacing-Gate startet erst nach diesem TX. */
 	priv->next_tx = 0;
 	return 0;
@@ -1106,7 +1136,8 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_TX_BIN, len);
 	/* Header-Status vor dem Payload auswerten: eine Error-Reply darf
-	 * niemals als parse-OK Submission und lokalem Echo enden. */
+	 * niemals als parse-OK Submission gelten. Das Echo kommt ausschliesslich
+	 * ueber den normalen FW-RX-Pfad. */
 	if (reply[2] != 0)
 		return -EIO;
 	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x23):
@@ -1333,6 +1364,14 @@ static bool xlcan_diag_reply_valid(const u8 *reply, int len)
 	       reply[2] == 0;
 }
 
+/* Snapshot ungueltig machen, ohne mit dem Getter-Leser zu verschmelzen. */
+static void xlcan_diag_invalidate(struct xlcan_priv *priv)
+{
+	write_seqcount_begin(&priv->diag_seq);
+	WRITE_ONCE(priv->diag_valid, false);
+	write_seqcount_end(&priv->diag_seq);
+}
+
 /* Error-Zaehler und berr-Uebergange: die erste gueltige 42-B-Antwort
  * definiert nur die Baseline und erzeugt keine historischen Error-Frames. */
 static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
@@ -1398,8 +1437,32 @@ static void xlcan_diag_apply_errors(struct xlcan_priv *priv, u8 *reply)
 		priv->fw_tx_level = tx_level;
 		priv->fw_rx_level = rx_level;
 	}
+	write_seqcount_begin(&priv->diag_seq);
 	priv->fw_txerr = txerr;
 	priv->fw_rxerr = rxerr;
+
+	switch (reply[XLCAN_REPLY_HDR + XLCAN_DIAG_ERR]) {
+	case 0:
+		if (txerr > 127 || rxerr > 127)
+			priv->diag_state = CAN_STATE_ERROR_PASSIVE;
+		else if (txerr > 95 || rxerr > 95)
+			priv->diag_state = CAN_STATE_ERROR_WARNING;
+		else
+			priv->diag_state = CAN_STATE_ERROR_ACTIVE;
+		break;
+	case 1:
+		priv->diag_state = CAN_STATE_ERROR_PASSIVE;
+		break;
+	case 2:
+		priv->diag_state = CAN_STATE_BUS_OFF;
+		break;
+	default:
+		priv->diag_state = CAN_STATE_MAX;
+		break;
+	}
+	/* Erst nach State und beiden Zahlern ist der Snapshot komplett. */
+	WRITE_ONCE(priv->diag_valid, true);
+	write_seqcount_end(&priv->diag_seq);
 }
 
 /* op 0x46 anwenden: Ring-Ueberlauf (FW-rx-Zaehlerdelta vs. gelieferte
@@ -1424,9 +1487,12 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		(unsigned long long)priv->usb->ltick_resyncs);
 	len = xlcan_xfer(priv, XLCAN_OP_DIAG, &channel, 1,
 			 reply, XLCAN_REPLY_CAP);
-	if (len < 0)
+	if (len < 0) {
+		xlcan_diag_invalidate(priv);
 		return;
+	}
 	if (!xlcan_diag_reply_valid(reply, len)) {
+		xlcan_diag_invalidate(priv);
 		xlcan_reply_format_error(priv, XLCAN_OP_DIAG, len);
 		return;
 	}
@@ -1497,7 +1563,7 @@ static void xlcan_diag_apply(struct xlcan_priv *priv)
 		 * stoppt die TX-Queue; mit gesetztem restart_ms plant der
 		 * Kern den Auto-Restart, sonst erfolgt er per
 		 * "ip link set can0 type can restart"). do_set_mode(CAN_
-		 * MODE_START) macht den bewaehrten vollen 0x22-Re-Init.
+		 * MODE_START) macht den bewaehrten vollen 0x25-Re-Init.
 		 * Mit FW >= v0.3 (NOTIFY-Policy) heilt die FW NICHT mehr
 		 * selbst, der Host ist der einzige Treiber des Recoverys;
 		 * alte FW heilt vorher (State-Meldung dann konservativ). */
@@ -1601,13 +1667,11 @@ static int xlcan_worker(void *data)
 					ndev->stats.tx_bytes += cf->can_dlc;
 					priv->next_tx = jiffies +
 						msecs_to_jiffies(XLCAN_TX_PACING_MS);
-					/* Ohne FW-Loopback Echo lokal erzeugen. Mit
-					 * CAN_CTRLMODE_LOOPBACK kommt das Frame über
-					 * 0x21 zurück; ein zweites Echo waere doppelt. */
-					if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
-						dev_kfree_skb(skb);
-					else
-						netif_rx(skb);
+					/* FW liefert own-TX immer via RX (SJA-Selbstempfang,
+					 * bewiesen 2026-12-26, candump 2x im Normalmodus).
+					 * Treiber macht KEIN lokales Echo; FW-RX ist die
+					 * einzige Echoquelle (Option B). */
+					dev_kfree_skb(skb);
 					tx++;
 					tx_gap = xlcan_tx_gap_ms(priv);
 					/* Höchstens ein outstanding 0x23 je Kanal und
@@ -1698,38 +1762,64 @@ static int xlcan_worker(void *data)
 
 /* ---- Netdev-Operations -------------------------------------------------- */
 
+static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode);
+
 static int xlcan_ndo_open(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct xlcan_usb *usb = priv->usb;
 	int ret;
 
-	/* open_candev() bleibt in worker_lock: Disconnect kann waehrend der
-	 * FW-Config weder den Worker stoppen noch usb/priv freigeben. Der
-	 * Worker ist durch cmd_lock waehrend dieser Config ohnehin serialisiert. */
+	/* open_candev() und die FW-Config bleiben in worker_lock: Disconnect
+	 * kann weder den Worker stoppen noch usb/priv waehrend des Starts
+	 * freigeben. Der Worker ist durch cmd_lock serialisiert. */
 	mutex_lock(&usb->worker_lock);
 	if (usb->disconnecting || !usb->worker) {
 		mutex_unlock(&usb->worker_lock);
 		return -ENODEV;
 	}
-	ret = open_candev(ndev);	/* ruft can_start → MODE_START */
-	if (!ret) {
-		netif_start_queue(ndev);
-		wake_up_process(usb->worker);
+	ret = open_candev(ndev);
+	if (ret) {
+		mutex_unlock(&usb->worker_lock);
+		return ret;
 	}
+
+	/* Kernel 7.0 hat kein can_start(): open_candev() ruft den Mode-
+	 * Callback nicht. Jedes up startet deshalb explizit mit 0x25 die FW
+	 * neu (Counter-Clear und Bitrate) und setzt channel_up erst nach
+	 * Erfolg. Ein fehlgeschlagener Start darf kein operatives up sein. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_START);
+	if (ret) {
+		/* Auch ein fehlgeschlagener Re-Start beendet die alte
+		 * Start-Historie: danach UNKNOWN statt irrefuehrend STOPPED. */
+		priv->channel_up = false;
+		netif_stop_queue(ndev);
+		close_candev(ndev);
+		mutex_unlock(&usb->worker_lock);
+		return ret;
+	}
+	netif_start_queue(ndev);
+	wake_up_process(usb->worker);
 	mutex_unlock(&usb->worker_lock);
-	return ret;
+	return 0;
 }
 
 static int xlcan_ndo_stop(struct net_device *ndev)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
 	struct sk_buff *skb;
+	int ret;
 
 	netif_stop_queue(ndev);
 	while ((skb = skb_dequeue(&priv->txq)))
 		dev_kfree_skb(skb);
-	close_candev(ndev);		/* can_stop → MODE_STOP (Host-Seite) */
+	/* Kernel 7.0: close_candev() ruft weder can_stop() noch MODE_STOP.
+	 * Der Stop bleibt host-seitig ohne 0x25; diag-Invalidation bleibt
+	 * im STOP-Zweig. Ein Fehler darf den Stop nicht abbrechen. */
+	ret = xlcan_do_set_mode(ndev, CAN_MODE_STOP);
+	if (ret)
+		netdev_err(ndev, "CAN MODE_STOP fehlgeschlagen: %d\n", ret);
+	close_candev(ndev);
 	return 0;
 }
 
@@ -1777,11 +1867,14 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		if (ret)
 			return ret;
 		mutex_lock(&priv->usb->cmd_lock);
+		/* Werte der vorherigen Laufphase sind nach Re-Init nicht mehr
+		 * aktuell; cmd_lock serialisiert auch den Seqcount-Writer. */
+		xlcan_diag_invalidate(priv);
 		ret = xlcan_fw_config(priv, priv->cur_bitrate ?: 500000);
 		mutex_unlock(&priv->usb->cmd_lock);
 		if (ret) {
 			netdev_err(ndev,
-				   "op 0x22 (START) fehlgeschlagen: %d\n",
+				   "op 0x25 (START) fehlgeschlagen: %d\n",
 				   ret);
 			return ret;
 		}
@@ -1789,8 +1882,11 @@ static int xlcan_do_set_mode(struct net_device *ndev, enum can_mode mode)
 		netif_wake_queue(ndev);
 		break;
 	case CAN_MODE_STOP:
+		mutex_lock(&priv->usb->cmd_lock);
+		xlcan_diag_invalidate(priv);
+		mutex_unlock(&priv->usb->cmd_lock);
 		/* v0.1-Grenze (dokumentiert): Stop wirkt NUR host-seitig.
-		 * op 0x22 kennt kein "zu" - der CAN-Controller bleibt
+		 * op 0x25 kennt kein "zu" - der CAN-Controller bleibt
 		 * on-bus. Flags Bit 1 steuert seit FW v0.3 die Bus-Off-
 		 * Policy, nicht den Stop. */
 		netif_stop_queue(ndev);
@@ -1819,42 +1915,20 @@ static int xlcan_do_set_bittiming(struct net_device *ndev)
 	priv->cur_bitrate = bitrate;
 	if (priv->channel_up && netif_running(ndev)) {
 		mutex_lock(&priv->usb->cmd_lock);
+		/* Auch dieser 0x25-Reinit macht den bisherigen Snapshot alt. */
+		xlcan_diag_invalidate(priv);
 		ret = xlcan_fw_config(priv, bitrate);
 		mutex_unlock(&priv->usb->cmd_lock);
 	}
 	return ret;
 }
 
-/* op 0x46 lesen und die fuer State/Berr relevanten Nutzdaten zurueckgeben.
- * FW >= 0.8: immer 1 B Kanal anfordern und 42 B Nutzdaten erwarten. */
-static int xlcan_diag_query(struct xlcan_priv *priv, u8 *fw_state,
-			    u8 *txerr, u8 *rxerr)
+/* channel_up bedeutet "op 0x25 war erfolgreich", nicht "netdev laeuft".
+ * Erst die Kombination mit netif_running() ist der aktive Kanal. So bleibt
+ * nach einem bewussten Stop channel_up als Historie fuer STOPPED erhalten. */
+static bool xlcan_channel_active(struct xlcan_priv *priv)
 {
-	u8 *reply = priv->usb->reply_buf;
-	u8 channel = priv->ch;
-	int len;
-
-	*txerr = 0;
-	*rxerr = 0;
-	*fw_state = 0;
-	mutex_lock(&priv->usb->cmd_lock);
-	len = xlcan_xfer(priv, XLCAN_OP_DIAG, &channel, 1, reply,
-			 XLCAN_REPLY_CAP);
-	if (!xlcan_diag_reply_valid(reply, len)) {
-		if (len >= 0)
-			len = xlcan_reply_format_error(priv, XLCAN_OP_DIAG, len);
-		mutex_unlock(&priv->usb->cmd_lock);
-		return len;
-	}
-	/* reply_buf ist geteilt: erst nach dem Kopieren aller Werte
-	 * entsperren, sonst kann ein anderer Kanal die Antwort ueberschreiben. */
-	/* p[3] ist seit dem TX-Completion-Fix der CAN-Fehlerzustand; fuer
-	 * diese bisherige Lifecycle-Pruefung bleibt das Echo in p[24] massgebend. */
-	*fw_state = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_FW_STATE];
-	*txerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_TXERR];
-	*rxerr = reply[XLCAN_REPLY_HDR + XLCAN_DIAG_RXERR];
-	mutex_unlock(&priv->usb->cmd_lock);
-	return 0;
+	return priv->channel_up && netif_running(priv->netdev);
 }
 
 /* IFLA_CAN_BERR_COUNTER: SJA1000 TXERR/RXERR, 0..255. Basis fuer
@@ -1863,17 +1937,24 @@ static int xlcan_do_get_berr_counter(const struct net_device *ndev,
 				     struct can_berr_counter *bec)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
-	u8 fw_state, txerr, rxerr;
-	int ret;
+	unsigned int seq;
+	u8 txerr, rxerr;
+	bool valid;
 
-	if (!priv->channel_up) {
-		bec->txerr = 0;
-		bec->rxerr = 0;
-		return 0;
-	}
-	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
-	if (ret)
-		return ret;
+	if (!xlcan_channel_active(priv))
+		/* Keine erfundenen Nullwerte fuer inaktive Kanaele. */
+		return -EOPNOTSUPP;
+
+	/* Nur der Poller-Snapshot; hier niemals URB-Sync oder Sleep. */
+	do {
+		seq = read_seqcount_begin(&priv->diag_seq);
+		valid = READ_ONCE(priv->diag_valid);
+		txerr = READ_ONCE(priv->fw_txerr);
+		rxerr = READ_ONCE(priv->fw_rxerr);
+	} while (read_seqcount_retry(&priv->diag_seq, seq));
+
+	if (!valid)
+		return -ENODATA;
 	bec->txerr = txerr;
 	bec->rxerr = rxerr;
 	return 0;
@@ -1883,25 +1964,29 @@ static int xlcan_do_get_state(const struct net_device *ndev,
 			      enum can_state *state)
 {
 	struct xlcan_priv *priv = netdev_priv(ndev);
-	u8 fw_state, txerr, rxerr;
-	int ret;
+	enum can_state diag_state;
+	unsigned int seq;
+	bool valid;
 
-	*state = CAN_STATE_ERROR_ACTIVE;
-	if (!priv->channel_up)
+	if (!xlcan_channel_active(priv)) {
+		/* UAPI kennt kein CAN_STATE_UNKNOWN. CAN_STATE_MAX ist der
+		 * Unknown-Sentinel; nach erfolgreicher Start-Historie ist der
+		 * Kanal dagegen nachweislich bewusst gestoppt. */
+		*state = priv->channel_up ? CAN_STATE_STOPPED : CAN_STATE_MAX;
 		return 0;
-	ret = xlcan_diag_query(priv, &fw_state, &txerr, &rxerr);
-	if (ret)
-		return 0;   /* informativ: konservativ ERROR_ACTIVE melden */
+	}
 
-	/* SJA1000-Zaehler-Semantik (CAN-Spec): <96 ACTIVE, 96..127 WARNING,
-	 * >=128 PASSIVE. Bus-Off selbst meldet der Diag-Delta-Pfad per
-	 * can_bus_off(). */
-	if (txerr > 127 || rxerr > 127)
-		*state = CAN_STATE_ERROR_PASSIVE;
-	else if (txerr > 95 || rxerr > 95)
-		*state = CAN_STATE_ERROR_WARNING;
-	else if (fw_state != XLCAN_FW_STATE_OPERATIONAL && fw_state != 0)
-		*state = CAN_STATE_ERROR_WARNING;
+	do {
+		seq = read_seqcount_begin(&priv->diag_seq);
+		valid = READ_ONCE(priv->diag_valid);
+		diag_state = READ_ONCE(priv->diag_state);
+	} while (read_seqcount_retry(&priv->diag_seq, seq));
+
+	if (!valid) {
+		*state = CAN_STATE_MAX;
+		return -ENODATA;
+	}
+	*state = diag_state;
 	return 0;
 }
 
@@ -2073,7 +2158,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* CH0 wird vor dem Ident-Dialog als Transportkontext benoetigt.
-	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.8) alloziert. */
+	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.14) alloziert. */
 	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
 	if (!ndev) {
 		ret = -ENOMEM;
@@ -2118,21 +2203,21 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* Prefix-Gate bestand: jetzt Fail-closed auf das Protokoll-Minimum
-	 * FW >= 0.8 pruefen. Einziger zulaessiger Suffix: "-selftest". */
+	 * FW >= 0.14 pruefen. Einziger zulaessiger Suffix: "-selftest". */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.10 benoetigt "
-			"FW >= v0.8 (op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.16 benoetigt "
+			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
 		goto err_usb;
 	}
-	if (fw_major == 0 && fw_minor < 8) {
+	if (fw_major == 0 && fw_minor < 14) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.10 benoetigt FW >= v0.8 "
-			"(op 0x23 TX), bitte /lib/firmware aktualisieren\n",
+			"FW v%u.%u zu alt: xlcan 0.16 benoetigt FW >= v0.14 "
+			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
 		goto err_usb;
@@ -2157,6 +2242,7 @@ static int xlcan_probe(struct usb_interface *intf,
 		}
 		priv = usb->channels[i];
 		ndev = priv->netdev;
+		seqcount_init(&priv->diag_seq);
 		ndev->netdev_ops = &xlcan_netdev_ops;
 		priv->can.bittiming_const = &xlcan_bittiming_const;
 		priv->can.do_set_bittiming = xlcan_do_set_bittiming;
@@ -2190,6 +2276,9 @@ static int xlcan_probe(struct usb_interface *intf,
 			dev_err(&intf->dev, "register_candev ch%u: %d\n", i, ret);
 			goto err_usb;
 		}
+		/* Option B: der Stack soll kein lokales Echo erwarten. Own-TX
+		 * kommt ausschliesslich als FW-RX-Record zurueck. */
+		ndev->flags &= ~IFF_ECHO;
 		registered++;
 		netdev_info(ndev, "CANcase XL netdev ch%u (FW-Ident: %s)\n",
 			    i, ident);

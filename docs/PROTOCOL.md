@@ -1,11 +1,19 @@
-# xlcan — wire protocol of the openfw firmware v0.9
+# xlcan — wire protocol of the openfw firmware v0.16
 
 This document describes the wire protocol implemented by the openfw
-v0.9 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.9
-requires firmware >= 0.8. The USB transport facts are the proven v0.2
+v0.16 sources (`slcan_example.c`, `usb_transport.c`, `main.c`). xlcan v0.16
+requires firmware >= 0.14. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
-gates are retained only in section 6 (History). The host test suite and
+gates are retained only in section 6 (History). FW v0.14 moves configuration
+from op 0x22 to op 0x25. Op 0x22 is reserved and must never be sent as a
+host command. FW v0.15 additionally drains an active reply with at most
+seven service passes before fetching another command; a still-active reply
+defers the command fetch to the next poll. The 0.3 ms drain gate is
+unchanged and also follows the final chunk of a multi-chunk reply, so the
+next command cannot overtake that chunk. FW v0.16 bounds the RX drain to at
+most 8 frames per channel and superloop pass (16 total across CH0/CH1), so a
+sustained CAN flood cannot starve the USB service. The host test suite and
 `probe-build` pass, while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 FW v0.9 adds optional op 0x48, reports CAN error state in op 0x46 byte [3],
@@ -75,10 +83,10 @@ Total reply length <= 512 B.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.9`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.16`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
-  -> a natural bind gate for the driver. xlcan v0.9 additionally requires
-  a parseable firmware version >= 0.8 after the identity-prefix check.
+  -> a natural bind gate for the driver. xlcan v0.16 additionally requires
+  a parseable firmware version >= 0.14 after the identity-prefix check.
 
 ### op 0x20 — REMOVED in FW v0.8
 - The ASCII slcan TX handler and its parser/formatter were removed in
@@ -156,8 +164,8 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   record with its source channel; uninitialized channels are not polled.
   The record layout is unchanged by xlcan v0.9.
 
-### op 0x22 — configuration
-- Command payload: exactly 9 B for xlcan v0.9:
+### op 0x25 — configuration
+- Command payload: exactly 9 B for xlcan v0.16:
 
 ```
 [0..3] u32 bitrate LE  (0 selects the 500000 bit/s default)
@@ -174,9 +182,16 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   Re-initializing CH0 preserves the direction/warm-value registers of an
   active CH1; the original CH0-only sequence is unchanged when CH1 is off.
   A channel value above 1 is rejected without re-initializing either channel.
-  xlcan v0.9 requests NOTIFY by clearing bit 1 for both channels.
+  xlcan v0.16 requests NOTIFY by clearing bit 1 for both channels.
 - Reply payload: 1 result byte: `0` = ok, `1` = can_init_channel failed,
   `2` = invalid channel (header status stays 0).
+- Op 0x25 replaces the former configuration op 0x22 in FW v0.14. Op 0x22
+  is reserved and must not be used by hosts.
+
+### op 0x22 — RESERVED
+- **Reserviert, niemals als Host-Kommando senden.**
+- Hosts must use op 0x25 for configuration and must never probe or send
+  op 0x22 as a host command.
 
 ### op 0x46 — diagnostics
 - Command: plen = 1 with payload `[0] = channel` (0 = CH0, 1 = CH1).
@@ -277,9 +292,11 @@ Password-free, RAM-only (flash ops 0x15/0x13 unused). Flash risk: none.
 - **TX fallback:** op 0x23 was introduced in FW v0.6 and gained the channel
   byte in v0.7. xlcan v0.5..v0.8 selected it by firmware version and used
   op 0x20 for older firmware. xlcan v0.9 has no ASCII fallback.
-- **op 0x22:** the original payload was 8 B; a missing ninth byte defaulted
-  to CH0. The channel byte was added in v0.7. Bus-off policy bit 1 was
-  added in v0.3; loopback/triple-sampling bits 2/3 in v0.5.
+- **op 0x22 (configuration through v0.13, reserved since v0.14):** the
+  original payload was 8 B; a missing ninth byte defaulted to CH0. The
+  channel byte was added in v0.7. Bus-off policy bit 1 was added in v0.3;
+  loopback/triple-sampling bits 2/3 in v0.5. FW v0.14 moved this command
+  to op 0x25 and reserved op 0x22 for non-host use.
 - **op 0x46:** payloads were 26 B in v0.2, 28 B in v0.3 (TXERR/RXERR), and
   42 B from v0.4 (ECC/ALC and error counters). A channel request byte was
   added in v0.7; older hosts used plen = 0 for CH0. xlcan v0.8 and earlier
