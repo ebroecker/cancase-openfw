@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.15
+# Stack: FW v0.14 (57420 B, md5 69adc4b6e3af7ff86dce13528958be0f) + xlcan v0.16
 # Versions-Disziplin: FW-Ident v0.14, Config-Op 0x25; 0x22 ist reserviert
 # und darf niemals als Host-Kommando gesendet werden.
 # Branch feat/config-op-0x25 ab main 0ed7685.
@@ -72,6 +72,19 @@ ipstat() { # $1 = Spalte (1=bytes 2=packets 3=errors 4=dropped 5=missed 6=mcast)
 # Hilfsfunktion: candump-Zeilen zaehlen (grep -c druckt selbst "0" bei 0 Treffern!)
 cdump_n() { local c; c=$(grep -c "$1" "$2" 2>/dev/null || true); echo "${c:-0}"; }
 
+# Nur exakt ID+Payload zaehlen; Fremd-/Errorframes sind kein Echo.
+frmn() { # $1 = CAN-ID, $2 = Payload kompakt hex, $3 = Datei
+  awk -v id="$1" -v payload="$2" '
+    {
+      line = toupper($0)
+      gsub(/[[:space:]]/, "", line)
+      if (line ~ ("CAN0" toupper(id) "\\[[0-9]+\\]" toupper(payload) "$"))
+        n++
+    }
+    END { print n + 0 }
+  ' "$3"
+}
+
 # ---------------------------------------------------------------- Stufe 0
 s0_prereq() {
   stage 0 "Voraussetzungen (FW-Datei, Modul bauen+signieren+laden, Replug)"
@@ -92,7 +105,7 @@ s0_prereq() {
   fi
   local KO="$REPO/kernel/xlcan/xlcan.ko"
   local ver; ver=$(modinfo -F version "$KO" 2>/dev/null || echo none)
-  [ "$ver" = "0.15" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.15"; return 1; }
+  [ "$ver" = "0.16" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.16"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
   # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
@@ -114,7 +127,7 @@ s0_prereq() {
   # altes Modul raus (0.1f-DKMS-Rest), neues rein
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
-    pass "xlcan v0.15 geladen (insmod)"
+    pass "xlcan v0.16 geladen (insmod)"
   else
     fail "insmod fehlgeschlagen (Signatur/Secure Boot? Details: $LOG)"; return 1
   fi
@@ -353,7 +366,8 @@ s8_errframes() {
 
 # ---------------------------------------------------------------- Stufe 9
 s9_loopback() {
-  stage 9 "Loopback via Config-Op 0x25 (STM+SRR): Echo exakt 1x"
+  # Option B: kein lokales Echo; ON und OFF erwarten genau ein FW-RX-Echo.
+  stage 9 "Loopback via 0x25: FW-RX-Echo ON/OFF jeweils exakt 1x"
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback on
   run ip link set can0 up
@@ -362,10 +376,10 @@ s9_loopback() {
   sleep 1
   run cansend can0 321#11223344
   wait $cp 2>/dev/null || true
-  local n; n=$(cdump_n "^  can0" "$RUN/lb.candump")
-  if [ "$n" = "1" ]; then pass "Loopback: Frame exakt 1x ohne Bus"
-  elif [ "$n" = "0" ]; then fail "Loopback: Frame kam NICHT zurueck (STM+SRR?)"
-  else fail "Loopback: Frame ${n}x (Doppel-Echo, Unterdrueckung versagt)"; fi
+  local n; n=$(frmn 321 11223344 "$RUN/lb.candump")
+  if [ "$n" = "1" ]; then pass "Loopback ON: genau 1x via FW-RX ohne Bus"
+  elif [ "$n" = "0" ]; then fail "Loopback ON: kein FW-RX-Echo (STM+SRR?)"
+  else fail "Loopback ON: Frame ${n}x statt 1 via FW-RX"; fi
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback off
   run ip link set can0 up
@@ -374,11 +388,11 @@ s9_loopback() {
   sleep 1
   run cansend can0 321#55667788
   wait $c2 2>/dev/null || true
-  n=$(cdump_n "^  can0" "$RUN/lboff.candump")
+  n=$(frmn 321 55667788 "$RUN/lboff.candump")
   if [ "$n" = "1" ]; then
-    pass "Loopback-Off: lokales Echo wieder da (1x)"
+    pass "Loopback OFF: genau 1x via FW-RX (kein lokales Echo)"
   else
-    fail "Loopback-Off: $n Frames statt 1 — gefangene Zeilen:"
+    fail "Loopback OFF: $n Frames statt 1 via FW-RX — gefangene Zeilen:"
     sed 's/^/        /' "$RUN/lboff.candump" 2>/dev/null | head -5
   fi
 }
@@ -499,7 +513,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.15${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.14 + xlcan v0.16${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"

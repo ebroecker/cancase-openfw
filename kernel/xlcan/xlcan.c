@@ -80,6 +80,9 @@
  *
  * v0.15: Nur der Reply-Read des Config-Ops 0x25 wartet 500 ms auf die
  * Antwort nach dem Re-Init; alle anderen Op-Timeouts bleiben unveraendert.
+ *
+ * v0.16: Option B — kein lokales TX-Echo mehr. Own-TX wird ausschliesslich
+ * als FW-RX-Record zugestellt; IFF_ECHO bleibt bewusst deaktiviert.
  */
 
 #include <linux/module.h>
@@ -106,7 +109,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.15");
+MODULE_VERSION("0.16");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -1133,7 +1136,8 @@ static int xlcan_fw_tx(struct xlcan_priv *priv, const struct can_frame *cf)
 	    get_unaligned_le32(&reply[12]) != 1)
 		return xlcan_reply_format_error(priv, XLCAN_OP_TX_BIN, len);
 	/* Header-Status vor dem Payload auswerten: eine Error-Reply darf
-	 * niemals als parse-OK Submission und lokalem Echo enden. */
+	 * niemals als parse-OK Submission gelten. Das Echo kommt ausschliesslich
+	 * ueber den normalen FW-RX-Pfad. */
 	if (reply[2] != 0)
 		return -EIO;
 	/* FW-Status steht im PAYLOAD (reply[16], slcan_example.c op 0x23):
@@ -1663,13 +1667,11 @@ static int xlcan_worker(void *data)
 					ndev->stats.tx_bytes += cf->can_dlc;
 					priv->next_tx = jiffies +
 						msecs_to_jiffies(XLCAN_TX_PACING_MS);
-					/* Ohne FW-Loopback Echo lokal erzeugen. Mit
-					 * CAN_CTRLMODE_LOOPBACK kommt das Frame über
-					 * 0x21 zurück; ein zweites Echo waere doppelt. */
-					if (priv->can.ctrlmode & CAN_CTRLMODE_LOOPBACK)
-						dev_kfree_skb(skb);
-					else
-						netif_rx(skb);
+					/* FW liefert own-TX immer via RX (SJA-Selbstempfang,
+					 * bewiesen 2026-12-26, candump 2x im Normalmodus).
+					 * Treiber macht KEIN lokales Echo; FW-RX ist die
+					 * einzige Echoquelle (Option B). */
+					dev_kfree_skb(skb);
 					tx++;
 					tx_gap = xlcan_tx_gap_ms(priv);
 					/* Höchstens ein outstanding 0x23 je Kanal und
@@ -2206,7 +2208,7 @@ static int xlcan_probe(struct usb_interface *intf,
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.15 benoetigt "
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.16 benoetigt "
 			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
@@ -2214,7 +2216,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 	if (fw_major == 0 && fw_minor < 14) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.15 benoetigt FW >= v0.14 "
+			"FW v%u.%u zu alt: xlcan 0.16 benoetigt FW >= v0.14 "
 			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
@@ -2274,6 +2276,9 @@ static int xlcan_probe(struct usb_interface *intf,
 			dev_err(&intf->dev, "register_candev ch%u: %d\n", i, ret);
 			goto err_usb;
 		}
+		/* Option B: der Stack soll kein lokales Echo erwarten. Own-TX
+		 * kommt ausschliesslich als FW-RX-Record zurueck. */
+		ndev->flags &= ~IFF_ECHO;
 		registered++;
 		netdev_info(ndev, "CANcase XL netdev ch%u (FW-Ident: %s)\n",
 			    i, ident);
