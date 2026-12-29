@@ -11,6 +11,7 @@ unsigned host_usb_drain_gate_calls;
 unsigned host_usb_recv_final_pending;
 int host_usb_recv_status;
 uint32_t host_usb_recv_length;
+int host_usb_recv_ready_only;
 int host_usb_send_stall;
 
 static int final_chunk_pending;
@@ -29,6 +30,7 @@ void host_usb_transport_reset(void)
     host_usb_recv_final_pending = 0;
     host_usb_recv_status = 0;
     host_usb_recv_length = 0;
+    host_usb_recv_ready_only = 0;
     host_usb_send_stall = 0;
     final_chunk_pending = 0;
 }
@@ -42,7 +44,7 @@ int host_usb_recv(uint32_t *plen)
         *plen = 0;
         return host_usb_recv_status;
     }
-    *plen = host_usb_recv_length;
+    *plen = host_usb_recv_ready_only ? 1u : host_usb_recv_length;
     host_usb_recv_length = 0; /* command consumed */
     return 0;
 }

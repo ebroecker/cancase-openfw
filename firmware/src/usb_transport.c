@@ -5,6 +5,7 @@
  * naechsten Kommandoabruf.
  */
 #include "cancase/usb_transport.h"
+#include <stdbool.h>
 
 #ifdef HOST_TESTS
 #include "usb_transport_host.h"
@@ -98,28 +99,63 @@ void usb_transport_reply_hdr(uint8_t *r, uint32_t op, uint32_t addr,
 /* ---- RX record ring (callback pushes, op handler drains) ----------------- */
 static uint8_t s_rxq[USB_TRANSPORT_RXQ_N][USB_TRANSPORT_RXQ_REC];
 static volatile uint8_t s_rh, s_rt;             /* head/tail */
+static volatile bool s_rt_locked;               /* un-ACKter Peek-Stage */
 
 void usb_transport_rxq_push(const uint8_t *rec) {
-    uint8_t *s = s_rxq[s_rh];
-    for (unsigned i = 0; i < USB_TRANSPORT_RXQ_REC; i++) s[i] = rec[i];
-    s_rh = (uint8_t)((s_rh + 1u) % USB_TRANSPORT_RXQ_N);   /* overwrite oldest */
-    if (s_rh == s_rt)
+    uint8_t next = (uint8_t)((s_rh + 1u) % USB_TRANSPORT_RXQ_N);
+    uint8_t *s;
+
+    if (next == s_rt) {
+        /* Solange Records un-ACKt gestaged sind, duerfen sie nicht durch
+         * overwrite-oldest verloren gehen. Der Ring bleibt auf 15 nutzbare
+         * Slots begrenzt; zusaetzliche Records werden dann verworfen und
+         * bleiben ueber rx_count/gelieferte Records als Verlust sichtbar. */
+        if (s_rt_locked)
+            return;
         s_rt = (uint8_t)((s_rt + 1u) % USB_TRANSPORT_RXQ_N);
+    }
+    s = s_rxq[s_rh];
+    for (unsigned i = 0; i < USB_TRANSPORT_RXQ_REC; i++) s[i] = rec[i];
+    s_rh = next;
 }
 
-int usb_transport_rxq_drain(uint8_t *out, int max_rec) {
+int usb_transport_rxq_peek(uint8_t *out, int max_rec) {
     int n = 0;
-    while (s_rt != s_rh && n < max_rec) {
-        const uint8_t *s = s_rxq[s_rt];
+    uint8_t tail = s_rt;
+
+    if (max_rec < 0) return 0;
+    while (tail != s_rh && n < max_rec) {
+        const uint8_t *s = s_rxq[tail];
         uint8_t *d = out + (uint32_t)n * USB_TRANSPORT_RXQ_REC;
         for (unsigned i = 0; i < USB_TRANSPORT_RXQ_REC; i++) d[i] = s[i];
         n++;
-        s_rt = (uint8_t)((s_rt + 1u) % USB_TRANSPORT_RXQ_N);
+        tail = (uint8_t)((tail + 1u) % USB_TRANSPORT_RXQ_N);
     }
+    if (n > 0)
+        s_rt_locked = true;
     return n;
 }
 
-void usb_transport_rxq_reset(void) { s_rh = s_rt = 0; }
+void usb_transport_rxq_commit(int n) {
+    uint8_t used = (uint8_t)((uint8_t)(s_rh - s_rt) % USB_TRANSPORT_RXQ_N);
+
+    if (n < 0) return;
+    if ((uint8_t)n > used) n = used;
+    while (n-- > 0)
+        s_rt = (uint8_t)((s_rt + 1u) % USB_TRANSPORT_RXQ_N);
+    s_rt_locked = false;
+}
+
+int usb_transport_rxq_drain(uint8_t *out, int max_rec) {
+    int n = usb_transport_rxq_peek(out, max_rec);
+    usb_transport_rxq_commit(n);
+    return n;
+}
+
+void usb_transport_rxq_reset(void) {
+    s_rh = s_rt = 0;
+    s_rt_locked = false;
+}
 
 void usb_transport_rxq_state(uint8_t *head, uint8_t *tail, uint8_t *used) {
     *head = s_rh; *tail = s_rt;

@@ -1,7 +1,9 @@
 /* Host-side unit tests for the pure candriver functions (no hardware). */
 #include <stdio.h>
 #include <assert.h>
+#include <string.h>
 #include "cancase/candriver.h"
+#include "cancase/led.h"
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { failures++; \
@@ -11,7 +13,7 @@ static int failures;
 enum { TEST_SJA_MOD = 0x00, TEST_SJA_CMR = 0x01, TEST_SJA_SR = 0x02,
        TEST_SJA_IR = 0x03, TEST_SJA_IER = 0x04, TEST_SJA_BTR1 = 0x07,
        TEST_SJA_ALC = 0x0B, TEST_SJA_ECC = 0x0C, TEST_SJA_RXERR = 0x0E,
-       TEST_SJA_TXERR = 0x0F, TEST_SJA_CDR = 0x1F };
+       TEST_SJA_TXERR = 0x0F, TEST_SJA_WIN = 0x10, TEST_SJA_CDR = 0x1F };
 
 static void test_error_decode(void)
 {
@@ -849,6 +851,289 @@ static void test_ch1_path(void)
     /* Ungültige Kanäle werden vor SJA-/Engine-Zugriffen abgelehnt. */
     CHECK(can_init_channel((can_channel_t)2, &cfg) == -1);
 }
+
+static void led_fixture(void)
+{
+    can_test_reset();
+    host_sja_mock_reset();
+    led_test_reset();
+}
+
+static void led_mock_rx(void)
+{
+    can_frame_t frame;
+
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x01; /* RBS */
+    host_sja_regs[0][TEST_SJA_WIN] = 0x08;
+    host_sja_regs[0][TEST_SJA_WIN + 1] = 0x20; /* std ID 0x100 */
+    host_sja_regs[0][TEST_SJA_WIN + 2] = 0x00;
+    CHECK(can_poll_frame(CAN_CH0, &frame));
+}
+
+static void led_mock_tx(void)
+{
+    can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0x5A } };
+
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x0C; /* TBS | TCS */
+    host_sja_regs[0][TEST_SJA_IR] = 0x02; /* TI */
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_OK);
+}
+
+static void test_led_rmw_and_validation(void)
+{
+    uint16_t snapshot[HOST_ENGINE_WINDOW_WORDS];
+    unsigned accesses;
+    bool seen_ch0 = false, seen_ch1 = false;
+
+    led_fixture();
+    *eng16(LED_CH0_ADDR) = 0xA500u;
+    *eng16(LED_CH1_ADDR) = 0x5A00u;
+    *eng16(LED_CH0_ADDR - 2u) = 0x1234u;
+    *eng16(LED_CH0_ADDR + 2u) = 0x5678u;
+
+    led_set(CAN_CH0, LED_RX);
+    CHECK(*eng16(LED_CH0_ADDR) == 0xA501u);
+    led_set(CAN_CH0, LED_TX | LED_ERR);
+    CHECK(*eng16(LED_CH0_ADDR) == 0xA507u);
+    led_clear(CAN_CH0, LED_RX);
+    CHECK(*eng16(LED_CH0_ADDR) == 0xA506u);
+    led_set(CAN_CH1, LED_TX);
+    CHECK(*eng16(LED_CH1_ADDR) == 0x5A02u);
+    CHECK(*eng16(LED_CH0_ADDR - 2u) == 0x1234u);
+    CHECK(*eng16(LED_CH0_ADDR + 2u) == 0x5678u);
+
+    /* Literal address/width/direction checks independent of LED_ADDR(). */
+    CHECK(host_led_access_addr[0] == 0x04000112UL);
+    CHECK(host_led_access_width[0] == 16 && host_led_access_write[0] == 0);
+    CHECK(host_led_access_width[1] == 16 && host_led_access_write[1] == 1);
+    for (unsigned i = 0; i < host_led_access_count &&
+                         i < HOST_LED_ACCESS_LOG_MAX; i++) {
+        CHECK(host_led_access_width[i] == 16);
+        if (host_led_access_addr[i] == 0x04000112UL) seen_ch0 = true;
+        if (host_led_access_addr[i] == 0x04000152UL) seen_ch1 = true;
+        CHECK(host_led_access_addr[i] == 0x04000112UL ||
+              host_led_access_addr[i] == 0x04000152UL);
+    }
+    CHECK(seen_ch0 && seen_ch1);
+
+    accesses = host_led_access_count;
+    memcpy(snapshot, host_engine_window, sizeof snapshot);
+    led_set((can_channel_t)2, LED_RX);
+    led_set(CAN_CH0, 0);
+    led_set(CAN_CH0, 0x08);
+    led_set(CAN_CH1, 0x80);
+    led_clear((can_channel_t)2, LED_RX);
+    led_clear(CAN_CH0, 0);
+    led_clear(CAN_CH0, 0x08);
+    CHECK(host_led_access_count == accesses);
+    CHECK(memcmp(snapshot, host_engine_window, sizeof snapshot) == 0);
+}
+
+static void test_led_driver_set_points(void)
+{
+    can_status_t status;
+    can_frame_t frame = { .id = 0x123, .dlc = 1, .data = { 0x5A } };
+
+    led_fixture();
+    led_mock_rx();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == LED_RX);
+    CHECK(*eng16(LED_CH1_ADDR) == 0);
+
+    led_fixture();
+    led_mock_tx();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_TX) == LED_TX);
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == 0);
+
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_IR] = 0x20; /* BEI */
+    can_get_status(CAN_CH0, &status);
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_TXERR] = 128;
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.err == CAN_ERR_PASSIVE);
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+
+    /* OFF and no-RBS never produce an RX event. */
+    led_fixture();
+    CHECK(!can_poll_frame(CAN_CH0, &frame));
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0;
+    CHECK(!can_poll_frame(CAN_CH0, &frame));
+    CHECK(*eng16(LED_CH0_ADDR) == 0);
+
+    /* Failed TX submission/completion never produces a TX event. */
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0;
+    CHECK(can_send_frame(CAN_CH0, &frame) == CAN_TX_ERR_TBS_TIMEOUT);
+    CHECK((*eng16(LED_CH0_ADDR) & LED_TX) == 0);
+
+    /* CH1 uses its own register in the real driver paths. */
+    led_fixture();
+    can_test_set_state(CAN_CH1, CAN_ST_OPERATIONAL);
+    host_sja_regs[1][TEST_SJA_SR] = 0x01;
+    host_sja_regs[1][TEST_SJA_WIN] = 0x08;
+    host_sja_regs[1][TEST_SJA_WIN + 1] = 0x20;
+    host_sja_regs[1][TEST_SJA_WIN + 2] = 0;
+    CHECK(can_poll_frame(CAN_CH1, &frame));
+    CHECK((*eng16(LED_CH1_ADDR) & LED_RX) == LED_RX);
+    CHECK(*eng16(LED_CH0_ADDR) == 0);
+
+    led_fixture();
+    can_test_set_state(CAN_CH1, CAN_ST_OPERATIONAL);
+    host_sja_regs[1][TEST_SJA_SR] = 0x0C;
+    host_sja_regs[1][TEST_SJA_IR] = 0x02;
+    CHECK(can_send_frame(CAN_CH1, &frame) == CAN_TX_OK);
+    CHECK((*eng16(LED_CH1_ADDR) & LED_TX) == LED_TX);
+    CHECK(*eng16(LED_CH0_ADDR) == 0);
+}
+
+static void test_led_clock_fraction(void)
+{
+    uint32_t ms = 0;
+    uint32_t fraction = 0;
+
+    fraction = hal_led_fraction_step(fraction, &ms);
+    CHECK(ms == 0 && fraction == 1000);
+    fraction = hal_led_fraction_step(fraction, &ms);
+    CHECK(ms == 1 && fraction == 670);
+
+    ms = 0;
+    fraction = 0;
+    for (unsigned i = 0; i < 1330; i++)
+        fraction = hal_led_fraction_step(fraction, &ms);
+    CHECK(ms == 1000 && fraction == 0);
+}
+
+static void test_led_hold_and_error_clear(void)
+{
+    can_status_t status;
+    unsigned accesses;
+
+    /* Completely idle tasks perform no MMIO at all. */
+    led_fixture();
+    led_task();
+    accesses = host_led_access_count;
+    host_led_ms = 1000;
+    led_task();
+    CHECK(host_led_access_count == accesses);
+
+    /* RX hold restarts on every event; cleared idle state stays silent. */
+    led_fixture();
+    led_mock_rx();
+    led_task();
+    host_led_ms = 50;
+    led_mock_rx();
+    led_task();
+    host_led_ms = 124;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == LED_RX);
+    host_led_ms = 125;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == 0);
+    accesses = host_led_access_count;
+    host_led_ms = 1000;
+    led_task();
+    led_task();
+    CHECK(host_led_access_count == accesses);
+
+    /* RX also timestamps the event, not the first observing task. */
+    led_fixture();
+    led_mock_rx();
+    hal_busy_wait_ms(50);
+    led_task();
+    host_led_ms = 74;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == LED_RX);
+    host_led_ms = 75;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == 0);
+
+    /* Busy-wait time counts towards the LED-only millisecond deadline. */
+    led_fixture();
+    led_mock_tx();
+    hal_busy_wait_ms(50);
+    CHECK(host_led_ms == 50);
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_TX) == LED_TX);
+    host_led_ms = 74;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_TX) == LED_TX);
+    hal_busy_wait_ms(1);
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_TX) == 0);
+
+    /* Unrelated ALI does not extend a BEI hold. */
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_IR] = 0x20;
+    can_get_status(CAN_CH0, &status);
+    led_task();
+    host_led_ms = 50;
+    host_sja_regs[0][TEST_SJA_IR] = 0x40;
+    can_get_status(CAN_CH0, &status);
+    led_task();
+    host_led_ms = 74;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+    host_led_ms = 75;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == 0);
+
+    /* BUSOFF entry and recovery before the first task still get a full hold. */
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x80;
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.err == CAN_BUSOFF);
+    host_sja_regs[0][TEST_SJA_SR] = 0;
+    host_sja_regs[0][TEST_SJA_TXERR] = 0;
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.err == CAN_ERR_ACTIVE);
+    hal_busy_wait_ms(50);
+    CHECK(host_led_ms == 50);
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+    host_led_ms = 74;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+    host_led_ms = 75;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == 0);
+
+    /* Persistent bus-off inhibits clear; recovery permits an expired clear. */
+    led_fixture();
+    can_test_set_state(CAN_CH0, CAN_ST_OPERATIONAL);
+    host_sja_regs[0][TEST_SJA_SR] = 0x80;
+    can_get_status(CAN_CH0, &status);
+    led_task();
+    host_led_ms = 500;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == LED_ERR);
+    host_sja_regs[0][TEST_SJA_SR] = 0;
+    can_get_status(CAN_CH0, &status);
+    CHECK(status.err == CAN_ERR_ACTIVE);
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_ERR) == 0);
+
+    /* Unsigned millisecond wrap retains the exact 75 ms hold. */
+    led_fixture();
+    host_led_ms = UINT32_MAX - 50u;
+    led_mock_rx();
+    led_task();
+    host_led_ms = 23;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == LED_RX);
+    host_led_ms = 24;
+    led_task();
+    CHECK((*eng16(LED_CH0_ADDR) & LED_RX) == 0);
+}
 #endif
 
 int main(void)
@@ -905,6 +1190,10 @@ int main(void)
     test_tx_stall_self_heal();
     test_tx_completion();
     test_ch1_path();
+    test_led_rmw_and_validation();
+    test_led_driver_set_points();
+    test_led_clock_fraction();
+    test_led_hold_and_error_clear();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

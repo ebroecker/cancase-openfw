@@ -9,12 +9,18 @@
  * cycles/it), measured with the same 3-instruction-shaped loop below.
  * The volatile counter prevents removal; recalibrate with ltick whenever
  * build flags change (-O level shifts the cycle count!). */
+volatile uint32_t hal_led_ms_now;
+static uint32_t s_led_fraction;
+
 void hal_busy_wait_ms(uint32_t ms)
 {
+    uint32_t wait_ms = ms;
+
     while (ms--) {
         volatile uint32_t n = 6390;   /* ~1 ms at the measured rate */
         while (n--) { }
     }
+    hal_led_ms_now += wait_ms;        /* LED clock only; wait itself unchanged */
 }
 
 /* ---- watchdog ------------------------------------------------------------
@@ -400,10 +406,21 @@ hal_status_t hal_init_step(unsigned step)
     }
 }
 static volatile uint32_t s_ltick;
+
 uint32_t hal_ltick(void)            { return s_ltick; }
 uint32_t hal_ltick_from(uint32_t t) { return s_ltick - t; }
-void hal_ltick_step(void)           { s_ltick++; }   /* called from main loop */
+void hal_ltick_step(void)
+{
+    s_ltick++;
+    /* LED-only clock: fractional 1000/1330 ms per loop pass. Event sites
+     * read hal_led_ms_now directly, so their timestamp needs no function call. */
+    s_led_fraction = hal_led_fraction_step(s_led_fraction, &hal_led_ms_now);
+}
 void hal_ltick_calibrate(void)      { /* TODO: host-raster tie-in */ }
+
+/* Busy waits add their measured milliseconds directly to the same LED-only
+ * clock. Protocol/frame ltick remains unchanged. */
+uint32_t hal_led_millis(void)       { return hal_led_ms_now; }
 
 /* ---- heartbeat (PIO toggle + counter; the PA14 lesson lives here:
  *      ONLY touch pins whose OEM role we have verified. PA14 handling is

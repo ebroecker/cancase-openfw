@@ -26,6 +26,15 @@ void usb_backend_diag_set_init(int hal_rc, uint8_t restore_err);
 void usb_backend_diag_set_can_init(int rc);
 void usb_backend_diag_set_can_init_ch(can_channel_t ch, int rc);
 
+/* op 0x21 ab FW v0.20: Peek+ACK mit Request-ID. Das Kommando enthaelt
+ * nach dem allgemeinen 8-B-Header 9 B Payload; der Reply hat einen
+ * OP21-eigenen 9-B-Header und KEINEN 0x90-Transportheader. */
+#define SLCAN_OP21_CMD_PAYLOAD_LEN  9u
+#define SLCAN_OP21_REPLY_HDR_LEN    9u
+#define SLCAN_OP21_MAX_RECORDS      16u
+#define SLCAN_OP21_REPLY_MAX        (SLCAN_OP21_REPLY_HDR_LEN + \
+                                     SLCAN_OP21_MAX_RECORDS * 20u)
+
 /* op 0x46: 42 B Nutzdaten + 16 B Header = 58 B (ein USB-Chunk). */
 #define SLCAN_DIAG_PAYLOAD_LEN 42u
 #define SLCAN_DIAG_REPLY_LEN   (16u + SLCAN_DIAG_PAYLOAD_LEN)

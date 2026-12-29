@@ -24,12 +24,12 @@ def read_ident(dev):
 
 def dump_records(r):
     """Records wie in der Probe ausgeben; False bei ungueltigem Layout."""
-    n = r[16]
-    if len(r) < 17 + 20 * n:
+    n = r[8]
+    if len(r) != probe.v020.REPLY_HDR_LEN + 20 * n:
         probe.log("RX: ungueltige Record-Laenge got=%d n=%d" % (len(r), n))
         return False
     for k in range(n):
-        rec = r[17 + 20 * k:17 + 20 * (k + 1)]
+        rec = r[9 + 20 * k:9 + 20 * (k + 1)]
         ltick, ch, ext, rtr, dlc, cid = struct.unpack_from("<IBBBBI", rec, 0)
         if dlc > 8:
             probe.log("RX: ungueltiger DLC %u" % dlc)
@@ -86,14 +86,18 @@ def main(argv=None):
         rx_ok = True
         for i in range(3):
             r = safe_send(dev, 0x21, read_timeout_ms=30)
-            if probe._is_idle_rx(dev, r):
-                probe.log("0x21 Poll %d: idle (leerer Ring)" % i)
-            elif r is None or len(r) < 17:
+            if r is None or len(r) < probe.v020.REPLY_HDR_LEN:
                 rx_ok = False
                 probe.log("0x21 Poll %d: keine Antwort" % i)
+            elif r[8] == 0:
+                probe.log("0x21 Poll %d: idle (gueltiger n=0-Reply)" % i)
             elif not dump_records(r):
                 rx_ok = False
+            else:
+                probe.ack_rx(dev, r)
 
+        if not probe._v020_finish_rx(dev):
+            rx_ok = False
         final_ident = read_ident(dev)
         ident_ok = final_ident == probe.EXPECTED_IDENT
         probe.log("ABSCHLUSS: Ident %s" % (final_ident or "<keine Antwort>"))
