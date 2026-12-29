@@ -7,6 +7,7 @@
 #include "cancase/candriver.h"
 #include "cancase/op_dispatch.h"
 #include "cancase/usb_transport.h"
+#include "usb_transport_host.h"
 
 
 static int failures;
@@ -186,6 +187,181 @@ static void t_rx_channel_tags(void)
     usb_transport_rxq_reset();
 }
 
+static uint16_t test_get_le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static void test_op21_push(uint32_t id)
+{
+    can_frame_t f;
+
+    memset(&f, 0, sizeof f);
+    f.id = id;
+    f.dlc = 1;
+    f.data[0] = (uint8_t)id;
+    usb_backend_slcan.on_rx(CAN_CH0, &f);
+}
+
+static int test_op21_exchange_pl2(uint32_t request_id, uint32_t ack_request_id,
+                                  uint8_t max_records, uint8_t *reply,
+                                  uint32_t cap, uint8_t pl2)
+{
+    uint8_t cmd[8 + SLCAN_OP21_CMD_PAYLOAD_LEN] = {0};
+    const uint8_t *fw_reply = (const uint8_t *)host_usb_ctx + 0x524;
+    uint32_t len;
+
+    cmd[0] = 0x21;
+    cmd[4] = pl2;
+    cmd[8] = (uint8_t)request_id;
+    cmd[9] = (uint8_t)(request_id >> 8);
+    cmd[10] = (uint8_t)(request_id >> 16);
+    cmd[11] = (uint8_t)(request_id >> 24);
+    cmd[12] = (uint8_t)ack_request_id;
+    cmd[13] = (uint8_t)(ack_request_id >> 8);
+    cmd[14] = (uint8_t)(ack_request_id >> 16);
+    cmd[15] = (uint8_t)(ack_request_id >> 24);
+    cmd[16] = max_records;
+    memcpy((uint8_t *)host_usb_ctx + 0x24, cmd, sizeof cmd);
+    host_usb_recv_length = sizeof cmd;
+    /* Hardware-Disassembly: BC_RECV liefert 1=ready, nicht sizeof(cmd).
+     * Jeder OP21-Test muss genau diese Semantik durchlaufen. */
+    host_usb_recv_ready_only = 1;
+    usb_backend_slcan.poll();
+    CHECK(host_usb_recv_calls > 0);
+    len = SLCAN_OP21_REPLY_HDR_LEN +
+          (uint32_t)fw_reply[8] * USB_TRANSPORT_RXQ_REC;
+    CHECK(len <= cap);
+    if (len <= cap)
+        memcpy(reply, fw_reply, len);
+    return (int)len;
+}
+
+static int test_op21_exchange(uint32_t request_id, uint32_t ack_request_id,
+                              uint8_t max_records, uint8_t *reply,
+                              uint32_t cap)
+{
+    return test_op21_exchange_pl2(request_id, ack_request_id, max_records,
+                                  reply, cap, SLCAN_OP21_CMD_PAYLOAD_LEN);
+}
+
+static void test_op21_reply_header(const uint8_t *reply, uint32_t request_id,
+                                   uint8_t errcode, uint8_t n)
+{
+    CHECK(test_get_le16(reply) == 0x00A1u);
+    CHECK(test_get_le16(reply + 2) == errcode);
+    CHECK(test_get_le32(reply + 4) == request_id);
+    CHECK(reply[8] == n);
+}
+
+static void t_op21_peek_ack(void)
+{
+    uint8_t reply[SLCAN_OP21_REPLY_MAX];
+    uint8_t first[2 * USB_TRANSPORT_RXQ_REC];
+    uint8_t h, t, u;
+    int len;
+
+    host_usb_transport_reset();
+    CHECK(usb_backend_slcan.init() == 0);
+    test_op21_push(0x100);
+    test_op21_push(0x101);
+    test_op21_push(0x102);
+
+    /* Peek: zwei Records, Tail und Belegung bleiben unveraendert. */
+    len = test_op21_exchange(1, 0, 2, reply, sizeof reply);
+    CHECK(len == 9 + 2 * 20);
+    test_op21_reply_header(reply, 1, 0, 2);
+    CHECK(test_get_le32(reply + 9 + 8) == 0x100);
+    CHECK(test_get_le32(reply + 9 + 20 + 8) == 0x101);
+    memcpy(first, reply + 9, sizeof first);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 3 && t == 0);
+
+    /* Neuer Request ohne ACK: identische Re-Emission, nur ID wird
+     * mitgefuehrt; max_records wird auf den bestehenden Stage nicht
+     * erneut angewandt. */
+    len = test_op21_exchange(2, 0, 16, reply, sizeof reply);
+    CHECK(len == 9 + 2 * 20);
+    test_op21_reply_header(reply, 2, 0, 2);
+    CHECK(memcmp(reply + 9, first, sizeof first) == 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 3 && t == 0);
+
+    /* Falscher ACK ist kein Commit, aber auch diese Re-Emission traegt
+     * ihre neue Request-ID als aktuelle Staging-ID. */
+    len = test_op21_exchange(3, 999, 16, reply, sizeof reply);
+    test_op21_reply_header(reply, 3, 0, 2);
+    CHECK(memcmp(reply + 9, first, sizeof first) == 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 3 && t == 0);
+
+    /* Passender ACK commitet genau den alten Zwei-Record-Block und
+     * peeked anschliessend den verbleibenden Record. */
+    len = test_op21_exchange(4, 3, 2, reply, sizeof reply);
+    CHECK(len == 9 + 20);
+    test_op21_reply_header(reply, 4, 0, 1);
+    CHECK(test_get_le32(reply + 9 + 8) == 0x102);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 1 && t == 2);
+
+    /* ACK des neuen Stages + leerer Folge-Peek; wiederholter alter ACK
+     * darf nichts weiter committen. */
+    len = test_op21_exchange(5, 4, 16, reply, sizeof reply);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 5, 0, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 0 && h == t);
+    len = test_op21_exchange(6, 4, 16, reply, sizeof reply);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 6, 0, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 0 && h == t);
+}
+
+static void t_op21_reject_preserves_stage(void)
+{
+    uint8_t reply[SLCAN_OP21_REPLY_MAX];
+    uint8_t h, t, u;
+    int len;
+
+    host_usb_transport_reset();
+    CHECK(usb_backend_slcan.init() == 0);
+    test_op21_push(0x200);
+    len = test_op21_exchange(10, 0, 1, reply, sizeof reply);
+    test_op21_reply_header(reply, 10, 0, 1);
+
+    /* Auch eine falsche Payload-Laenge wird trotz BC_RECV=1=ready
+     * abgelehnt und veraendert den offenen Stage nicht. Da das Payload-
+     * Layout ungueltig ist, bleibt die Request-ID im Fehler-Reply 0. */
+    len = test_op21_exchange_pl2(99, 0, 1, reply, sizeof reply, 8);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 0, 2, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 1 && t == 0);
+
+    /* Ungueltiges max_records erzeugt einen Fehler-Reply und veraendert
+     * weder Stage-ID noch Records noch Ring-Tail. */
+    len = test_op21_exchange(11, 0, 17, reply, sizeof reply);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 11, 2, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 1 && t == 0);
+
+    /* ID 0 ist reserviert und darf keinen nicht committbaren Stage
+     * erzeugen; auch dieser Fehler laesst den bestehenden Stage unveraendert. */
+    len = test_op21_exchange(0, 0, 1, reply, sizeof reply);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 0, 2, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 1 && t == 0);
+
+    len = test_op21_exchange(12, 10, 1, reply, sizeof reply);
+    CHECK(len == 9);
+    test_op21_reply_header(reply, 12, 0, 0);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 0 && h == t);
+}
+
 static void t_diag_v4_layout(void)
 {
     uint8_t reply[SLCAN_DIAG_REPLY_LEN];
@@ -243,6 +419,8 @@ int main(void)
     t_diag_v4_layout();
     t_tx_trace_reply();
     t_rx_channel_tags();
+    t_op21_peek_ack();
+    t_op21_reject_preserves_stage();
 #endif
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

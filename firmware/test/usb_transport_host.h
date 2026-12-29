@@ -13,6 +13,8 @@ extern unsigned host_usb_drain_gate_calls;
 extern unsigned host_usb_recv_final_pending;
 extern int host_usb_recv_status;
 extern uint32_t host_usb_recv_length;
+/* 1 bildet das reale BC_RECV-Ready-Flag ab (Ausgabe 1 statt voller Laenge). */
+extern int host_usb_recv_ready_only;
 extern int host_usb_send_stall;
 
 void host_usb_transport_reset(void);

@@ -1,4 +1,4 @@
-/* slcan_example.c, Layer 3: binary example app (ops 0x33/21/25/23/46/47/50) over usb_transport.
+/* op_dispatch.c, Layer 3: binary example app (ops 0x33/21/25/23/46/47/50) over usb_transport.
  *
  * Der Bootcode-Transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx-Adressen,
  * Framing/Chunking/Drain-Gate) lebt in usb_transport.c/.h — diese Datei
@@ -14,8 +14,12 @@
  *   op 0x24 counter reset   -> payload = 1 B Kanal, reply = 1 B rc
  *   op 0x48 TX trace        -> payload = 16 B Completion-Snapshot
  *                              (SR/IR/ECC/TEC vorher/nachher/RC), RAM-only
- *   op 0x21 RX POLL         -> reply = {u8 n, n x 20 B: {u32 ltick, u8 ch,
- *                              u8 ext, u8 rtr, u8 dlc, u32 id, u8 data[8]}}
+ *   op 0x21 RX POLL (v0.20) -> OUT-Payload {u32 request_id, u32 ack_request_id,
+ *                              u8 max_records}; Reply = {u16 0x00A1, u16 errcode,
+ *                              u32 request_id, u8 n, n x 20 B Records}.
+ *                              Records: {u32 ltick, u8 ch, u8 ext, u8 rtr,
+ *                              u8 dlc, u32 id, u8 data[8]}. Peek veraendert den
+ *                              Ring-Tail nicht; nur ein passender ACK commitet.
  *   op 0x25 config          -> a = bitrate, b = bit0 listen-only,
  *                              bit1 busoff-policy (v0.3: 1 = AUTO
  *                              default, 0 = NOTIFY/host-controlled),
@@ -26,7 +30,7 @@
  */
 #include "cancase/usb_backend.h"
 #include "cancase/usb_transport.h"
-#include "cancase/slcan_example.h"
+#include "cancase/op_dispatch.h"
 #include "cancase/diag_legacy.h"
 #include "cancase/board_hal.h"
 
@@ -61,6 +65,12 @@ static void slcan_put_le32(uint8_t *p, uint32_t value)
     p[1] = (uint8_t)(value >> 8);
     p[2] = (uint8_t)(value >> 16);
     p[3] = (uint8_t)(value >> 24);
+}
+
+static uint32_t slcan_get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 /* Baut genau den produktiven op-0x46-Reply. Der Host-Test ruft diese
@@ -196,7 +206,21 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
 }
 
 /* ---- backend vtable ------------------------------------------------------ */
-static int slc_init(void) { usb_transport_rxq_reset(); return 0; }
+/* EIN Staging-Slot fuer OP 0x21. Die Records sind Kopien; der Ring-Tail
+ * bleibt bis zum passenden ACK unveraendert. Bei Re-Emission mit neuer
+ * request_id wird nur die Staging-ID mitgefuehrt, niemals der Inhalt. */
+static uint8_t s_op21_records[SLCAN_OP21_MAX_RECORDS * USB_TRANSPORT_RXQ_REC];
+static uint8_t s_op21_staged_n;
+static uint32_t s_op21_staging_id;
+static bool s_op21_staged;
+
+static int slc_init(void) {
+    usb_transport_rxq_reset();
+    s_op21_staged_n = 0u;
+    s_op21_staging_id = 0u;
+    s_op21_staged = false;
+    return 0;
+}
 
 /* ---- op 0x6D: minimal_tx_6d — ALTER DIAGNOSEPFAD (nicht produktiv). ----
  * Portiert aus fw/main.c minimal_tx() (v0.61..v0.73-Ara). Flags =
@@ -306,16 +330,66 @@ static void slc_poll(void) {
         usb_transport_send(r, 17u);
         return;
     }
-    if (op == 0x21u) {                       /* RX poll: drain ring, 20 B/slot */
-        uint8_t recs[USB_TRANSPORT_RXQ_N * USB_TRANSPORT_RXQ_REC];
-        uint8_t r[16 + 1 + USB_TRANSPORT_RXQ_N * 20u];
-        int n = usb_transport_rxq_drain(recs, USB_TRANSPORT_RXQ_N);
+    if (op == 0x21u) {                       /* RX Peek+ACK, 20 B/Record */
+        uint8_t r[SLCAN_OP21_REPLY_MAX];
+        uint32_t request_id = 0u, ack_request_id = 0u;
+        uint8_t max_records = 0u, errcode = 0u;
+        int n = 0;
+
+        /* BC_RECV meldet laut Bootcode-Disassembly nur 1=command-ready,
+         * nicht die Gesamt-Kommandolaenge. Daher plen hier nicht gegen
+         * 8+payload pruefen; pl2 validiert die OP21-Payload wie bei den
+         * anderen Op-Handlern. */
+        if (pl2 == SLCAN_OP21_CMD_PAYLOAD_LEN) {
+            request_id = slcan_get_le32(cmd + 8);
+            ack_request_id = slcan_get_le32(cmd + 12);
+            max_records = cmd[16];
+            /* request_id=0 ist reserviert: ack==0 bedeutet "kein ACK",
+             * ein Stage mit ID 0 koennte sonst niemals commitet werden. */
+            if (request_id == 0u || max_records > SLCAN_OP21_MAX_RECORDS)
+                errcode = 2u;
+        } else {
+            errcode = 2u;
+        }
+
+        if (errcode == 0u) {
+            /* ACK zuerst: genau ein Commit des zuvor gestagten Blocks.
+             * ack==0 oder eine andere ID ist ausdruecklich kein ACK. */
+            if (s_op21_staged && ack_request_id != 0u &&
+                ack_request_id == s_op21_staging_id) {
+                usb_transport_rxq_commit(s_op21_staged_n);
+                s_op21_staged = false;
+                s_op21_staged_n = 0u;
+            }
+
+            if (s_op21_staged) {
+                /* Reply-Verlust/OUT-Retry: identische Records erneut
+                 * senden. max_records wird bis zum ACK nicht neu angewandt. */
+                n = s_op21_staged_n;
+                s_op21_staging_id = request_id;
+            } else {
+                /* Peek kopiert ab Tail, veraendert aber weder Head noch
+                 * Tail. Ein leerer Ring antwortet sofort mit n=0. */
+                n = usb_transport_rxq_peek(s_op21_records, max_records);
+                if (n > 0) {
+                    s_op21_staged_n = (uint8_t)n;
+                    s_op21_staged = true;
+                    s_op21_staging_id = request_id;
+                }
+            }
+        }
+
+        r[0] = (uint8_t)(op | 0x80u);
+        r[1] = (uint8_t)((op | 0x80u) >> 8);
+        r[2] = errcode; r[3] = 0u;
+        slcan_put_le32(r + 4, request_id);
+        r[8] = (uint8_t)n;
         for (int k = 0; k < n; k++)
-            for (int b = 0; b < 20; b++)
-                r[16 + 1 + k * 20u + b] = recs[k * 20u + b];
-        r[16] = (uint8_t)n;
-        usb_transport_reply_hdr(r, op, 0u, 1u + (uint32_t)n * 20u);
-        usb_transport_send(r, 16u + 1u + (uint32_t)n * 20u);
+            for (unsigned b = 0; b < USB_TRANSPORT_RXQ_REC; b++)
+                r[SLCAN_OP21_REPLY_HDR_LEN + k * USB_TRANSPORT_RXQ_REC + b] =
+                    s_op21_records[k * USB_TRANSPORT_RXQ_REC + b];
+        usb_transport_send(r, SLCAN_OP21_REPLY_HDR_LEN +
+                              (uint32_t)n * USB_TRANSPORT_RXQ_REC);
         return;
     }
     /* 0x22 ist reserviert und darf nicht als Host-Kommando verwendet

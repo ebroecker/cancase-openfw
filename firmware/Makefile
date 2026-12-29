@@ -27,7 +27,7 @@ CFLAGS  += $(CFLAGS_EXTRA)
 LDFLAGS := -nostdlib -nostartfiles -T $(LDSCRIPT) \
            -Wl,--gc-sections -Wl,-Map,$(BUILD)/firmware.map
 
-SRCS := src/startup.S src/board_hal.c src/candriver.c src/usb_transport.c \
+SRCS := src/startup.S src/board_hal.c src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/usb_transport.c \
         src/main.c src/op_dispatch.c src/diag_legacy.c
 
 # G0'-EP0-Liveprobe (siehe doc/ bzw. G0P_ANLEITUNG.md): "make EP0_PROBE=1"
@@ -66,11 +66,11 @@ $(BUILD)/firmware.bin: $(BUILD)/firmware.elf
 test:
 	@mkdir -p $(BUILD)
 	gcc -std=c11 -Wall -Wextra -Iinclude -DHOST_TESTS \
-	    src/candriver.c test/hal_stubs.c test/test_candriver.c \
+	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c test/hal_stubs.c test/test_candriver.c \
 	    -o $(BUILD)/test_candriver
 	$(BUILD)/test_candriver
 	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
-	    src/candriver.c src/usb_transport.c src/op_dispatch.c \
+	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/usb_transport.c src/op_dispatch.c \
     src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
 	    test/test_slcan.c \
 	    -o $(BUILD)/test_slcan

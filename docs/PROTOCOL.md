@@ -1,8 +1,8 @@
-# xlcan — wire protocol of the openfw firmware v0.17
+# xlcan — wire protocol of the openfw firmware v0.20
 
 This document describes the wire protocol implemented by the openfw
-v0.17 sources (`op_dispatch.c`, `usb_transport.c`, `main.c`). xlcan v0.16
-requires firmware >= 0.14. The USB transport facts are the proven v0.2
+v0.20 sources (`op_dispatch.c`, `usb_transport.c`, `main.c`). xlcan v0.20
+requires firmware >= 0.20; older OP 0x21 formats are intentionally incompatible. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
 gates are retained only in section 6 (History). FW v0.14 moves configuration
@@ -14,7 +14,8 @@ unchanged and also follows the final chunk of a multi-chunk reply, so the
 next command cannot overtake that chunk. FW v0.16 bounds the RX drain to at
 most 8 frames per channel and superloop pass (16 total across CH0/CH1), so a
 sustained CAN flood cannot starve the USB service. The host test suite and
-`probe-build` pass, while hardware validation is pending.
+the host suites and two normal release builds without probe flags pass,
+while hardware validation is pending.
 Everything else belongs in CONCEPT.md under INTERPRETATION/OPEN.
 FW v0.9 adds optional op 0x48, reports CAN error state in op 0x46 byte [3],
 clears both error counters during reset-mode init, and aborts timed-out and
@@ -28,6 +29,11 @@ otherwise persistent TX stall. Protocol/interface changes require an identity
 version bump; different protocol behavior must never share the same firmware
 identity. The development branch is `feat/fw-v0.17-legacy-port`; the image
 uses v0.17.
+FW v0.20 replaces OP 0x21 with Peek+ACK and request IDs. One staging slot
+re-emits identical records until the matching ACK; only commit moves the RX
+tail. An open stage protects its records from overwrite-oldest. Host retries
+are bounded and use fresh request IDs; late/malformed/coalesced replies are
+fail-closed. All other op formats and USB chunk timing remain unchanged.
 
 ## 1. USB basics
 
@@ -54,6 +60,12 @@ uses v0.17.
   with timeout), and likewise after a desync (2 idle reads).
 
 ## 2. Framing
+
+Implementation note (bootcode disassembly `0x1014d04-0x1014d14`): the
+`BC_RECV` output parameter is a ready flag (`1` = command pending, `0` =
+none), **not** the total command length. Handlers validate the payload via
+the header's `plen`; they must not compare the current
+`usb_transport_poll()` return value with `8 + plen`.
 
 **Command (host -> firmware), 8-byte header + payload:**
 
@@ -85,14 +97,18 @@ bytes for the 0x90 marker (desync guard against garbage), the op echo
 against the command sent, and a payload length that fits the 512-B buffer.
 Total reply length <= 512 B.
 
+**OP 0x21 exception since v0.20:** its reply uses the 9-byte Peek+ACK header
+documented below, not this 16-byte 0x90 header. Every other op retains the
+generic framing.
+
 ## 3. Ops
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.17`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.20`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
-  -> a natural bind gate for the driver. xlcan v0.16 additionally requires
-  a parseable firmware version >= 0.14 after the identity-prefix check.
+  -> a natural bind gate for the driver. xlcan v0.20 additionally requires
+  a parseable firmware version >= 0.20 after the identity-prefix check.
 
 ### op 0x20 — REMOVED in FW v0.8
 - The ASCII slcan TX handler and its parser/formatter were removed in
@@ -162,9 +178,28 @@ The same frame on CH1 changes only byte 3:
   OFF is the fallback if RM cannot be established. Automatic bus-off recovery
   records its result in the same diagnostic field.
 
-### op 0x21 — RX poll
-- Command: plen = 0.
-- Reply payload: `u8 n` (0..16), then n records of 20 B each:
+### op 0x21 — RX Peek+ACK (v0.20)
+- Command: standard 8 B header, `plen = 9`, then:
+
+```
+Offset  0: u32 request_id      LE (host-monotonic, nonzero)
+Offset  4: u32 ack_request_id  LE (0 or unequal staging ID = no ACK)
+Offset  8: u8  max_records     (0..16)
+```
+
+  Complete OUT length is 17 B. Every retry uses a fresh request ID and ACKs
+  only the last completely received and processed reply.
+- Reply: OP21-specific 9 B header, **no 0x90/16 B header**:
+
+```
+Offset 0: u16 0x00a1       LE (0x21 | 0x80)
+Offset 2: u16 errcode      LE (0 = ok)
+Offset 4: u32 request_id   LE (must equal the outstanding OUT ID)
+Offset 8: u8  n            (0..16)
+Offset 9: n records of 20 B; total length exactly 9 + n*20 B
+```
+
+- Each record remains:
 
 ```
 Offset  0: u32 ltick   LE (firmware main-loop counter, about 1330 Hz)
@@ -176,13 +211,29 @@ Offset  8: u32 id      LE (11/29 bit)
 Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
 ```
 
-- Firmware ring: 16 slots shared by both channels, overwrites the oldest on
-  overflow. The firmware polls both initialized channels and tags every
-  record with its source channel; uninitialized channels are not polled.
-  The record layout is unchanged by xlcan v0.9.
+- One staging slot holds up to `max_records`. Peek and send never move the
+  ring tail. A matching ACK commits exactly that stage once; a new peek then
+  starts the next stage. Re-emission without ACK returns identical records
+  and updates only the staging/correlation ID to the new request ID.
+  `max_records` limits only a new peek; a re-emitted older stage may be
+  larger than a newly lowered limit.
+- Empty ring replies immediately with `n=0`. Before a final other op, the
+  host drains with `max_records > 0` through a confirmed `n=0` reply; `n=0`
+  at `max_records=0` is not proof of an empty ring.
+- Firmware ring: 16 slots (15 usable) shared by both channels. Normally the
+  oldest is overwritten on overflow; while a stage is unacknowledged, new
+  records are dropped instead so staged data cannot be overwritten. Non-ACKed
+  stages consume no additional ring capacity.
+- Host validation is fail-closed for wrong op/error/request ID, invalid n,
+  partial replies and trailing/coalesced bytes. A short additional read
+  rejects trailing bytes arriving in the next URB/read before delivery.
+  Nonempty replies are ACKed only after consumer processing (`deliver=` or
+  explicit `ack()`); final drain requires a consumer and never discards
+  silently. Zero-byte timeouts are retried with short bounded backoff; they
+  never update the ACK state.
 
 ### op 0x25 — configuration
-- Command payload: exactly 9 B for xlcan v0.16:
+- Command payload: exactly 9 B for xlcan v0.20:
 
 ```
 [0..3] u32 bitrate LE  (0 selects the 500000 bit/s default)
@@ -199,7 +250,7 @@ Offset 12: u8  data[8] (with dlc < 8 the rest is undefined/0)
   Re-initializing CH0 preserves the direction/warm-value registers of an
   active CH1; the original CH0-only sequence is unchanged when CH1 is off.
   A channel value above 1 is rejected without re-initializing either channel.
-  xlcan v0.16 requests NOTIFY by clearing bit 1 for both channels.
+  xlcan v0.20 requests NOTIFY by clearing bit 1 for both channels.
 - Reply payload: 1 result byte: `0` = ok, `1` = can_init_channel failed,
   `2` = invalid channel (header status stays 0).
 - Op 0x25 replaces the former configuration op 0x22 in FW v0.14. Op 0x22

@@ -16,14 +16,16 @@
  *
  *   op 0x33 Ident, 0x23 Binaer-TX (16-B-Payload), 0x21 RX-Poll
  *   (20-B-Records), 0x25 Konfig (9 B inkl. Kanal), 0x46 Diagnose
- *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.14.
+ *   (42 B inkl. Kanal-Anfrage). Protokoll-Minimum: FW >= 0.20.
+ *   Ausnahme OP 0x21 ab v0.20: 9-B-Reply-Header {u16 0x00A1, u16 errcode,
+ *   u32 request_id, u8 n} statt des allgemeinen 16-B-0x90-Headers.
  *
  * DESIGN-REGELN (Projekt-Akte):
  *   - KEIN set_configuration (wedged das Geraet; FW laeuft in Config 2,
  *     der Bootcode in Config 1 - beides ist GATE, nicht Einstellung).
  *   - KEIN op 0x66 / 0x10-0x66 (Soft-Reboot = WD-Reset = RAM-Image weg).
  *   - Bind NUR wenn aktive USB-Config == 2 UND op-0x33-Ident
- *     "openfw" enthaelt UND die Version >= 0.14 ist. Sonst -ENODEV
+ *     "openfw" enthaelt UND die Version >= 0.20 ist. Sonst -ENODEV
  *     (Bootcode gehoert dem fwloader; gleiche VID/PID fuer beide).
  *   - Bulk-Wedge ist der bekannte Fehlermodus: Transport-Resync mit
  *     Drain-Phase, niemals blind weiterschreiben. Heilung: Replug
@@ -85,6 +87,10 @@
  * v0.16: Option B — kein treiberseitiges TX-Echo. Der CAN-Core-Local-Loopback
  * bleibt SocketCAN-Standard; ein FW-RX-Echo kommt nur bei HW-Loopback ON hinzu
  * (ON=2x, OFF=1x). IFF_ECHO bleibt bewusst deaktiviert.
+ *
+ * v0.20: OP 0x21 ausschliesslich mit FW >= 0.20 als Peek+ACK. Neue 9-B-
+ * Payload und eigener 9-B-Reply-Header mit request_id; bounded Retry bei
+ * got=0, ACK erst nach vollstaendiger Record-Verarbeitung.
  */
 
 #include <linux/module.h>
@@ -111,7 +117,7 @@
 MODULE_AUTHOR("Eduard Broecker");
 MODULE_DESCRIPTION("CANcase XL SocketCAN driver for openfw firmware");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.16");
+MODULE_VERSION("0.20");
 
 /* ---- USB / Protokoll-Konstanten (bewiesene Fakten) -------------------- */
 #define XLCAN_VID			0x1248
@@ -133,11 +139,13 @@ MODULE_VERSION("0.16");
 #define XLCAN_CONFIG_REPLY_TMO_MS	500	/* nur 0x25: Reply nach Re-Init */
 #define XLCAN_REPLY_BUDGET_MS		500	/* Budget je Kommando		*/
 #define XLCAN_RESYNC_IDLE_MS		30	/* Drain: 2x Idle-Reads	*/
-/* op 0x21 bei leerem Ring: FW antwortet GAR NICHT (bewiesen 2026-12-22:
- * -110 neben STATS verloren=0). Kurzer Timeout, damit der Worker
- * bei Lastpausen nicht 50 ms pro Leer-Poll blockiert (FW-Ring fasst
- * nur 80 ms Verkehr @200 fps). */
+/* OP 0x21 antwortet seit v0.20 auch bei leerem Ring sofort mit n=0.
+ * Der kurze Timeout gilt nur fuer einen tatsächlich ausbleibenden Reply;
+ * got=0 wird mit frischer Request-ID bounded wiederholt. */
 #define XLCAN_RX_POLL_TMO_MS		20
+#define XLCAN_RX_RETRY_MAX		3
+#define XLCAN_RX_RETRY_BACKOFF_MS	2
+#define XLCAN_RX_TRAILING_TMO_MS	1
 /* Idle-Backoff-Deckel (Fix v0.1m, D5-Rerun: 1 Frame im Burst-Start-
  * Uebergang, Backoff stand auf 50 ms). Der FW-Ring fasst nur 80 ms
  * Verkehr @200 fps; die Detektionslatenz im Leerlauf darf dem Backoff
@@ -154,8 +162,11 @@ MODULE_VERSION("0.16");
 
 #define XLCAN_CMD_PAYLOAD_MAX		16	/* groesster Op: 0x23 TX */
 #define XLCAN_TX_BIN_LEN		16	/* op 0x23: feste Payload	*/
+#define XLCAN_OP21_CMD_PAYLOAD_LEN	9	/* request_id, ack_id, max_records */
+#define XLCAN_OP21_REPLY_HDR		9	/* op|0x80, errcode, request_id, n */
+#define XLCAN_OP21_REPLY_MAGIC		0x00A1
 #define XLCAN_REC_LEN			20	/* RX-Record (FW rxq)		*/
-#define XLCAN_RXQ_SLOTS			16	/* FW-Ring (ueberschreibt alt)	*/
+#define XLCAN_RXQ_SLOTS			16	/* FW-Ring, max_records max. 16	*/
 #define XLCAN_DIAG_LEN			42	/* op-0x46-Nutzdaten ab FW 0.8 */
 #define XLCAN_DIAG_TXERR		26
 #define XLCAN_DIAG_RXERR		27
@@ -247,6 +258,26 @@ struct xlcan_usb {
 	u32			rx_urb_submitted;
 	u32			rx_urb_timeouts;
 	u32			rx_foreign_ch;
+
+	/* OP-0x21-Peek+ACK, ausschliesslich unter cmd_lock. Jede OUT-
+	 * Submission bekommt eine frische ID (0 ist reserviert). Last
+	 * complete wird erst nach vollstaendiger Record-Verarbeitung
+	 * gesetzt und vom naechsten OUT als ack_request_id verwendet. */
+	u32			rx_next_request_id;
+	u32			rx_outstanding_id;
+	u32			rx_last_complete_id;
+	u32			rx_retry_count;
+	bool			rx_outstanding;
+	bool			rx_last_complete_valid;
+
+	/* Replikat des EINEN un-ACKten FW-Stage. Nach einem teilweisen
+	 * Delivery-Fehler werden identische Records anhand aller 20 B
+	 * dedupliziert; erst wenn jeder Record zugestellt wurde, darf der
+	 * naechste OUT ACKt. */
+	u8			rx_retry_records[XLCAN_RXQ_SLOTS][XLCAN_REC_LEN];
+	u8			rx_retry_delivered[XLCAN_RXQ_SLOTS];
+	u8			rx_retry_n;
+	bool			rx_retry_valid;
 
 	/* EIN FW-ltick fuer beide Kanaele. Alle Felder werden nur vom
 	 * RX-Worker unter cmd_lock verwendet; t_ref_ns ist CLOCK_REALTIME. */
@@ -526,11 +557,12 @@ static void xlcan_rx_urb_complete(struct urb *urb)
 }
 
 static int xlcan_rx_urb_wait(struct xlcan_priv *priv, struct urb *urb,
-			     int *actual)
+			     int *actual, int timeout_ms, bool count_timeout)
 {
 	unsigned long remaining;
 	int ret;
 
+	*actual = 0;
 	reinit_completion(&priv->usb->rx_done);
 	priv->usb->rx_urb_error = 0;
 	ret = usb_submit_urb(urb, GFP_KERNEL);
@@ -540,51 +572,175 @@ static int xlcan_rx_urb_wait(struct xlcan_priv *priv, struct urb *urb,
 	}
 	priv->usb->rx_urb_submitted++;
 	remaining = wait_for_completion_timeout(&priv->usb->rx_done,
-			msecs_to_jiffies(XLCAN_RX_POLL_TMO_MS));
+			msecs_to_jiffies(timeout_ms));
 	if (!remaining) {
-		/* Kill synchronisiert auch einen spaeten Callback, bevor
-		 * Completion oder Puffer wiederverwendet werden. */
+		/* Status VOR dem Kill sichern. usb_kill_urb() erzeugt beim
+		 * Selbst-Unlink typischerweise -ENOENT; das ist hier kein
+		 * Geraetefehler. Andere vor/nach dem Kill gemeldete Fehler
+		 * bleiben dagegen verbindlich. */
+		ret = READ_ONCE(priv->usb->rx_urb_error);
 		usb_kill_urb(urb);
 		*actual = urb->actual_length;
-		priv->usb->rx_urb_timeouts++;
+		if (ret == 0) {
+			ret = READ_ONCE(priv->usb->rx_urb_error);
+			if (ret == -ENOENT)
+				ret = 0;
+		}
+		if (ret)
+			return ret == -ETIMEDOUT ? -EIO : ret;
+		if (count_timeout)
+			priv->usb->rx_urb_timeouts++;
 		return -ETIMEDOUT;
 	}
 	ret = priv->usb->rx_urb_error;
 	if (ret) {
 		usb_kill_urb(urb);
-		return ret;
+		*actual = urb->actual_length;
+		/* Nur wait_for_completion_timeout() darf als retryfaehiger
+		 * Leer-Timeout gelten, niemals ein URB-eigener Timeout-Status. */
+		return ret == -ETIMEDOUT ? -EIO : ret;
 	}
 	*actual = urb->actual_length;
 	return 0;
 }
 
+static u32 xlcan_rx_alloc_request_id(struct xlcan_usb *usb)
+{
+	u32 id = usb->rx_next_request_id + 1;
+
+	/* request_id=0 ist fuer den Host reserviert/ungueltig; beim Wrap
+	 * wird sie uebersprungen. ack_request_id=0 bedeutet weiterhin
+	 * ausdruecklich "kein ACK". */
+	if (id == 0)
+		id = 1;
+	usb->rx_next_request_id = id;
+	usb->rx_outstanding_id = id;
+	usb->rx_outstanding = true;
+	return id;
+}
+
 static int xlcan_rx_cmd_submit(struct xlcan_priv *priv)
 {
+	struct xlcan_usb *usb = priv->usb;
+	u32 request_id = xlcan_rx_alloc_request_id(usb);
+	u32 ack_id = usb->rx_last_complete_valid ?
+		     usb->rx_last_complete_id : 0;
 	int actual = 0;
 	int ret;
 
-	put_unaligned_le16(XLCAN_OP_RX_POLL, &priv->usb->cmd_buf[0]);
-	put_unaligned_le16(0, &priv->usb->cmd_buf[2]);
-	put_unaligned_le32(0, &priv->usb->cmd_buf[4]);
-	usb_fill_bulk_urb(priv->usb->rx_cmd_urb, priv->usb->udev,
-			  usb_sndbulkpipe(priv->usb->udev, XLCAN_EP_OUT),
-			  priv->usb->cmd_buf, XLCAN_CMD_HDR,
+	put_unaligned_le16(XLCAN_OP_RX_POLL, &usb->cmd_buf[0]);
+	put_unaligned_le16(0, &usb->cmd_buf[2]);
+	put_unaligned_le32(XLCAN_OP21_CMD_PAYLOAD_LEN, &usb->cmd_buf[4]);
+	put_unaligned_le32(request_id, &usb->cmd_buf[8]);
+	put_unaligned_le32(ack_id, &usb->cmd_buf[12]);
+	usb->cmd_buf[16] = XLCAN_RXQ_SLOTS;
+	usb_fill_bulk_urb(usb->rx_cmd_urb, usb->udev,
+			  usb_sndbulkpipe(usb->udev, XLCAN_EP_OUT),
+			  usb->cmd_buf, XLCAN_CMD_HDR + XLCAN_OP21_CMD_PAYLOAD_LEN,
 			  xlcan_rx_urb_complete, priv);
-	ret = xlcan_rx_urb_wait(priv, priv->usb->rx_cmd_urb, &actual);
-	if (ret || actual != XLCAN_CMD_HDR) {
-		/* Wie xlcan_cmd_send(): Fehler unveraendert an den Worker
-		 * reichen; kein zusaetzlicher Drain und kein geaendertes
-		 * Retry-/Timing-Verhalten. */
+	ret = xlcan_rx_urb_wait(priv, usb->rx_cmd_urb, &actual,
+				XLCAN_RX_POLL_TMO_MS, true);
+	if (ret || actual != XLCAN_CMD_HDR + XLCAN_OP21_CMD_PAYLOAD_LEN) {
+		usb->rx_outstanding = false;
 		return ret ? ret : -EIO;
 	}
 	return 0;
 }
 
-/* Wie xlcan_reply_recv(), aber mit dem einen preallocated IN-URB. Die
- * erste Submission nutzt den vollen Reply-Puffer; weitere Chunk-Reads
- * verwenden den Rest. Das 500-ms-Gesamtbudget und 20-ms-Einzel-Timeout
- * bleiben wie bisher. */
-static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
+/* OP21-eigener Parser: 9-B-Header, Request-ID und exakte Record-Laenge.
+ * 1 = vollstaendig, 0 = weitere Bytes noetig, -EPROTO = Desync.
+ * Eine fremde/spaete Request-ID wird niemals als eigene Antwort
+ * akzeptiert und loest kein Delivery und kein ACK-Update aus. */
+static int xlcan_rx_reply_check(struct xlcan_priv *priv, u32 request_id,
+				const u8 *buf, int got, int cap)
+{
+	struct xlcan_usb *usb = priv->usb;
+	u16 errcode;
+	u8 n;
+	int expected;
+
+	if (got < XLCAN_OP21_REPLY_HDR)
+		return 0;
+	if (get_unaligned_le16(&buf[0]) != XLCAN_OP21_REPLY_MAGIC) {
+		dev_err_ratelimited(&usb->intf->dev,
+			"0x21-Desync (Op %04X statt 00A1), Resync\n",
+			get_unaligned_le16(&buf[0]));
+		goto desync;
+	}
+	errcode = get_unaligned_le16(&buf[2]);
+	if (errcode != 0) {
+		dev_err_ratelimited(&usb->intf->dev,
+			"0x21-FW-Fehler errcode=%u, Resync\n", errcode);
+		goto desync;
+	}
+	if (get_unaligned_le32(&buf[4]) != request_id) {
+		dev_err_ratelimited(&usb->intf->dev,
+			"0x21-Request-ID-Mismatch (%u statt %u), Resync\n",
+			get_unaligned_le32(&buf[4]), request_id);
+		goto desync;
+	}
+	n = buf[8];
+	if (n > XLCAN_RXQ_SLOTS) {
+		dev_err_ratelimited(&usb->intf->dev,
+			"0x21 ungueltige Record-Zahl %u, Resync\n", n);
+		goto desync;
+	}
+	expected = XLCAN_OP21_REPLY_HDR + n * XLCAN_REC_LEN;
+	if (expected > cap)
+		goto desync;
+	if (got > expected) {
+		dev_err_ratelimited(&usb->intf->dev,
+			"0x21 trailing/coalesced Bytes (%d statt %d), Resync\n",
+			got, expected);
+		goto desync;
+	}
+	return got == expected ? 1 : 0;
+
+desync:
+	usb->need_drain = true;
+	return -EPROTO;
+}
+
+/* Ein exakt passender Short-Read kann bereits gueltig wirken, obwohl
+ * trailing Bytes erst im naechsten URB liegen. Vor Delivery/ACK genau ein
+ * kurzer Leseversuch: Timeout ohne Bytes = sauber, jede andere Zahl/Fehler
+ * = fail-closed. */
+static int xlcan_rx_trailing_check(struct xlcan_priv *priv, u32 request_id,
+				   u8 *buf, int got)
+{
+	struct xlcan_usb *usb = priv->usb;
+	int complete = got;
+	int actual = 0;
+	int ret;
+
+	usb_fill_bulk_urb(usb->rx_reply_urb, usb->udev,
+			  usb_rcvbulkpipe(usb->udev, XLCAN_EP_IN),
+			  buf + got, XLCAN_REPLY_CAP - got,
+			  xlcan_rx_urb_complete, priv);
+	ret = xlcan_rx_urb_wait(priv, usb->rx_reply_urb, &actual,
+				XLCAN_RX_TRAILING_TMO_MS, false);
+	got += actual;
+	if (ret == -ETIMEDOUT && actual == 0)
+		return complete;
+	if (ret < 0 && ret != -ETIMEDOUT) {
+		usb->need_drain = true;
+		return ret;
+	}
+	if (got == complete)
+		return complete; /* zero-length URB, keine trailing Bytes */
+	ret = xlcan_rx_reply_check(priv, request_id, buf, got,
+				   XLCAN_REPLY_CAP);
+	if (ret >= 0) {
+		usb->need_drain = true;
+		return -EPROTO;
+	}
+	return ret;
+}
+
+/* Wie xlcan_reply_recv(), aber mit dem einen preallocated IN-URB und dem
+ * OP21-Parser. Das 500-ms-Gesamtbudget und 20-ms-Einzel-Timeout bleiben
+ * fuer einen Versuch erhalten; Retries werden von xlcan_rx_xfer() bounded. */
+static int xlcan_rx_reply_recv(struct xlcan_priv *priv, u32 request_id)
 {
 	u8 *buf = priv->usb->reply_buf;
 	unsigned long deadline =
@@ -599,15 +755,19 @@ static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 				  usb_rcvbulkpipe(priv->usb->udev, XLCAN_EP_IN),
 				  buf + got, XLCAN_REPLY_CAP - got,
 				  xlcan_rx_urb_complete, priv);
-		ret = xlcan_rx_urb_wait(priv, priv->usb->rx_reply_urb, &actual);
+		ret = xlcan_rx_urb_wait(priv, priv->usb->rx_reply_urb, &actual,
+					XLCAN_RX_POLL_TMO_MS, true);
+		/* Auch Fehler-/Timeout-URBs koennen bereits Bytes geliefert
+		 * haben. Niemals daraus einen sauberen got=0-Retry machen. */
+		got += actual;
 		if (ret == -ETIMEDOUT) {
-			got += actual;
-			ret = xlcan_reply_check(priv, XLCAN_OP_RX_POLL, buf, got,
-						XLCAN_REPLY_CAP);
+			ret = xlcan_rx_reply_check(priv, request_id, buf, got,
+						   XLCAN_REPLY_CAP);
 			if (ret < 0)
 				return ret;
 			if (ret > 0)
-				return got;
+				return xlcan_rx_trailing_check(priv, request_id,
+							       buf, got);
 			break;
 		}
 		if (ret == -EPIPE) {
@@ -624,13 +784,12 @@ static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 			priv->usb->need_drain = true;
 			return ret;
 		}
-		got += actual;
-		ret = xlcan_reply_check(priv, XLCAN_OP_RX_POLL, buf, got,
-					XLCAN_REPLY_CAP);
+		ret = xlcan_rx_reply_check(priv, request_id, buf, got,
+					   XLCAN_REPLY_CAP);
 		if (ret < 0)
 			return ret;
 		if (ret > 0)
-			return got;
+			return xlcan_rx_trailing_check(priv, request_id, buf, got);
 	}
 
 	/* Keine Bytes = normaler Timeout. Jede begonnene, aber nicht
@@ -646,19 +805,48 @@ static int xlcan_rx_reply_recv(struct xlcan_priv *priv)
 
 static int xlcan_rx_xfer(struct xlcan_priv *priv)
 {
-	int ret;
+	struct xlcan_usb *usb = priv->usb;
+	int ret = 0;
 
-	if (priv->usb->need_drain) {
+	if (usb->need_drain) {
 		ret = xlcan_drain(priv);
 		if (ret)
 			return ret;
 	}
-	ret = xlcan_rx_cmd_submit(priv);
-	if (ret) {
-		priv->usb->need_drain = true;
-		return ret;
+
+	/* Genau ein ausstehender OP21. Bei got=0 wird mit kurzer Pause und
+	 * frischer request_id wiederholt; ack_request_id bleibt dabei der
+	 * letzte vollstaendig empfangene+verarbeitete Reply. Peek macht den
+	 * Retry idempotent. Spaete/fremde IDs sieht der Parser als Desync. */
+	for (int attempt = 0; attempt < XLCAN_RX_RETRY_MAX; attempt++) {
+		ret = xlcan_rx_cmd_submit(priv);
+		if (ret) {
+			usb->need_drain = true;
+			return ret;
+		}
+		ret = xlcan_rx_reply_recv(priv, usb->rx_outstanding_id);
+		if (ret >= 0)
+			return ret;
+		if (ret != -ETIMEDOUT) {
+			usb->rx_outstanding = false;
+			return ret;
+		}
+
+		usb->rx_retry_count++;
+		if (attempt + 1 < XLCAN_RX_RETRY_MAX) {
+			msleep(XLCAN_RX_RETRY_BACKOFF_MS);
+			continue;
+		}
+
+		/* Kein Reply nach dem bounded Retry: der Stage ist weiterhin
+		 * un-ACKt und damit unbedenklich. Vor jedem anderen Op bzw.
+		 * naechsten Poll quarantine/drainen, damit ein Spaetreply nie
+		 * blind zugeordnet wird. */
+		usb->rx_outstanding = false;
+		usb->need_drain = true;
+		return -ETIMEDOUT;
 	}
-	return xlcan_rx_reply_recv(priv);
+	return -ETIMEDOUT;
 }
 
 static void xlcan_rx_urb_kill(struct xlcan_usb *usb)
@@ -1204,95 +1392,181 @@ static void xc_ltick_resync(struct xlcan_usb *usb, u32 ltick,
 	usb->ltick_resyncs++;
 }
 
-/* op 0x21: bis zu 16 Records (je 20 B) ziehen und als SKB einliefern.
- * Rueckgabe: gelieferte Frames oder -errno. */
+/* op 0x21: bis zu 16 Records (je 20 B) peeked und als SKB einliefern.
+ * Rueckgabe: Record-Zahl n aus dem Wire-Reply oder -errno. ACK erst, wenn
+ * jeder Record des identischen Stage zugestellt oder bereits dedupliziert
+ * wurde. Das Replikat verhindert Verlust und Duplikate nach NET_RX_DROP. */
 static int xlcan_fw_rx_poll(struct xlcan_priv *priv)
 {
 	struct xlcan_usb *usb = priv->usb;
 	u8 *reply = usb->reply_buf;
+	struct sk_buff *skbs[XLCAN_RXQ_SLOTS] = { NULL };
+	struct xlcan_priv *targets[XLCAN_RXQ_SLOTS] = { NULL };
+	u8 dlcs[XLCAN_RXQ_SLOTS] = { 0 };
 	ktime_t host_now = 0;
 	bool ts_enabled = READ_ONCE(ltick_ts);
-	int len, k, n, delivered = 0;
+	int len, k, n, ret;
 
-	/* priv ist der Transportkontext (CH0); die Records werden unten
-	 * unabhängig davon auf ihr jeweiliges Ziel-Netdev verteilt. */
 	len = xlcan_rx_xfer(priv);
 	if (len < 0)
 		return len;
-	if (len < XLCAN_REPLY_HDR + 1)
+	if (len < XLCAN_OP21_REPLY_HDR) {
+		usb->rx_outstanding = false;
 		return xlcan_reply_format_error(priv, XLCAN_OP_RX_POLL, len);
-	if (reply[2] != 0)
-		return -EIO;
-	n = reply[XLCAN_REPLY_HDR];
+	}
+	n = reply[8];
 	if (n > XLCAN_RXQ_SLOTS ||
-	    len != XLCAN_REPLY_HDR + 1 + n * XLCAN_REC_LEN ||
-	    get_unaligned_le32(&reply[12]) != 1 + n * XLCAN_REC_LEN)
+	    len != XLCAN_OP21_REPLY_HDR + n * XLCAN_REC_LEN ||
+	    get_unaligned_le16(&reply[0]) != XLCAN_OP21_REPLY_MAGIC ||
+	    get_unaligned_le16(&reply[2]) != 0 ||
+	    get_unaligned_le32(&reply[4]) != usb->rx_outstanding_id) {
+		usb->rx_outstanding = false;
 		return xlcan_reply_format_error(priv, XLCAN_OP_RX_POLL, len);
+	}
 
 	if (!ts_enabled) {
-		/* Beim Wieder-Aktivieren nicht mit einem alten Anker starten. */
 		usb->ltick_valid = false;
 	} else if (n > 0) {
-		/* Ein Host-Bezug je Reply; die erste Reply nutzt noch den
-		 * Fallback in xc_ltick_to_ktime(), bevor unten re-sync't wird. */
 		host_now = ktime_get_real();
 	}
 
+	/* Eine Re-Emission muss byte-identisch zum offenen Replikat sein.
+	 * Kanal-/DLC-Fehler werden vor jeder Allocation oder Delivery ROT. */
+	if (usb->rx_retry_valid && usb->rx_retry_n != n) {
+		ret = -EPROTO;
+		goto err_protocol;
+	}
 	for (k = 0; k < n; k++) {
-		const u8 *rec = &reply[XLCAN_REPLY_HDR + 1 +
+		const u8 *rec = &reply[XLCAN_OP21_REPLY_HDR +
 				      k * XLCAN_REC_LEN];
 		struct xlcan_priv *target;
+		u8 ch = rec[4];
+
+		if (usb->rx_retry_valid &&
+		    memcmp(rec, usb->rx_retry_records[k], XLCAN_REC_LEN) != 0) {
+			ret = -EPROTO;
+			goto err_protocol;
+		}
+		if (usb->rx_retry_valid && usb->rx_retry_delivered[k])
+			continue;
+		if (rec[7] > CAN_MAX_DLEN) {
+			ret = -EPROTO;
+			goto err_protocol;
+		}
+		if (ch >= usb->num_channels || !usb->channels[ch]) {
+			usb->rx_foreign_ch++;
+			ret = -EPROTO;
+			goto err_protocol;
+		}
+		target = usb->channels[ch];
+		targets[k] = target;
+		if (!netif_running(target->netdev)) {
+			ret = -ENETDOWN;
+			goto err_protocol;
+		}
+	}
+
+	/* Neuen Stage als Replikat sichern, bevor irgendein Fehler nach
+	 * teilweiser Delivery den ACK verhindert. */
+	if (!usb->rx_retry_valid && n > 0) {
+		usb->rx_retry_n = n;
+		usb->rx_retry_valid = true;
+		memset(usb->rx_retry_delivered, 0,
+		       sizeof(usb->rx_retry_delivered));
+		for (k = 0; k < n; k++)
+			memcpy(usb->rx_retry_records[k],
+			       &reply[XLCAN_OP21_REPLY_HDR + k * XLCAN_REC_LEN],
+			       XLCAN_REC_LEN);
+	}
+
+	/* Nur noch nicht zugestellte Records allozieren und fuellen. */
+	for (k = 0; k < n; k++) {
+		const u8 *rec = &reply[XLCAN_OP21_REPLY_HDR +
+				      k * XLCAN_REC_LEN];
+		struct xlcan_priv *target = targets[k];
 		struct can_frame *cf;
 		struct sk_buff *skb;
 		u32 id = get_unaligned_le32(&rec[8]);
 		u8 ext = rec[5], rtr = rec[6], dlc = rec[7];
-		u8 ch = rec[4];
 
-		if (ch >= usb->num_channels || !usb->channels[ch]) {
-			usb->rx_foreign_ch++;
-			dev_warn_ratelimited(&usb->intf->dev,
-				"RX-Record mit unbekanntem ch=%u verworfen\n", ch);
+		if (usb->rx_retry_valid && usb->rx_retry_delivered[k])
 			continue;
-		}
-		target = usb->channels[ch];
-		if (!netif_running(target->netdev)) {
-			target->netdev->stats.rx_dropped++;
-			continue;
-		}
-		if (dlc > CAN_MAX_DLEN)
-			dlc = CAN_MAX_DLEN;
 		skb = alloc_can_skb(target->netdev, &cf);
-		if (!skb)
-			break;
+		if (!skb) {
+			ret = -ENOMEM;
+			goto err_free;
+		}
+		skbs[k] = skb;
 		cf->can_id = id;
 		if (ext)
 			cf->can_id |= CAN_EFF_FLAG;
 		if (rtr)
 			cf->can_id |= CAN_RTR_FLAG;
 		cf->can_dlc = dlc;
+		dlcs[k] = dlc;
 		memcpy(cf->data, &rec[12], CAN_MAX_DLEN);
 		if (ts_enabled) {
-			/* Software-Timestamp in CLOCK_REALTIME, kein Delivery-
-			 * Time- oder HW-Timestamp-Mechanismus. */
 			skb->tstamp = xc_ltick_to_ktime(usb,
 					get_unaligned_le32(&rec[0]), host_now);
 			skb->tstamp_type = SKB_CLOCK_REALTIME;
 		}
-		netif_rx(skb);
+	}
+
+	for (k = 0; k < n; k++) {
+		struct xlcan_priv *target = targets[k];
+		struct sk_buff *skb;
+
+		if (usb->rx_retry_valid && usb->rx_retry_delivered[k])
+			continue;
+		skb = skbs[k];
+		if (!skb) {
+			ret = -EIO;
+			goto err_free;
+		}
+		ret = netif_rx(skb);
+		/* netif_rx nimmt das SKB in beiden Faellen; nur noch nicht
+		 * zugestellte Eintraege duerfen unten freed werden. */
+		skbs[k] = NULL;
+		if (ret != NET_RX_SUCCESS) {
+			target->netdev->stats.rx_dropped++;
+			ret = -ENOBUFS;
+			goto err_free;
+		}
+		usb->rx_retry_delivered[k] = 1;
 		target->netdev->stats.rx_packets++;
-		target->netdev->stats.rx_bytes += dlc;
+		target->netdev->stats.rx_bytes += dlcs[k];
 		target->delivered_since_diag++;
-		delivered++;
 	}
 	if (ts_enabled && n > 0) {
-		const u8 *last = &reply[XLCAN_REPLY_HDR + 1 +
+		const u8 *last = &reply[XLCAN_OP21_REPLY_HDR +
 					(n - 1) * XLCAN_REC_LEN];
 
-		/* Erst nach allen Records: ein Re-Sync und hoechstens ein
-		 * Raten-Update je Reply, niemals je Frame eines Bursts. */
 		xc_ltick_resync(usb, get_unaligned_le32(&last[0]), host_now);
 	}
-	return delivered;
+
+	/* Alle Records sind jetzt entweder neu zugestellt oder nachweislich
+	 * bereits dedupliziert. Erst jetzt wird der naechste OUT ACKt. */
+	usb->rx_last_complete_id = usb->rx_outstanding_id;
+	usb->rx_last_complete_valid = true;
+	usb->rx_outstanding = false;
+	usb->rx_retry_count = 0;
+	usb->rx_retry_valid = false;
+	usb->rx_retry_n = 0;
+	memset(usb->rx_retry_delivered, 0,
+	       sizeof(usb->rx_retry_delivered));
+	return n;
+
+err_protocol:
+	usb->rx_outstanding = false;
+	if (ret == -EPROTO)
+		usb->need_drain = true;
+	goto err_free;
+
+err_free:
+	for (k = 0; k < XLCAN_RXQ_SLOTS; k++)
+		if (skbs[k])
+			dev_kfree_skb(skbs[k]);
+	return ret;
 }
 
 static void xlcan_emit_error(struct xlcan_priv *priv, canid_t error_class,
@@ -2163,7 +2437,7 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* CH0 wird vor dem Ident-Dialog als Transportkontext benoetigt.
-	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.14) alloziert. */
+	 * CH1 wird erst nach bestandenem FW-Gate (>= 0.20) alloziert. */
 	ndev = alloc_candev(sizeof(struct xlcan_priv), 0);
 	if (!ndev) {
 		ret = -ENOMEM;
@@ -2208,21 +2482,23 @@ static int xlcan_probe(struct usb_interface *intf,
 	}
 
 	/* Prefix-Gate bestand: jetzt Fail-closed auf das Protokoll-Minimum
-	 * FW >= 0.14 pruefen. Einziger zulaessiger Suffix: "-selftest". */
+	 * FW >= 0.20 pruefen. Einziger zulaessiger Suffix: "-selftest".
+	 * Aeltere FW sprechen das neue OP-0x21-Format nicht und werden
+	 * ausdruecklich nicht kompatibel betrieben. */
 	ident_fields = sscanf(ident, "openfw cancase-openfw v%u.%u",
 			      &fw_major, &fw_minor);
 	if (ident_fields != 2 || !xlcan_fw_version_token_valid(ident)) {
 		dev_err(&intf->dev,
-			"FW-Ident '%s' ohne parsebare Version: xlcan 0.16 benoetigt "
-			"FW >= v0.14 (op 0x25 Config), bitte /lib/firmware aktualisieren\n",
+			"FW-Ident '%s' ohne parsebare Version: xlcan 0.20 benoetigt "
+			"FW >= v0.20 (OP21 Peek+ACK), bitte /lib/firmware aktualisieren\n",
 			ident);
 		ret = -ENODEV;
 		goto err_usb;
 	}
-	if (fw_major == 0 && fw_minor < 14) {
+	if (fw_major == 0 && fw_minor < 20) {
 		dev_err(&intf->dev,
-			"FW v%u.%u zu alt: xlcan 0.16 benoetigt FW >= v0.14 "
-			"(op 0x25 Config), bitte /lib/firmware aktualisieren\n",
+			"FW v%u.%u zu alt: xlcan 0.20 benoetigt FW >= v0.20 "
+			"(OP21 Peek+ACK), bitte /lib/firmware aktualisieren\n",
 			fw_major, fw_minor);
 		ret = -ENODEV;
 		goto err_usb;

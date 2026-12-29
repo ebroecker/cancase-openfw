@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW v0.17.
+"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW v0.20.
 
 PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x25/
 0x23/0x24/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
 Kernelbeteiligung. Nutzt die ueber 60 Laeufe bewaehrte Transportlogik aus
 ep0_probe.py (0x90-Marker-
-Scan, Chunk-Akkumulation, Drain). KEIN set_configuration, KEIN op 0x66.
+Scan, Chunk-Akkumulation, Drain). OP 0x21 nutzt ab v0.20 stattdessen den
+eigenen 9-B-Peek+ACK-Header aus lib/python/v020_peek_ack.py.
+KEIN set_configuration, KEIN op 0x66.
 
 Nutzung:
     sudo python3 xlcan_probe.py                       # Ident + Diag
@@ -21,6 +23,11 @@ import time
 import argparse
 import atexit
 import struct
+from pathlib import Path
+
+# Produktions-Peek+ACK-Pump gemeinsam mit den Offline-/Soak-Tests nutzen.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib" / "python"))
+import v020_peek_ack as v020
 
 try:
     import usb.core
@@ -32,7 +39,7 @@ except ImportError:
 VID, PID = 0x1248, 0x1001
 EP_OUT, EP_IN = 0x01, 0x81
 CFG_REQUIRED = 2
-EXPECTED_IDENT = "openfw cancase-openfw v0.17"
+EXPECTED_IDENT = "openfw cancase-openfw v0.20"
 REPLY_CAP = 512
 DRAIN_MAX_READS = 8
 IO_TIMEOUT_MS = 200
@@ -134,8 +141,8 @@ def _drain_in(dev):
 
 
 def _retryable_op(op):
-    """Nur seiteneffektfreie Ops wiederholen: 0x21 verbraucht RX-Records,
-    0x46 liest clear-on-read IR, 0x25/0x23 haben ebenso externe Effekte."""
+    """Nur seiteneffektfreie Generic-Ops wiederholen. OP21 läuft separat
+    als Peek+ACK; 0x46 liest clear-on-read IR, 0x25/0x23 haben Effekte."""
     return op in (0x33, 0x48)
 
 
@@ -147,6 +154,7 @@ def _reset_last_reply(dev):
     dev._xlcan_last_reply_len = None
     dev._xlcan_last_read_timeout = False
     dev._xlcan_last_write_error = None
+    dev._xlcan_last_error = None
 
 
 def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
@@ -215,15 +223,146 @@ def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
     return None
 
 
+def _v020_pump(dev):
+    """Pro Device genau eine Request-/ACK-Sequenz fuer OP 0x21."""
+    pump = getattr(dev, "_xlcan_v020_pump", None)
+    if pump is not None:
+        return pump
+
+    def write(cmd):
+        try:
+            return dev.write(EP_OUT, cmd, IO_TIMEOUT_MS)
+        except usb.core.USBError as e:
+            dev._xlcan_last_write_error = e
+            raise
+
+    def read(timeout_ms):
+        try:
+            chunk = bytes(dev.read(EP_IN, REPLY_CAP, timeout_ms))
+        except usb.core.USBError as e:
+            if _is_timeout(e):
+                dev._xlcan_last_read_timeout = True
+                raise TimeoutError() from e
+            raise
+        dev._xlcan_last_got = getattr(dev, "_xlcan_last_got", 0) + len(chunk)
+        return chunk
+
+    pump = v020.PeekAckPump(write, read)
+    dev._xlcan_v020_pump = pump
+    return pump
+
+
+def validate_rx_reply(reply):
+    """Validate OP21 framing and every record before consumer/ACK."""
+    if reply is None or len(reply) < v020.REPLY_HDR_LEN:
+        raise ValueError("short OP21 reply")
+    op, errcode, _request_id = struct.unpack_from("<HHI", reply, 0)
+    if op != v020.OP_RX_REPLY or errcode != 0:
+        raise ValueError("OP21 op/errcode mismatch")
+    n = reply[8]
+    if n > v020.MAX_RECORDS or len(reply) != 9 + n * v020.RECORD_LEN:
+        raise ValueError("OP21 count/length mismatch")
+    for k in range(n):
+        rec = reply[9 + k * 20:9 + (k + 1) * 20]
+        if rec[7] > 8:
+            raise ValueError("OP21 invalid DLC %u" % rec[7])
+    return n
+
+
+def ack_rx(dev, reply):
+    """ACK only after the consumer accepted all records of this reply."""
+    pump = getattr(dev, "_xlcan_v020_pump", None)
+    if pump is None:
+        raise ValueError("OP21 ACK without pump")
+    request_id = struct.unpack_from("<I", reply, 4)[0]
+    pump.ack(v020.parse_reply(reply, request_id))
+
+
+def _log_delivered_records(records):
+    """Final-drain default consumer: validate and log instead of discard."""
+    for rec in records:
+        if len(rec) != 20 or rec[7] > 8:
+            raise ValueError("invalid final-drain record")
+        ltick, ch, ext, rtr, dlc, cid = struct.unpack_from("<IBBBBI", rec, 0)
+        log("RX final-drain: tick=%d ch=%d id=0x%X ext=%d rtr=%d dlc=%d "
+            "data=%s" % (ltick, ch, cid, ext, rtr, dlc,
+                         rec[12:12 + dlc].hex().upper()))
+
+
+def _send_op21(dev, read_timeout_ms):
+    """OP21 exclusively via bounded Peek+ACK; never via generic 0x90 retry."""
+    pump = _v020_pump(dev)
+    try:
+        reply = pump.poll(timeout_ms=(read_timeout_ms or
+                                     v020.DEFAULT_TIMEOUT_MS))
+    except v020.PeekAckTimeout:
+        dev._xlcan_last_read_timeout = True
+        dev._xlcan_desync = True  # late reply quarantine before the next op
+        return None
+    except v020.PeekAckReplyError as e:
+        dev._xlcan_last_error = str(e)
+        log("WARN: OP21 Reply-Validierung: %s" % e)
+        dev._xlcan_desync = True
+        return None
+    except v020.PeekAckError as e:
+        dev._xlcan_last_error = str(e)
+        dev._xlcan_last_read_timeout = False
+        log("WARN: OP21 Transport: %s" % e)
+        dev._xlcan_desync = True
+        return None
+    try:
+        validate_rx_reply(reply.raw)
+    except ValueError as e:
+        dev._xlcan_last_error = str(e)
+        dev._xlcan_desync = True
+        log("WARN: OP21 Record-Validierung: %s" % e)
+        return None
+    dev._xlcan_last_got = len(reply.raw)
+    dev._xlcan_last_reply_op = 0x21
+    dev._xlcan_last_reply_len = len(reply.raw) - v020.REPLY_HDR_LEN
+    return reply.raw
+
+
+def _v020_finish_rx(dev, deliver=None):
+    """Vor finalem 0x46/Ident: consumern und bis bestätigtem n=0 drainen."""
+    # Auch ein Lauf ohne vorherigen RX-Poll muss einen etwaigen FW-Stage
+    # aus einer frueheren Session durch einen echten n=0-Reply ausschliessen.
+    pump = _v020_pump(dev)
+    if deliver is None:
+        deliver = _log_delivered_records
+    if getattr(dev, "_xlcan_desync", False):
+        if not _drain_in(dev):
+            return False
+        pump.abort()  # Quarantaene abgeschlossen, aber niemals ACK nachholen
+        dev._xlcan_desync = False
+    try:
+        pump.drain_until_empty(timeout_ms=v020.DEFAULT_TIMEOUT_MS,
+                               deliver=deliver)
+    except (v020.PeekAckError, usb.core.USBError, ValueError) as e:
+        log("WARN: OP21 Abschluss-Drain: %s" % e)
+        dev._xlcan_desync = True
+        return False
+    return True
+
+
 def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
             reply_budget_s=None):
-    """Seiteneffektfreie Ops mit genau einem Retry nach sauberem Drain."""
+    """Generic Ops mit einem Retry; OP21 separat als idempotenter Peek+ACK."""
     _reset_last_reply(dev)
     if getattr(dev, "_xlcan_desync", False):
         log("WARN: Transport desynchronisiert — Drain vor neuem Kommando")
         if not _drain_in(dev):
             return None
+        pump = getattr(dev, "_xlcan_v020_pump", None)
+        if pump is not None:
+            pump.abort()  # nur Host-Korrelation nach Quarantaene loeschen
         dev._xlcan_desync = False
+
+    if op == 0x21:
+        if payload:
+            raise ValueError("OP21 v0.20 accepts no additional payload")
+        dev._xlcan_last_op = op
+        return _send_op21(dev, read_timeout_ms)
 
     for attempt in range(2):
         try:
@@ -253,11 +392,12 @@ def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
 
 
 def _is_idle_rx(dev, r):
-    """Nur reiner 0x21-Read-Timeout ohne Bytes ist bekanntes Idle."""
-    return (r is None and
-            getattr(dev, "_xlcan_last_op", None) == 0x21 and
-            getattr(dev, "_xlcan_last_read_timeout", False) and
-            getattr(dev, "_xlcan_last_got", 0) == 0)
+    """v0.20: Leerer Ring ist ein gueltiger n=0-Reply, niemals got=0.
+
+    Die Funktion bleibt fuer Aufrufer-Kompatibilitaet, klassifiziert aber
+    keinen Timeout mehr als Idle. Idle wird am Reply mit n==0 erkannt.
+    """
+    return False
 
 
 def tx_payload_from_slcan(line):
@@ -452,9 +592,9 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
 
     def dump_records(r):
         nonlocal delivered
-        n = r[16]
+        n = r[8]
         for k in range(n):
-            rec = r[17 + 20 * k:17 + 20 * (k + 1)]
+            rec = r[9 + 20 * k:9 + 20 * (k + 1)]
             ltick, ch, ext, rtr, dlc, cid = struct.unpack_from(
                 "<IBBBBI", rec, 0)
             data = rec[12:12 + dlc]
@@ -528,29 +668,29 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
                         % r[16])
                     log_tx_trace(dev)
 
-            # RX-Poll: nur der Leer-Poll bekommt einen kurzen Read-Timeout.
+            # RX-Poll: n=0 ist eine gueltige Leer-Antwort; got=0 nach
+            # bounded Retry ist ein Transport-Timeout und kein Idle.
             rx_now = time.monotonic()
             if not flood_watch or rx_now >= next_rx:
                 if flood_watch:
                     next_rx = rx_now + 0.020
                 r = send_op(dev, 0x21, read_timeout_ms=30)
-                if _is_idle_rx(dev, r):
-                    idle_polls += 1
-                    event_log("0x21: idle (leerer Ring, bekanntes FW-Verhalten)")
-                elif r is None or len(r) < 17:
+                if r is None or len(r) < v020.REPLY_HDR_LEN:
                     timeouts += 1
-                    event_log("0x21: keine Antwort (Transport?)")
+                    event_log("0x21: keine Antwort nach Peek+ACK-Retry")
                     if not p50_done:
                         p50_done = True
                         measure_p50(dev, 200,
                                     ms_now() if flood_watch else None)
                 else:
                     polls += 1
-                    n = r[16]
+                    n = r[8]
                     if n:
                         dump_records(r)
                     else:
                         empty += 1
+                        idle_polls += 1
+                    ack_rx(dev, r)
             time.sleep(0.001 if flood_watch else poll_ms / 1000.0)
     except usb.core.USBError as e:
         if not _is_flood_write(dev, e):
@@ -680,14 +820,14 @@ def main():
     if args.rx:
         for i in range(args.rx):
             r = send_op(dev, 0x21)
-            if r is None or len(r) < 17:
+            if r is None or len(r) < v020.REPLY_HDR_LEN:
                 log("op 0x21 Poll %d: keine Antwort" % i)
                 urteil.append("0x21 ROT")
                 break
-            n = r[16]
+            n = r[8]
             if n:
                 for k in range(n):
-                    rec = r[17 + 20 * k:17 + 20 * (k + 1)]
+                    rec = r[9 + 20 * k:9 + 20 * (k + 1)]
                     ltick, ch, ext, rtr, dlc, cid = struct.unpack_from(
                         "<IBBBBI", rec, 0)
                     data = rec[12:12 + dlc]
@@ -697,6 +837,7 @@ def main():
                          data.hex().upper()))
             else:
                 time.sleep(0.2)
+            ack_rx(dev, r)
         urteil.append("0x21 GRUEN" if r is not None else "0x21 ROT")
 
     # Monitor-Modus: Dauerbetrieb (die Treiber-Schleife in Python)
@@ -717,8 +858,13 @@ def main():
             log("HINWEIS: %d Frames im FW-Ring verloren — beim Treiber "
                 "waere das rx_dropped (fast_poll_ms senken hilft)" % lost)
 
-    # 0x46 Diagnose (immer, ausser nach sauber erkanntem Flut-Tod)
-    r = (None if getattr(dev, "_xlcan_flood_dead_ms", None) is not None
+    # Vor finalem 0x46 muss der letzte Peek mit n=0 bestaetigt sein.
+    rx_clean = _v020_finish_rx(dev)
+    if not rx_clean:
+        urteil.append("0x21 Abschluss-Drain ROT")
+    # 0x46 Diagnose (nicht nach Flut-Tod oder offenem/unsauberem Stage)
+    r = (None if (not rx_clean or
+                  getattr(dev, "_xlcan_flood_dead_ms", None) is not None)
          else send_op(dev, 0x46, b"\0"))
     if r is not None and len(r) >= 16 + 42:
         p = r[16:]

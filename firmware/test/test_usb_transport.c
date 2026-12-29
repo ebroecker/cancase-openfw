@@ -196,6 +196,63 @@ static void test_rx_ring(void)
     CHECK(u == 0);
 }
 
+static void test_rx_peek_commit(void)
+{
+    uint8_t rec[USB_TRANSPORT_RXQ_REC];
+    uint8_t out[USB_TRANSPORT_RXQ_N * USB_TRANSPORT_RXQ_REC];
+    uint8_t h, t, u;
+
+    usb_transport_rxq_reset();
+    for (int k = 0; k < 4; k++) {
+        memset(rec, 0, sizeof rec);
+        rec[0] = (uint8_t)(0x20 + k);
+        usb_transport_rxq_push(rec);
+    }
+
+    CHECK(usb_transport_rxq_peek(out, 2) == 2);
+    CHECK(out[0] == 0x20 && out[USB_TRANSPORT_RXQ_REC] == 0x21);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 4 && t == 0); /* Peek konsumiert nichts. */
+    CHECK(usb_transport_rxq_peek(out, 2) == 2 && out[0] == 0x20);
+
+    usb_transport_rxq_commit(2);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 2 && t == 2);
+    CHECK(usb_transport_rxq_peek(out, 16) == 2);
+    CHECK(out[0] == 0x22 && out[USB_TRANSPORT_RXQ_REC] == 0x23);
+
+    /* Commit ist auf die tatsaechliche Belegung begrenzt, kein Unterlauf. */
+    usb_transport_rxq_commit(99);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 0 && h == t);
+    usb_transport_rxq_commit(1);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == 0 && h == t);
+
+    /* Ein un-ACKter Stage darf auch bei Vollauslastung nicht durch
+     * overwrite-oldest ueberschrieben werden. Neue Records werden dann
+     * verworfen; Tail und die bereits gestagten Bytes bleiben stabil. */
+    usb_transport_rxq_reset();
+    for (int k = 0; k < 3; k++) {
+        memset(rec, 0, sizeof rec);
+        rec[0] = (uint8_t)(0x40 + k);
+        usb_transport_rxq_push(rec);
+    }
+    CHECK(usb_transport_rxq_peek(out, 2) == 2);
+    for (int k = 0; k < 30; k++) {
+        memset(rec, 0, sizeof rec);
+        rec[0] = (uint8_t)(0x80 + k);
+        usb_transport_rxq_push(rec);
+    }
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(u == USB_TRANSPORT_RXQ_N - 1 && t == 0);
+    CHECK(usb_transport_rxq_peek(out, 2) == 2);
+    CHECK(out[0] == 0x40 && out[USB_TRANSPORT_RXQ_REC] == 0x41);
+    usb_transport_rxq_commit(2);
+    usb_transport_rxq_state(&h, &t, &u);
+    CHECK(t == 2 && u == USB_TRANSPORT_RXQ_N - 3);
+}
+
 int main(void)
 {
     test_command_fetch();
@@ -204,6 +261,7 @@ int main(void)
     test_max_reply_drains_within_bound();
     test_stalled_drain_is_bounded();
     test_rx_ring();
+    test_rx_peek_commit();
 
     printf(failures ? "FAILURES: %d\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;

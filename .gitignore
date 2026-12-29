@@ -1,5 +1,9 @@
 # Build artifacts
 build/
+# Lokale Hardware-/Testartefakte, nicht versionieren
+artifacts/
+# Lokaler Root-Backup alter Diagnostic-Builds, niemals Acceptance-Image
+build-probe-ALT-nicht-flashen/
 *.o
 *.ko
 *.mod

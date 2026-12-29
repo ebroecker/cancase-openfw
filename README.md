@@ -32,7 +32,58 @@ sudo python3 load_and_start.py                 # load + start openfw
 sudo python3 ../python/fwloader.py my_image.bin   # any image
 ```
 
-### 2. firmware/ — openfw, the standard application
+### 2. python-can backend `cancase`
+
+`lib/python/cancase_interface.py` provides a direct python-can `BusABC`
+backend using the openfw v0.20 config-1 loader and Peek+ACK transport. It
+requires **python-can** and **PyUSB/libusb**; no kernel driver is used.
+Linux uses usbdevfs through libusb. On Windows, install PyUSB with its
+libusb-1.0 backend and bind the CANcase XL to **WinUSB with Zadig**. The
+Windows path uses the same adapter but has not yet been hardware-tested.
+
+```bash
+python3 -m pip install python-can pyusb
+export PYTHONPATH="$PWD/lib/python${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+```python
+import can
+import cancase_interface  # registers interface="cancase"
+
+with can.Bus(interface="cancase", channel=0, bitrate=500000,
+             image="/absolute/path/to/cancase-openfw.bin",
+             ignore_config=True) as bus:
+    msg = bus.recv(timeout=1.0)  # None on timeout
+    if msg is not None:
+        print(msg)
+
+    bus.send(can.Message(
+        arbitration_id=0x123, data=b"\xDE\xAD\xBE\xEF", dlc=4,
+        is_extended_id=False))
+```
+
+If `image` is omitted, the pinned image at
+`kernel/xlcan/fw/cancase-openfw.bin` is used. Its MD5 must equal
+`3e9f3083f6ceee23dbf3e1e79834561c`; other images are rejected. Start with a
+fresh power cycle in boot config 1. An active kernel driver is an error:
+unload `xlcan` first. The backend never calls `set_configuration()` and never
+detaches a driver.
+
+Limits and semantics:
+
+- Classic CAN 2.0 only; CAN FD, custom timing, listen-only and
+  `receive_own_messages=True` are unsupported. Filters are software filters.
+- `recv(timeout)` uses idle OP21 polling. Exhausted `got=0` retries are
+  idempotent, quarantined and counted separately from transport errors.
+- OP23 `send()` confirms **parse acceptance**, not a CAN bus acknowledgement.
+  Actual TX result is available through OP46 diagnostics.
+- Normal `shutdown()` drains OP21 through confirmed `n=0`, then reads OP46
+  and finishes with OP33 ident. Unread messages remain available in
+  `bus.late_messages`; transport failures close in quarantine instead.
+- Shutdown is a **host stop only**. The controller stays on-bus until the
+  CANcase is power-cycled. Use a new bus instance after a fresh power cycle.
+
+### 3. firmware/ — openfw, the standard application
 
 A free CAN firmware based on the SJA1000 (binary bulk backend), built with
 arm-none-eabi-gcc. It implements a binary bulk command protocol
@@ -40,12 +91,18 @@ arm-none-eabi-gcc. It implements a binary bulk command protocol
 `docs/PROTOCOL.md`.
 
 ```bash
-cd firmware && make probe-build   # build/firmware.bin
+cd firmware
+make clean
+make CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST   # normal v0.20 image, NO probe flags
+md5sum build/firmware.bin
 ```
 
-### 3. kernel/xlcan — SocketCAN driver
+Do not use `probe-build` or `build-probe-ALT-nicht-flashen/` for v0.20
+acceptance; those are old diagnostic artifacts.
 
-Linux kernel module that uses openfw **v0.14 or newer** and provides `can0`
+### 4. kernel/xlcan — SocketCAN driver
+
+Linux kernel module that uses openfw **v0.20 or newer** and provides `can0`
 and `can1` as regular SocketCAN interfaces. It automatically loads the firmware
 from `/lib/firmware/cancase-openfw.bin` when the device is plugged in.
 Manual: `kernel/xlcan/README.md`.
