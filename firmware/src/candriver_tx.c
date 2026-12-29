@@ -1,5 +1,6 @@
 /* candriver_tx.c, Layer 2. SJA1000 PeliCAN recipes, oracle-verified. */
 #include "cancase/candriver_internal.h"
+#include "cancase/led.h"
 
 static void can_sample_registers(can_channel_t ch, can_reg_snapshot_t *s)
 {
@@ -19,6 +20,9 @@ static can_error_state_t can_error_from_snapshot(const can_reg_snapshot_t *s)
 
 static void can_decode_events(can_channel_t ch, const can_reg_snapshot_t *s)
 {
+    can_error_state_t previous_err = ctx[ch].err;
+    can_error_state_t current_err;
+
     if (s->ir & IR_BEI) ctx[ch].bus_error_count++;
     if (s->ir & IR_ALI) ctx[ch].arb_lost_count++;
     if (s->ir & IR_DOI) ctx[ch].overrun_count++;
@@ -28,7 +32,14 @@ static void can_decode_events(can_channel_t ch, const can_reg_snapshot_t *s)
         ctx[ch].last_ecc = s->ecc;
         ctx[ch].last_alc = s->alc;
     }
-    ctx[ch].err = can_error_from_snapshot(s);
+    current_err = can_error_from_snapshot(s);
+    ctx[ch].err = current_err;
+    if ((s->ir & IR_BEI) ||
+        (current_err != previous_err && current_err != CAN_ERR_ACTIVE)) {
+        ctx[ch].err_led_event_ms = LED_EVENT_MS;
+        ctx[ch].err_led_event_count++;
+        LED_SET_RAW(ch, LED_ERR);
+    }
 }
 
 void can_sample_and_decode(can_channel_t ch, can_reg_snapshot_t *s)
@@ -160,6 +171,12 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
              * ab; TCS/TI ist dann Abort-Bestaetigung, kein Sendeerfolg. */
             rc = CAN_TX_ERR_NOT_CONFIRMED;
 
+        if (rc == CAN_TX_OK) {
+            ctx[ch].tx_led_event_ms = LED_EVENT_MS;
+            ctx[ch].tx_led_event_count++;
+            LED_SET_RAW(ch, LED_TX);
+        }
+
         trace.sequence = ctx[ch].tx_trace.sequence + 1u;
         trace.sr = s.sr;
         trace.ir = s.ir;
@@ -243,5 +260,8 @@ bool can_poll_frame(can_channel_t ch, can_frame_t *out)
     SJA_WRITE(ch, SJA_CMR, CMR_RRB);    /* ALWAYS release the RX buffer */
 #endif
     ctx[ch].rx_count++;
+    ctx[ch].rx_led_event_ms = LED_EVENT_MS;
+    ctx[ch].rx_led_event_count++;
+    LED_SET_RAW(ch, LED_RX);
     return true;
 }

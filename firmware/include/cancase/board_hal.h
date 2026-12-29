@@ -32,6 +32,8 @@ extern unsigned host_hal_event_types[HOST_HAL_EVENT_LOG_MAX];
 extern uint32_t host_hal_event_values[HOST_HAL_EVENT_LOG_MAX];
 #define HOST_ENGINE_WINDOW_WORDS 0x100u
 extern uint16_t host_engine_window[HOST_ENGINE_WINDOW_WORDS];
+extern uint32_t host_ltick;
+extern uint32_t host_led_ms;
 /* Optionaler Host-Hook nach einem Mock-Write, z.B. um das SJA-Verhalten
  * nach CMR (TCS/TI/BEI und TEC) deterministisch zu simulieren. */
 extern void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
@@ -43,6 +45,7 @@ void host_sja_mock_reset(void);
 #define SJA_BASE(n)        ((uintptr_t)host_sja_regs[(n)])
 #else
 #define SJA_BASE(n)        ((n) == 0 ? 0x03000000UL : 0x03000100UL)
+extern volatile uint32_t hal_led_ms_now;
 #endif
 #define FPGA_WINDOW        0x02000000UL        /* glue/FPGA config          */
 #define PIO_BASE           0xFFFF0000UL
@@ -130,6 +133,18 @@ void hal_wdt_kick(void);       /* single kick point: END of main loop only   */
  */
 uint32_t hal_ltick(void);
 uint32_t hal_ltick_from(uint32_t since);   /* ticks since given snapshot */
+/* LED-only monotonic milliseconds; includes hal_busy_wait_ms() time. */
+static inline __attribute__((always_inline)) uint32_t hal_led_fraction_step(
+    uint32_t fraction, volatile uint32_t *ms)
+{
+    fraction += 1000u;
+    if (fraction >= 1330u) {
+        fraction -= 1330u;
+        (*ms)++;
+    }
+    return fraction;
+}
+uint32_t hal_led_millis(void);
 void     hal_busy_wait_ms(uint32_t ms);    /* calibrated spin, see board_hal.c */
 void     hal_ltick_step(void);             /* call once per main-loop pass  */
 void     hal_ltick_calibrate(void);        /* TODO: engine-slot tie-in (9.44.2) */

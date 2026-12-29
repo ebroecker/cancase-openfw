@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v0.20 A1: normal openfw release in USB config 1, with CAN oracle D3/D4.
+"""v0.21 A1: normal openfw release in USB config 1, with CAN oracle D3/D4.
 
 OP 0x21 uses Peek+ACK.  The load never calls set_configuration.  The only
 stop is the agreed HOST stop of the RX pump; op 0x25 has no FW stop.
@@ -24,9 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "kernel/xlcan/test"))
 import xlcan_probe as wire  # noqa: E402
 
-EXPECTED_IDENT = "openfw cancase-openfw v0.20"
-# Reproduzierbarer v0.20-Release-Build: 35480 B.
-NORMAL_BUILD_MD5 = "3e9f3083f6ceee23dbf3e1e79834561c"
+EXPECTED_IDENT = "openfw cancase-openfw v0.21"
+# Reproduzierbarer v0.21-Release-Build: 37368 B.
+NORMAL_BUILD_MD5 = "a85793d985639ef1bd4e0265b54ea366"
 ORACLE_ID = 0x7A1
 ORACLE_DATA = tuple(bytes([seq]) + b"\xA5" * 7 for seq in range(50))
 D4_SLCAN = "t1234DEADBEEF"
@@ -35,7 +35,7 @@ RXQ_SLOTS = 16
 
 
 def log(msg):
-    print("[v0.20-A1 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    print("[v0.21-A1 %s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
 
 
 def open_device(config_value):

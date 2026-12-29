@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""python-can backend for CANcase XL running openfw v0.20.
+"""python-can backend for CANcase XL running openfw v0.21.
 
 The transport uses the proven config-1 RAM loader and the v0.20 OP21
 Peek+ACK pump.  It never calls set_configuration() and never detaches a
@@ -43,8 +43,8 @@ VID = fwloader.VID
 PID = fwloader.PID
 EP_OUT = fwloader.EP_OUT
 EP_IN = fwloader.EP_IN
-EXPECTED_IDENT = "openfw cancase-openfw v0.20"
-EXPECTED_MD5 = "3e9f3083f6ceee23dbf3e1e79834561c"
+EXPECTED_IDENT = "openfw cancase-openfw v0.21"
+EXPECTED_MD5 = "a85793d985639ef1bd4e0265b54ea366"
 DEFAULT_IMAGE = (Path(__file__).resolve().parents[2] /
                  "kernel/xlcan/fw/cancase-openfw.bin")
 REPLY_CAP = 512
@@ -534,7 +534,7 @@ class CANCaseTransport:
 
 
 class CANCaseBus(can.BusABC):
-    """python-can BusABC using the openfw v0.20 config-1 Peek+ACK transport."""
+    """python-can BusABC using the openfw v0.21 config-1 Peek+ACK transport."""
 
     def __init__(self, channel=0, bitrate=500000, *, image=DEFAULT_IMAGE,
                  adapter=None, adapter_factory=PyUSBAdapter, loader=fwloader,
@@ -557,7 +557,7 @@ class CANCaseBus(can.BusABC):
             raise ValueError("invalid poll timing")
 
         self.channel = channel
-        self.channel_info = "CANcase XL openfw v0.20 channel %d" % channel
+        self.channel_info = "CANcase XL openfw v0.21 channel %d" % channel
         self._can_protocol = can.CanProtocol.CAN_20
         self._is_shutdown = True
         self._accepting = False

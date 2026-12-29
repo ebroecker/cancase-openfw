@@ -1,7 +1,7 @@
-# xlcan — wire protocol of the openfw firmware v0.20
+# xlcan — wire protocol of the openfw firmware v0.21
 
 This document describes the wire protocol implemented by the openfw
-v0.20 sources (`op_dispatch.c`, `usb_transport.c`, `main.c`). xlcan v0.20
+v0.21 sources (`op_dispatch.c`, `usb_transport.c`, `main.c`). xlcan v0.20
 requires firmware >= 0.20; older OP 0x21 formats are intentionally incompatible. The USB transport facts are the proven v0.2
 facts (end-to-end chain green 2026-12-19; transport logs 2026-12-20/21).
 Current ops are documented below; superseded formats and compatibility
@@ -28,6 +28,11 @@ re-emits identical records until the matching ACK; only commit moves the RX
 tail. An open stage protects its records from overwrite-oldest. Host retries
 are bounded and use fresh request IDs; late/malformed/coalesced replies are
 fail-closed. All other op formats and USB chunk timing remain unchanged.
+FW v0.21 adds CH0/CH1 RX/TX/ERR LEDs on the proven halfword registers
+`0x04000112`/`0x04000152`. Set uses 16-bit RMW-OR; a cooperative manager
+clears after a 75 ms event-timestamped hold and performs no MMIO while idle.
+Persistent error-passive/bus-off inhibits ERR clear. This changes no op format,
+reply layout, USB/SJA pacing or protocol/frame `ltick`.
 
 ## 1. USB basics
 
@@ -99,7 +104,7 @@ generic framing.
 
 ### op 0x33 — identity
 - Command: plen = 0.
-- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.20`.
+- Reply payload: ASCII string, e.g. `openfw cancase-openfw v0.21`.
 - The boot code (config 1) answers `bootcode: cmd not implemented`
   -> a natural bind gate for the driver. xlcan v0.20 additionally requires
   a parseable firmware version >= 0.20 after the identity-prefix check.

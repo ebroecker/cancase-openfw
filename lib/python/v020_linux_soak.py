@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v0.20 Linux Soak: 12000 frames with OP21 Peek+ACK.
+"""v0.21 Linux Soak: 12000 frames with OP21 Peek+ACK.
 
 Userspace Config-1 load, separated idle/timeout/transport counters, four-poll
 drain rounds, fixed two-second tail, physical RX order and baseline/final diag.
@@ -30,9 +30,9 @@ import v020_config1 as a1
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOTAL_FRAMES = 12000
-EXPECTED_IDENT = "openfw cancase-openfw v0.20"
-# Reproduzierbarer v0.20-Release-Build: 35480 B.
-EXPECTED_MD5 = "3e9f3083f6ceee23dbf3e1e79834561c"
+EXPECTED_IDENT = "openfw cancase-openfw v0.21"
+# Reproduzierbarer v0.21-Release-Build: 37368 B.
+EXPECTED_MD5 = "a85793d985639ef1bd4e0265b54ea366"
 ORACLE_PORT = "/dev/ttyUSB0"
 ORACLE_SCRIPT_REL = "kernel/xlcan/test/xlcan_oracle.py"
 PIN_RELPATHS = (

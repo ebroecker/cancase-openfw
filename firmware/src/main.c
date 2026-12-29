@@ -4,6 +4,7 @@
  */
 #include "cancase/board_hal.h"
 #include "cancase/candriver.h"
+#include "cancase/led.h"
 #include "cancase/op_dispatch.h"
 
 /* Identity string: fwloader.py greift dieses Literal im Image ab, um
@@ -13,10 +14,10 @@
  * sind am 0x33-Reply direkt unterscheidbar. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.20";
+    "openfw cancase-openfw v0.21";
 #else
 const char fw_ident[] __attribute__((used)) =
-    "openfw cancase-openfw v0.20-selftest";
+    "openfw cancase-openfw v0.21-selftest";
 #endif
 
 /* --- OSEK-pattern task table --------------------------------------------- */
@@ -62,6 +63,7 @@ static void task_can_health(void) {
         usb_backend_slcan.on_status((can_channel_t)ch, &st);
     }
 }
+static void task_led(void) { led_task(); }
 static void task_usb(void) { usb_backend_slcan.poll(); }
 
 /* v1.07 E2: bring-up ran BC_RECV and the SJA/RXB access strictly
@@ -102,6 +104,7 @@ static task_t tasks[] = {
     { "usb_can",    task_usb_can,    1,    0 },  /* sequential merge (E2) */
 #endif
     { "can_health", task_can_health, 100,  0 },
+    { "led",        task_led,        10,   0 },   /* ~7.5 ms clear quantization */
     { "heartbeat",  task_heartbeat,  1330, 0 },   /* ~1 s at 1330 ticks/s */
 #ifndef CANCASE_NO_SELFTEST
     { "selftest_tx", task_selftest_tx, 1,    0 },   /* prescaled: 1 frame/250 ms */

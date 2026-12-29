@@ -116,6 +116,9 @@ typedef struct {
     can_busoff_policy_t   busoff_policy;
     bool                  loopback;
     uint32_t              rx_count, tx_count, busoff_count;
+    uint32_t              rx_led_event_count, tx_led_event_count;
+    uint32_t              err_led_event_count;
+    uint32_t              rx_led_event_ms, tx_led_event_ms, err_led_event_ms;
     uint32_t              bus_error_count, arb_lost_count, overrun_count;
     uint32_t              err_passive_count, err_warning_count;
     uint8_t               last_ecc, last_alc;

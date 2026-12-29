@@ -35,11 +35,12 @@ sudo python3 ../python/fwloader.py my_image.bin   # any image
 ### 2. python-can backend `cancase`
 
 `lib/python/cancase_interface.py` provides a direct python-can `BusABC`
-backend using the openfw v0.20 config-1 loader and Peek+ACK transport. It
+backend using the openfw v0.21 config-1 loader and Peek+ACK transport. It
 requires **python-can** and **PyUSB/libusb**; no kernel driver is used.
 Linux uses usbdevfs through libusb. On Windows, install PyUSB with its
 libusb-1.0 backend and bind the CANcase XL to **WinUSB with Zadig**. The
-Windows path uses the same adapter but has not yet been hardware-tested.
+Windows path uses the same adapter; **v0.21 has not been hardware-tested on
+Windows**. Earlier v0.19b evidence does not validate this image.
 
 ```bash
 python3 -m pip install python-can pyusb
@@ -64,7 +65,7 @@ with can.Bus(interface="cancase", channel=0, bitrate=500000,
 
 If `image` is omitted, the pinned image at
 `kernel/xlcan/fw/cancase-openfw.bin` is used. Its MD5 must equal
-`3e9f3083f6ceee23dbf3e1e79834561c`; other images are rejected. Start with a
+`a85793d985639ef1bd4e0265b54ea366`; other images are rejected. Start with a
 fresh power cycle in boot config 1. An active kernel driver is an error:
 unload `xlcan` first. The backend never calls `set_configuration()` and never
 detaches a driver.
@@ -88,16 +89,19 @@ Limits and semantics:
 A free CAN firmware based on the SJA1000 (binary bulk backend), built with
 arm-none-eabi-gcc. It implements a binary bulk command protocol
 (ops 0x21/0x25/0x23/0x33/0x46) and runs RAM-resident — details:
-`docs/PROTOCOL.md`.
+`docs/PROTOCOL.md`. Firmware v0.21 adds the proven CH0/CH1 RX/TX/ERR LEDs
+with a 75 ms cooperative clear hold; wire protocol and USB/CAN pacing are
+unchanged. The scoped CH0/Linux python-can acceptance and its limits are
+documented in `docs/v0.21-final-report.md`.
 
 ```bash
 cd firmware
 make clean
-make CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST   # normal v0.20 image, NO probe flags
+make CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST   # normal v0.21 image, NO probe flags
 md5sum build/firmware.bin
 ```
 
-Do not use `probe-build` or `build-probe-ALT-nicht-flashen/` for v0.20
+Do not use `probe-build` or `build-probe-ALT-nicht-flashen/` for v0.21
 acceptance; those are old diagnostic artifacts.
 
 ### 4. kernel/xlcan — SocketCAN driver

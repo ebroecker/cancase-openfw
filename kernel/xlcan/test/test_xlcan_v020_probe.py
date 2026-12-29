@@ -100,13 +100,13 @@ class ProbeIntegrationTests(unittest.TestCase):
         self.assertIn("rx_retry_records", source)
         self.assertIn("ret == -ETIMEDOUT ? -EIO : ret", source)
 
-    def test_expected_ident_is_v020(self):
-        self.assertEqual(probe.EXPECTED_IDENT, "openfw cancase-openfw v0.20")
+    def test_expected_ident_is_v021(self):
+        self.assertEqual(probe.EXPECTED_IDENT, "openfw cancase-openfw v0.21")
 
-    def test_abnahme_b1_gates_are_v020_and_strict_50_of_50(self):
+    def test_abnahme_b1_gates_are_v021_and_strict_50_of_50(self):
         script = (ROOT / "kernel" / "xlcan" / "test" /
                   "xlcan_abnahme_ch0.sh").read_text()
-        self.assertIn("FW-Ident: openfw cancase-openfw v0\\.20", script)
+        self.assertIn("FW-Ident: openfw cancase-openfw v0\\.21", script)
         self.assertNotIn("FW-Ident: openfw cancase-openfw v0\\.18", script)
         self.assertIn('[ "$n" = "50" ] && pass "D3: 50/50 Frames empfangen"', script)
         self.assertNotIn('D3: nur $n/50 (>=45, Toleranz)', script)

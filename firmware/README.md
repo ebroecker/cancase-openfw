@@ -17,22 +17,22 @@ make CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST
 md5sum build/firmware.bin
 ```
 
-This produces the v0.20 acceptance image **without `EP0_PROBE`, without
+This produces the v0.21 acceptance image **without `EP0_PROBE`, without
 `CANCASE_EP0_PROBE`, without ep0_probe.c/op 0x53 and without V4/C3/C5 code**.
 Host tests and reproducible builds are software checks; hardware validation
 is a separate step:
 
 | Property | Value |
 |---|---|
-| Size | 35480 B |
-| md5 | `3e9f3083f6ceee23dbf3e1e79834561c` |
-| Identity (op 0x33) | `openfw cancase-openfw v0.20` |
-| ELF | text 35396 / data 84 / bss 813 |
+| Size | 37368 B |
+| md5 | `a85793d985639ef1bd4e0265b54ea366` |
+| Identity (op 0x33) | `openfw cancase-openfw v0.21` |
+| ELF | text 37272 / data 96 / bss 925 |
 | Release target | normal `make` + `CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST` |
 
 **Important:** `make probe-build` is an older diagnostic variant and is NOT
-the v0.20 acceptance image. Always clean before switching flags to avoid
-stale objects. Two isolated normal builds were byte-identical, and
+the v0.21 acceptance image. Always clean before switching flags to avoid
+stale objects. Repeated isolated normal builds were byte-identical, and
 `arm-none-eabi-nm` confirmed that no EP0-probe symbols are present.
 
 ## Compatibility
@@ -50,6 +50,17 @@ then `can_send_frame()` runs and reports its real result through op 0x46.
 All other ops and the backend file names remain unchanged.
 
 ## History
+
+Firmware v0.21 adds the proven CH0/CH1 LED halfword registers
+`0x04000112`/`0x04000152` (RX/TX/ERR = bits 0/1/2). RX sets after an accepted
+frame, TX only after confirmed completion, and ERR on BEI or transitions into
+error-passive/bus-off. A cooperative manager clears after a 75 ms event-
+timestamped hold; persistent error sources inhibit ERR clear and idle tasks
+perform no LED MMIO. Wire formats, OP handlers, SJA/USB pacing and frame
+`ltick` are unchanged. Host tests, ASan/UBSan and repeated identical release
+builds pass. The original scoped CH0/Linux python-can hardware acceptance is
+complete; see `../docs/v0.21-final-report.md`. CH1, the full kernel staged
+validation, Windows, deployment and commit/release steps remain separate.
 
 Firmware v0.20 changes OP 0x21 to Peek+ACK with monotonic request IDs. A
 single staging slot re-emits identical records until the matching ACK; the
@@ -116,8 +127,8 @@ firmware/
 ├── linker/           nor_flash.ld (RAM link @ 0x15000)
 ├── src/              startup.S, main.c, usb_transport.c,
 │                     candriver_core.c, candriver_tx.c, candriver_status.c,
-│                     board_hal.c, op_dispatch.c, diag_legacy.c,
-│                     ep0_probe.c (old diagnostic variant only, NOT in v0.20 image)
+│                     led.c, board_hal.c, op_dispatch.c, diag_legacy.c,
+│                     ep0_probe.c (old diagnostic variant only, NOT in v0.21 image)
 └── test/             unit tests (native)
 ```
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
-# Stack: FW v0.20 (35480 B, md5 3e9f3083f6ceee23dbf3e1e79834561c) + xlcan v0.20
-# Versions-Disziplin: FW-Ident v0.20, Config-Op 0x25; 0x22 ist reserviert
+# Stack: FW v0.21 (37368 B, md5 a85793d985639ef1bd4e0265b54ea366) + xlcan v0.20
+# Versions-Disziplin: FW-Ident v0.21, Config-Op 0x25; 0x22 ist reserviert
 # und darf niemals als Host-Kommando gesendet werden.
-# Branch feat/fw-v0.18b-split + uncommitted v0.20.
-# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.20.
+# Branch feat/fw-v0.18b-split + uncommitted v0.21.
+# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.21.
 # Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
 # /lib/firmware) + Orakel-Stick (seriell, S6 = 500 kbit/s).
 # CH1 wird SEPARAT getestet (spaeter) — dieses Script fasst can1 nicht an.
@@ -25,8 +25,8 @@ ORACLE_DEV="${ORACLE_DEV:-/dev/ttyUSB0}"
 # alternativen, mit demselben Release-Pfad gebauten Image-Pfad ueberschrieben
 # werden; das root-eigene Altbuild-Verzeichnis firmware/build wird nicht benutzt.
 FW_BIN="${FW_BIN:-$REPO/kernel/xlcan/fw/cancase-openfw.bin}"
-FW_MD5="3e9f3083f6ceee23dbf3e1e79834561c"
-FW_SIZE=35480
+FW_MD5="a85793d985639ef1bd4e0265b54ea366"
+FW_SIZE=37368
 
 # Root-Anhebung: env-Variable bewusst per 'sudo env' durchreichen
 if [ "$(id -u)" != "0" ]; then
@@ -93,7 +93,7 @@ s0_prereq() {
   md5=$(md5sum "$FW_BIN" | cut -d' ' -f1)
   sz=$(stat -c%s "$FW_BIN")
   if [ "$md5" = "$FW_MD5" ] && [ "$sz" = "$FW_SIZE" ]; then
-    pass "FW-Bin: $sz B, md5 $md5 (v0.20-Stand, feat/fw-v0.18b-split + uncommitted v0.20)"
+    pass "FW-Bin: $sz B, md5 $md5 (v0.21-Stand, feat/fw-v0.18b-split + uncommitted v0.21)"
   else
     fail "FW-Bin stimmt NICHT: $sz B / $md5 (erwartet $FW_SIZE / $FW_MD5)"; return 1
   fi
@@ -139,7 +139,7 @@ s0_prereq() {
   # Bind-POLLEN statt fixem sleep: FW-Load kann laenger dauern / Enter zu frueh
   local bound=0 ident_ok=0 i
   for i in $(seq 1 30); do
-    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0\.20|FW v0\.20, 2 Kanaele, bin-TX' 2>/dev/null; then
+    if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0\.21|FW v0\.21, 2 Kanaele, bin-TX' 2>/dev/null; then
       ident_ok=1
     fi
     if [ -e /sys/class/net/can0 ]; then bound=1; fi
@@ -150,9 +150,9 @@ s0_prereq() {
     fail "Kein Bind nach 30 s — Replug wirklich gemacht? (CANcase, NICHT Orakel-Stick)"; return 1
   fi
   if [ "$ident_ok" != "1" ]; then
-    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.20"; return 1
+    fail "can0 existiert, aber dmesg zeigt KEIN eindeutiges FW-Ident v0.21"; return 1
   fi
-  pass "Bind: dmesg zeigt Ident v0.20"
+  pass "Bind: dmesg zeigt Ident v0.21"
   if [ ! -e /sys/class/net/can0 ]; then
     fail "can0 existiert nicht trotz Bind-Zeile"; return 1
   fi
@@ -187,7 +187,7 @@ s2_d3() {
   wait $cp 2>/dev/null || true
   local n; n=$(cdump_n "^  can0" "$RUN/d3.candump")
   [ "$n" = "50" ] && pass "D3: 50/50 Frames empfangen" \
-    || fail "D3: nur $n/50 Frames (v0.20-Gate: exakt 50/50)"
+    || fail "D3: nur $n/50 Frames (v0.21-Gate: exakt 50/50)"
   # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x25->URB->netdev)
   info "RX-Diagnose: rx_packets=$(ipstat 2) rx_dropped=$(ipstat 4) rx_errors=$(ipstat 3) (Soll: packets=50, dropped=0)"
 }
@@ -477,10 +477,10 @@ s13_config_op() {
   rc=$?
   echo "$out" >> "$LOG"
   echo "$out" | tail -20
-  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.20"; then
-    pass "Probe-Monitor: Ident v0.20 (FW-Size/MD5 in Stufe 0 gruen)"
+  if [ "$rc" -eq 0 ] && echo "$out" | grep -q "Ident: openfw cancase-openfw v0.21"; then
+    pass "Probe-Monitor: Ident v0.21 (FW-Size/MD5 in Stufe 0 gruen)"
   else
-    fail "Probe-Monitor ROT (rc=$rc, Ident v0.20 fehlt oder Transportfehler)"
+    fail "Probe-Monitor ROT (rc=$rc, Ident v0.21 fehlt oder Transportfehler)"
     return 1
   fi
 
@@ -516,7 +516,7 @@ done
 
 STAGES=(s0_prereq s1_up s2_d3 s3_d4 s4_d5 s5_details s6_busoff s7_restart_ms s8_errframes s9_loopback s10_listenonly s11_3samples s12_ts s13_config_op)
 
-echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.20 + xlcan v0.20${C_0}"
+echo -e "${C_B}xlcan-Abnahme CH0 — FW v0.21 + xlcan v0.20${C_0}"
 echo "      Repo: $REPO | Orakel: $ORACLE_DEV"
 echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"
