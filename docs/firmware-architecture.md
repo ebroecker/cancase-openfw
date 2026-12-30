@@ -53,7 +53,7 @@ legacy edges already conform to the rules below.
 | USB transport | `src/usb_transport.c` | `include/cancase/usb_transport.h` | boot-code addresses and context in `usb_transport.c` |
 | RX ring | `src/usb_transport.c` | opaque-record operations in `usb_transport.h` | storage, head/tail and stage lock in `usb_transport.c` |
 | OP21 staging | `src/op_dispatch.c` | No public staging interface; reached through `usb_backend_t` | `src/op_dispatch_internal.h` wire constants/codecs and static staging state |
-| CAN/SJA driver | `candriver_core.c`, `candriver_tx.c`, `candriver_status.c` | `include/cancase/candriver.h` | `src/candriver_internal.h` |
+| CAN/SJA driver | `candriver_core.c`, `candriver.c` (frame data path: RX poll + TX send), `candriver_status.c` | `include/cancase/candriver.h` | `src/candriver_internal.h` |
 | LED | `src/led.c` | `include/cancase/led.h` exposes only `led_task()` | `src/led_internal.h` |
 | Board HAL | `src/board_hal.c` | `include/cancase/board_hal.h` remains broad; see remaining debt below | C-file helpers, while existing MMIO/engine declarations remain public |
 | Diagnostics | `diag_legacy.c`, optional `ep0_probe.c`, optional `selftest.c` | diagnostic-only headers | explicit diagnostic entry points |

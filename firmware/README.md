@@ -126,7 +126,7 @@ firmware/
 ├── include/cancase/  headers (board_hal, candriver, usb_transport, …)
 ├── linker/           nor_flash.ld (RAM link @ 0x15000)
 ├── src/              startup.S, main.c, usb_transport.c,
-│                     candriver_core.c, candriver_tx.c, candriver_status.c,
+│                     candriver_core.c, candriver.c, candriver_status.c,
 │                     led.c, board_hal.c, op_dispatch.c, diag_legacy.c,
 │                     ep0_probe.c (old diagnostic variant only, NOT in v0.21 image)
 └── test/             unit tests (native)
