@@ -87,6 +87,13 @@ warranty and accept no liability for damage, bus disruption or data loss.
 See `docs/INTEROP.md` for the project's interoperability context; this is
 not legal advice.
 
+## Project origin
+
+Completely created with AI — no manual line of source code so far.
+The AI generated all firmware, driver and host sources; 
+human contributions were requirements, review decisions and
+hardware acceptance runs.
+
 ## License and repository
 
 MIT for `lib/` and `firmware/`; GPL-2.0 for `kernel/xlcan/` (see
