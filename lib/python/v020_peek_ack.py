@@ -119,10 +119,10 @@ def inspect_reply(buf, expected_request_id, max_records=MAX_RECORDS):
             "OP21 request_id mismatch: got %d, expected %d" %
             (request_id, expected_request_id))
     n = buf[8]
-    # max_records begrenzt nur einen NEUEN Peek. Bei einem Retry darf die
-    # FW einen aelteren, groesseren Stage unveraendert re-emittieren; die
-    # verbindliche Wire-Grenze ist daher weiterhin MAX_RECORDS, nicht der
-    # aktuell angefragte Wert.
+    # max_records limits only a NEW Peek. On a retry, the FW may re-emit
+    # an older, larger stage unchanged; the binding wire limit therefore
+    # remains MAX_RECORDS, not the currently requested value for the
+    # new Peek.
     if n > MAX_RECORDS:
         raise PeekAckReplyError("OP21 n=%d exceeds 16" % n)
     return REPLY_HDR_LEN + n * RECORD_LEN

@@ -1,13 +1,13 @@
-# xlcan - out-of-tree Kernelmodul (Standard-Kbuild)
+# xlcan - out-of-tree kernel module (standard Kbuild)
 obj-m := xlcan.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 
-# --- Secure-Boot-Signierung (Ubuntu mit Secure Boot: unsigned Module
-# werden mit "Key was rejected by service" abgewiesen) ----------------
-# Liegen MOK.priv/MOK.der im Paketverzeichnis (siehe sign-module.sh),
-# wird xlcan.ko nach dem Build automatisch signiert.
+# --- Secure Boot signing (Ubuntu with Secure Boot: unsigned modules
+# are rejected with "Key was rejected by service") ----------------
+# If MOK.priv/MOK.der are present in the package directory (see sign-module.sh),
+# xlcan.ko is automatically signed after the build.
 SIGN_TOOL  ?= $(KDIR)/scripts/sign-file
 SIGN_HASH  ?= sha256
 SIGN_KEY   ?= $(PWD)/MOK.priv
