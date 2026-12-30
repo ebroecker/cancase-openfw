@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idle-Flood-Test ohne Treiber: erst USB-Pause, dann Lebenszeichen pruefen."""
+"""Idle flood test without a driver: USB pause first, then check for signs of life."""
 
 import argparse
 import struct
@@ -10,7 +10,7 @@ import xlcan_probe as probe
 
 
 def safe_send(dev, op, payload=b"", **kwargs):
-    """USB-Fehler als Diagnoseergebnis statt als Traceback melden."""
+    """Report USB errors as diagnostic results instead of tracebacks."""
     try:
         return probe.send_op(dev, op, payload, **kwargs)
     except probe.usb.core.USBError as e:
@@ -23,7 +23,7 @@ def read_ident(dev):
 
 
 def dump_records(r):
-    """Records wie in der Probe ausgeben; False bei ungueltigem Layout."""
+    """Print records as in the probe; False for an invalid layout."""
     n = r[8]
     if len(r) != probe.v020.REPLY_HDR_LEN + 20 * n:
         probe.log("RX: ungueltige Record-Laenge got=%d n=%d" % (len(r), n))
@@ -69,7 +69,7 @@ def main(argv=None):
         probe.log("IDLE: %.3f s GAR KEIN USB-Traffic — jetzt Orakel starten" %
                   args.idle)
         sys.stdout.flush()
-        time.sleep(args.idle)  # bewusst kein Read, Write oder EP-Drain
+        time.sleep(args.idle)  # deliberately no read, write, or EP drain
         probe.log("IDLE: Fenster vorbei, 0x46 mit 500-ms-Budget")
 
         r = safe_send(dev, 0x46, b"\0", read_timeout_ms=500,

@@ -24,7 +24,7 @@ and must never be sent as a host command.
 - can-utils: `sudo apt install can-utils`
 - python3 + pyusb (only for step D0): `sudo apt install python3-usb`
 
-### The counterpart: oracle stick via `test/xlcan_oracle.py`
+### The counterpart: oracle stick via `test/hardware/xlcan_oracle.py`
 
 The oracle stick is driven ONLY raw via pyserial (proven end-to-end
 practice: python-can's slcan init does not open the stick reliably;
@@ -35,17 +35,17 @@ counterpart for all DUT tests:
 ```
 # DUT reception: 10 frames on 0x7A1 (seq 00..09, 0xA5 payload) —
 # DUT side: xlcan_probe.py --monitor or candump must see them
-sudo python3 test/xlcan_oracle.py --send 10
+sudo python3 test/hardware/xlcan_oracle.py --send 10
 
 # verify DUT transmission (D4/D0 --tx): listen and give a verdict —
 # GREEN on exactly 1 hit and 0 background frames
-sudo python3 test/xlcan_oracle.py --expect 't1234DEADBEEF'
+sudo python3 test/hardware/xlcan_oracle.py --expect 't1234DEADBEEF'
 
 # continuous dialogue: every received frame comes back with id+0x100, seq+1
-sudo python3 test/xlcan_oracle.py --listen 30 --echo
+sudo python3 test/hardware/xlcan_oracle.py --listen 30 --echo
 
 # combined: send first, then listen in the same run
-sudo python3 test/xlcan_oracle.py --send 100 --listen 5
+sudo python3 test/hardware/xlcan_oracle.py --send 100 --listen 5
 ```
 
 Options: `--port /dev/ttyUSB0`, `--scode S6` (bitrate code, S6 = 500k,
@@ -170,7 +170,7 @@ continuous operation.
 ### D0 — protocol on the live device, WITHOUT the driver (mandatory gate!)
 
 ```
-cd test
+cd test/hardware
 sudo python3 xlcan_probe.py            # identity + diagnostics
 sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
 ```
@@ -222,7 +222,7 @@ cansend can0 123#DEADBEEF
 ip -s link show can0
 ```
 
-All of it in one go: `./test/xlcan_smoketest.sh` (runs D0-D2 and
+All of it in one go: `./test/hardware/xlcan_smoketest.sh` (runs D0-D2 and
 stops before D3/D4, because the oracle check needs line of sight).
 
 ## Everyday usage
@@ -471,9 +471,12 @@ xlcan/
 │   └── cancase-openfw.bin   openfw v0.21 (37368 B,
 │                            md5 a85793d985639ef1bd4e0265b54ea366)
 └── test/
-    ├── xlcan_probe.py      D0: userspace protocol check + monitor (pyusb)
-    ├── xlcan_oracle.py     oracle stick counterpart (pyserial, raw)
-    └── xlcan_smoketest.sh  D0-D2, staged
+    └── hardware/
+        ├── xlcan_probe.py       D0: userspace protocol check + monitor (pyusb)
+        ├── xlcan_oracle.py      oracle stick counterpart (pyserial, raw)
+        ├── xlcan_idle_flood.py  idle/flood diagnostic
+        ├── xlcan_smoketest.sh   D0-D2, staged
+        └── xlcan_abnahme_ch0.sh full CH0 hardware acceptance
 ```
 
 Version: xlcan v0.20 with openfw v0.21 as the acceptance image (hard FW >= 0.20 bind gate, dual CAN channels, asynchronous OP21 Peek+ACK transport without firmware push, bounded FW reply drain and RX-drain limit, ltick-correlated software RX timestamps, binary-only op 0x23 TX, loopback/listen-only/triple-sampling ctrlmode, bus-off recovery, SJA1000 berr-counter and CAN error message frames; firmware identity prefix remains "openfw cancase-openfw") · Author: Eduard Bröcker · License: GPL-2.0

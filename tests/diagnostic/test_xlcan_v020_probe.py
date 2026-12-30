@@ -2,16 +2,13 @@
 """Offline integration tests for xlcan_probe.py's OP21 v0.20 path."""
 
 import struct
-import sys
 from pathlib import Path
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "lib" / "python"))
-sys.path.insert(0, str(ROOT / "kernel" / "xlcan" / "test"))
+ROOT = Path(__file__).resolve().parents[2]
 
 import v020_peek_ack as v020
-from test_v020_peek_ack import FakeFirmware, record, record_seq
+from ..production.test_v020_peek_ack import FakeFirmware, record, record_seq
 import xlcan_probe as probe
 
 
@@ -104,7 +101,7 @@ class ProbeIntegrationTests(unittest.TestCase):
         self.assertEqual(probe.EXPECTED_IDENT, "openfw cancase-openfw v0.21")
 
     def test_abnahme_b1_gates_are_v021_and_strict_50_of_50(self):
-        script = (ROOT / "kernel" / "xlcan" / "test" /
+        script = (ROOT / "kernel" / "xlcan" / "test" / "hardware" /
                   "xlcan_abnahme_ch0.sh").read_text()
         self.assertIn("FW-Ident: openfw cancase-openfw v0\\.21", script)
         self.assertNotIn("FW-Ident: openfw cancase-openfw v0\\.18", script)

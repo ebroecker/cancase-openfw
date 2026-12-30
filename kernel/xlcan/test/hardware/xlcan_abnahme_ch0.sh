@@ -1,44 +1,44 @@
 #!/usr/bin/env bash
-# xlcan_abnahme_ch0.sh — gebuendelte Hardware-Abnahme, NUR Kanal 0
+# xlcan_abnahme_ch0.sh — bundled hardware acceptance test, channel 0 ONLY
 # Stack: FW v0.21 (37368 B, md5 a85793d985639ef1bd4e0265b54ea366) + xlcan v0.20
-# Versions-Disziplin: FW-Ident v0.21, Config-Op 0x25; 0x22 ist reserviert
-# und darf niemals als Host-Kommando gesendet werden.
+# Version discipline: FW-Ident v0.21, Config-Op 0x25; 0x22 is reserved
+# and must never be sent as a host command.
 # Branch feat/fw-v0.18b-split + uncommitted v0.21.
-# Hard-Gate: FW_MD5/FW_SIZE unten + Ident v0.21.
-# Alles haengt am USB: CANcase XL (Loader laedt FW beim Replug aus
-# /lib/firmware) + Orakel-Stick (seriell, S6 = 500 kbit/s).
-# CH1 wird SEPARAT getestet (spaeter) — dieses Script fasst can1 nicht an.
+# Hard gate: FW_MD5/FW_SIZE below + Ident v0.21.
+# Everything depends on USB: CANcase XL (loader loads FW from
+# /lib/firmware on replug) + oracle stick (serial, S6 = 500 kbit/s).
+# CH1 is tested SEPARATELY (later) — this script does not touch can1.
 #
-# Aufruf:  ./xlcan_abnahme_ch0.sh            (alle Stufen, mit Rueckfragen)
-#          ./xlcan_abnahme_ch0.sh --from 6   (ab Stufe 6 fortfahren)
-#          ./xlcan_abnahme_ch0.sh --only "1 2 3" (nur diese Stufen, z.B. fuer
-#                                            Re-Tests nach gruenen Stufen)
-#          ORACLE_DEV=/dev/ttyUSB1 ./...     (Orakel-Port, Default ttyUSB0)
-#          REPO=~/devel/cancase-openfw ./... (Repo-Pfad)
-# Das Script laedt sich selbst per sudo hoch (env wird explizit
-# durchgereicht, kein sudo -E noetig). Log+Rohdaten: /tmp/xlcan_abnahme_run_*/
+# Invocation: ./xlcan_abnahme_ch0.sh            (all stages, with prompts)
+#          ./xlcan_abnahme_ch0.sh --from 6   (resume from stage 6)
+#          ./xlcan_abnahme_ch0.sh --only "1 2 3" (only these stages, e.g. for
+#                                            retests after green stages)
+#          ORACLE_DEV=/dev/ttyUSB1 ./...     (oracle port, default ttyUSB0)
+#          REPO=~/devel/cancase-openfw ./... (repo path)
+# The script elevates itself via sudo (env is explicitly
+# passed through, no sudo -E needed). Log+raw data: /tmp/xlcan_abnahme_run_*/
 set -u
 REPO="${REPO:-$HOME/devel/cancase-openfw}"
-TESTDIR="$REPO/kernel/xlcan/test"
+TESTDIR="$REPO/kernel/xlcan/test/hardware"
 ORACLE_DEV="${ORACLE_DEV:-/dev/ttyUSB0}"
-# Review-Lauf gegen das versionierte Release-Binary. FW_BIN kann fuer einen
-# alternativen, mit demselben Release-Pfad gebauten Image-Pfad ueberschrieben
-# werden; das root-eigene Altbuild-Verzeichnis firmware/build wird nicht benutzt.
+# Review run against the versioned release binary. FW_BIN can be set to
+# an alternative image path built via the same release path;
+# the root-owned legacy build directory firmware/build is not used.
 FW_BIN="${FW_BIN:-$REPO/kernel/xlcan/fw/cancase-openfw.bin}"
 FW_MD5="a85793d985639ef1bd4e0265b54ea366"
 FW_SIZE=37368
 
-# Root-Anhebung: env-Variable bewusst per 'sudo env' durchreichen
+# Root elevation: deliberately pass env variables through 'sudo env'
 if [ "$(id -u)" != "0" ]; then
   exec sudo env REPO="$REPO" ORACLE_DEV="$ORACLE_DEV" FW_BIN="$FW_BIN" "$0" "$@"
 fi
 
-# Frisches Run-Verzeichnis (kein Kampf mit alten root-Dateien in /tmp)
+# Fresh run directory (no fighting with old root files in /tmp)
 RUN=$(mktemp -d /tmp/xlcan_abnahme_run.XXXXXX)
 chmod 755 "$RUN"
 LOG="$RUN/abnahme.log"
 : > "$LOG"
-# Altlasten aus abgebrochenen Laeufen entfernen (root kann das)
+# Remove leftovers from aborted runs (root can do that)
 rm -rf /tmp/xlcan_abnahme_ch0.log /tmp/d3.candump /tmp/d4.out /tmp/err.candump \
        /tmp/lb.candump /tmp/lboff.candump /tmp/lo.out /tmp/ts.candump 2>/dev/null
 
@@ -53,27 +53,27 @@ info() { echo "      $1"; echo "      $1" >> "$LOG" 2>/dev/null || true; }
 ask() { read -r -p "      $1 [Enter=weiter] " a || true; }
 run() { echo "      \$ $*" >> "$LOG" 2>/dev/null; "$@" >> "$LOG" 2>&1; }
 
-# CAN-Controller-State, NICHT die Admin-Zeile "state UP":
-# ip -details zeigt zuerst "... state UP ..." und spaeter "can state ERROR-ACTIVE".
+# CAN controller state, NOT the admin line "state UP":
+# ip -details shows "... state UP ..." first and "can state ERROR-ACTIVE" later.
 can_state() {
   local s
   s=$(ip -details link show can0 2>/dev/null | grep -o 'can state [A-Z-]*' | /usr/bin/head -1 | awk '{print $3}')
   if [ -n "$s" ]; then echo "$s"; return; fi
-  # Fallback (aelteres iproute2 ohne "can"-Praefix): LETZTE State-Angabe nehmen
+  # Fallback (older iproute2 without "can" prefix): use the LAST state value
   ip -details link show can0 2>/dev/null | grep -o 'state [A-Z-]*' | tail -1 | cut -d' ' -f2
 }
 
-# Hilfsfunktion: RX-Zeile aus "ip -s link" WERT-Zeile (nicht Header) lesen
-# Header:  RX: bytes packets errors dropped missed mcast / Werte in der FOLGEZEILE
-ipstat() { # $1 = Spalte (1=bytes 2=packets 3=errors 4=dropped 5=missed 6=mcast)
+# Helper: read the RX value from the "ip -s link" VALUE line (not the header)
+# Header:  RX: bytes packets errors dropped missed mcast / values in the FOLLOWING line
+ipstat() { # $1 = column (1=bytes 2=packets 3=errors 4=dropped 5=missed 6=mcast)
   ip -s link show can0 2>/dev/null | awk -v c="$1" '/RX:/{getline; print $c; exit}'
 }
 
-# Hilfsfunktion: candump-Zeilen zaehlen (grep -c druckt selbst "0" bei 0 Treffern!)
+# Helper: count candump lines (grep -c itself prints "0" for 0 matches!)
 cdump_n() { local c; c=$(grep -c "$1" "$2" 2>/dev/null || true); echo "${c:-0}"; }
 
-# Nur exakt ID+Payload zaehlen; Fremd-/Errorframes sind kein Echo.
-frmn() { # $1 = CAN-ID, $2 = Payload kompakt hex, $3 = Datei
+# Count only exact ID+payload; foreign/error frames are not an echo.
+frmn() { # $1 = CAN ID, $2 = compact hex payload, $3 = file
   awk -v id="$1" -v payload="$2" '
     {
       line = toupper($0)
@@ -85,7 +85,7 @@ frmn() { # $1 = CAN-ID, $2 = Payload kompakt hex, $3 = Datei
   ' "$3"
 }
 
-# ---------------------------------------------------------------- Stufe 0
+# ---------------------------------------------------------------- Stage 0
 s0_prereq() {
   stage 0 "Voraussetzungen (FW-Datei, Modul bauen+signieren+laden, Replug)"
   local md5 sz
@@ -98,7 +98,7 @@ s0_prereq() {
     fail "FW-Bin stimmt NICHT: $sz B / $md5 (erwartet $FW_SIZE / $FW_MD5)"; return 1
   fi
 
-  # Modul aus dem Repo bauen
+  # Build the module from the repo
   info "baue xlcan.ko im Repo (make clean + make) ..."
   if ! ( cd "$REPO/kernel/xlcan" && make clean >> "$LOG" 2>&1 && make >> "$LOG" 2>&1 ); then
     fail "Modul-Build fehlgeschlagen (Details: $LOG)"; return 1
@@ -108,7 +108,7 @@ s0_prereq() {
   [ "$ver" = "0.20" ] || { fail "gebautes xlcan.ko hat Version '$ver', erwartet 0.20"; return 1; }
   pass "xlcan.ko gebaut, Version $ver"
 
-  # Signierung: MOK liegt bewusst NICHT im Repo -> Ubuntu-MOK (bewiesener Ladepfad)
+  # Signing: MOK is deliberately NOT in the repo -> Ubuntu MOK (proven load path)
   local SIGN_FILE="/usr/src/linux-headers-$(uname -r)/scripts/sign-file"
   local UP="/var/lib/shim-signed/mok/MOK.priv" UD="/var/lib/shim-signed/mok/MOK.der"
   if modinfo "$KO" 2>/dev/null | grep -q "^sig"; then
@@ -124,7 +124,7 @@ s0_prereq() {
     fail "Kein Ubuntu-MOK unter $UP — Modul bleibt unsigned"; return 1
   fi
 
-  # altes Modul raus (0.1f-DKMS-Rest), neues rein
+  # remove old module (0.1f DKMS remnant), insert new one
   run rmmod xlcan
   if insmod "$KO" >> "$LOG" 2>&1; then
     pass "xlcan v0.20 geladen (insmod)"
@@ -136,7 +136,7 @@ s0_prereq() {
   dmesg --clear
   echo -e "      ${C_Y}CANcase XL abziehen + wieder anstecken — Orakel-Stick (CH340/CH341) NICHT anfassen!${C_0}"
   ask "Replug erledigt?"
-  # Bind-POLLEN statt fixem sleep: FW-Load kann laenger dauern / Enter zu frueh
+  # Poll for binding instead of a fixed sleep: FW load can take longer / Enter too early
   local bound=0 ident_ok=0 i
   for i in $(seq 1 30); do
     if dmesg | grep -Eq 'FW-Ident: openfw cancase-openfw v0\.21|FW v0\.21, 2 Kanaele, bin-TX' 2>/dev/null; then
@@ -163,11 +163,11 @@ s0_prereq() {
   fi
 }
 
-# ---------------------------------------------------------------- Stufe 1
+# ---------------------------------------------------------------- Stage 1
 s1_up() {
   stage 1 "can0 hochfahren (500 kbit/s, Normal-Mode)"
   run ip link set can0 down
-  # Listen-Only/Loopback persistieren ueber down/up: hier immer mit aus
+  # Listen-only/loopback persist across down/up: always turn them off here
   run ip link set can0 type can bitrate 500000 listen-only off loopback off
   run ip link set can0 up
   info "up loest 0x25-Re-Init aus; frische Diagnose nach >1,5 s bewerten"
@@ -177,7 +177,7 @@ s1_up() {
     || fail "can0 state '$st' (erwartet ERROR-ACTIVE)"
 }
 
-# ---------------------------------------------------------------- Stufe 2
+# ---------------------------------------------------------------- Stage 2
 s2_d3() {
   stage 2 "D3: Orakel sendet 50 Frames -> can0 empfaengt"
   ( timeout 40 candump -n 60 can0 > "$RUN/d3.candump" ) &
@@ -188,19 +188,19 @@ s2_d3() {
   local n; n=$(cdump_n "^  can0" "$RUN/d3.candump")
   [ "$n" = "50" ] && pass "D3: 50/50 Frames empfangen" \
     || fail "D3: nur $n/50 Frames (v0.21-Gate: exakt 50/50)"
-  # RX-Diagnose: wenn candump leer ist, zaehlt der Netdev-Counter mit (Pfad: FW->0x25->URB->netdev)
+  # RX diagnosis: if candump is empty, the netdev counter increments as well (path: FW->0x25->URB->netdev)
   info "RX-Diagnose: rx_packets=$(ipstat 2) rx_dropped=$(ipstat 4) rx_errors=$(ipstat 3) (Soll: packets=50, dropped=0)"
 }
 
-# ---------------------------------------------------------------- Stufe 3
+# ---------------------------------------------------------------- Stage 3
 s3_d4() {
   stage 3 "D4: cansend -> Orakel erwartet Frame"
   ( cd "$TESTDIR" && python3 xlcan_oracle.py --port "$ORACLE_DEV" \
       --expect "t1234DEADBEEF" ) > "$RUN/d4.out" 2>&1 &
   local opid=$!
-  # TIMING-FIX: Der Orakel-Preflight dauert bis ~27 s (S6-Quirk!). Der
-  # Frame darf erst gesendet werden, wenn das Orakel BEREIT ist — sonst
-  # senden wir ins Leere, bevor die Stick-Preflights ueberhaupt laufen.
+  # TIMING FIX: The oracle preflight takes up to ~27 s (S6 quirk!). The
+  # frame must only be sent when the oracle is READY — otherwise
+  # we send into the void before the stick preflights even run.
   local w
   for w in $(seq 1 40); do
     grep -q "Stick-Preflight GRUEN" "$RUN/d4.out" 2>/dev/null && break
@@ -214,7 +214,7 @@ s3_d4() {
   sleep 1
   run cansend can0 123#DEADBEEF
   wait $opid
-  # ECHTES Urteil: "ORAKEL-URTEIL: GRUEN (Treffer=1, ..." — NICHT das Preflight-GRUEN!
+  # REAL verdict: "ORAKEL-URTEIL: GRUEN (Treffer=1, ..." — NOT the preflight GRUEN!
   if grep -q "ORAKEL-URTEIL: GRUEN (Treffer=1" "$RUN/d4.out"; then
     pass "D4: Orakel-Urteil GRUEN, Treffer=1"
   else
@@ -223,7 +223,7 @@ s3_d4() {
   fi
 }
 
-# ---------------------------------------------------------------- Stufe 4
+# ---------------------------------------------------------------- Stage 4
 s4_d5() {
   stage 4 "D5 dicht: 500 Frames @ 200 fps"
   ( cd "$TESTDIR" && python3 xlcan_oracle.py --port "$ORACLE_DEV" --send 500 --interval 0.005 ) >> "$LOG" 2>&1
@@ -235,7 +235,7 @@ s4_d5() {
   [ "${drops:-99}" -le 1 ] && pass "D5 dicht: dropped=$drops" || fail "D5 dicht: dropped=$drops Frames verloren"
 }
 
-# ---------------------------------------------------------------- Stufe 5
+# ---------------------------------------------------------------- Stage 5
 s5_details() {
   stage 5 "ip -details: frische berr-Counter + State nach 0x25-Re-Init"
   local out berr
@@ -249,18 +249,18 @@ s5_details() {
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "State ERROR-ACTIVE" || fail "State nicht ERROR-ACTIVE"
 }
 
-# ---------------------------------------------------------------- Stufe 6
+# ---------------------------------------------------------------- Stage 6
 s6_busoff() {
   stage 6 "Bus-Off-Induktion + manueller restart (Policy NOTIFY)"
-  # EXPLIZITER NORMAL-MODE-RESET: LISTEN-ONLY und LOOPBACK sind CTRLMODE-
-  # Flags, die UEBER down/up PERSISTIEREN (Mainline: priv->ctrlmode wird
-  # bei jedem do_set_mode erneut angewendet, nicht geloescht!). Ein blosser
-  # bitrate-Reset hebt sie NICHT an. Listen-Only unterdrueckt cansend mit
-  # EACCES und macht Bus-Off UNERREICHBAR (SJA sendet dann nie).
+  # EXPLICIT NORMAL MODE RESET: LISTEN-ONLY and LOOPBACK are CTRLMODE
+  # flags that PERSIST across down/up (Mainline: priv->ctrlmode is
+  # reapplied on every do_set_mode, not cleared!). A mere
+  # bitrate reset does NOT clear them. Listen-only suppresses cansend with
+  # EACCES and makes Bus-Off UNREACHABLE (SJA then never transmits).
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 listen-only off loopback off
   run ip link set can0 up
-  # Modus-Beweis: ip -details zeigt aktive Ctrmode-Flags in [] an
+  # Mode proof: ip -details shows active ctrlmode flags in []
   local flags; flags=$(ip -details link show can0 2>/dev/null | grep -o '\[[^]]*\]' | tr -d '\n')
   if echo "$flags" | grep -qE 'listen-only|loopback'; then
     fail "Normal-Mode-Reset unvollstaendig — Flags noch aktiv: $flags"
@@ -272,12 +272,12 @@ s6_busoff() {
   ask "Kabel ab?"
   local i st t0 tec txv
   t0=$SECONDS
-  # SPEC-KORREKTUR (Beweis 2026-12-22, FW v0.9): Ein Lone-Node OHNE ACK
-  # erreicht NUR ERROR-PASSIVE (TEC saturiert bei 128, weil ACK-Fehler
-  # in Error-Passive den TEC nicht mehr erhoehen — CAN-2.0-Lone-Node-
-  # Schutz). BUS-OFF ist via Kabel-ab damit UNERREICHBAR und KEIN
-  # FEHLER. Erwartung: ERROR-PASSIVE mit berr tx >= 128.
-  # BUS-OFF-Test mit dominanter Stoerung (CAN_H<->GND kurz) = separat.
+  # SPEC CORRECTION (proof 2026-12-22, FW v0.9): A lone node WITHOUT ACK
+  # reaches ONLY ERROR-PASSIVE (TEC saturates at 128 because ACK errors
+  # no longer increase TEC in Error-Passive — CAN 2.0 lone-node
+  # protection). BUS-OFF is therefore UNREACHABLE by unplugging the cable
+  # and this is NOT AN ERROR. Expectation: ERROR-PASSIVE with berr tx >= 128.
+  # BUS-OFF test with dominant disturbance (CAN_H<->GND briefly) = separate.
   while [ $((SECONDS-t0)) -lt 20 ]; do
     for i in $(seq 1 30); do run cansend can0 123#AA; done
     sleep 1
@@ -294,7 +294,7 @@ s6_busoff() {
   else
     fail "kein ERROR-PASSIVE nach 20 s (state $st, TEC=${txv:-?}) — TEC-Verlauf oben pruefen"
   fi
-  # Wiederherstellung: Re-Init per down/up (sja_full_init nullt TEC+REC)
+  # Recovery: re-init via down/up (sja_full_init zeroes TEC+REC)
   run ip link set can0 down
   run ip link set can0 up
   sleep 2
@@ -303,12 +303,12 @@ s6_busoff() {
   warn "Bus-Off-Policy (NOTIFY) und Auto-Recovery sind NUR mit dominanter Stoerung pruefbar (separater manueller Test: CAN_H<->GND kurz oder H<->L bruecken)"
 }
 
-# ---------------------------------------------------------------- Stufe 7
+# ---------------------------------------------------------------- Stage 7
 s7_restart_ms() {
   stage 7 "Auto-Recovery mit restart-ms 100"
-  # WICHTIG: IFLA_CAN_RESTART_MS ist bei laufendem Interface -EBUSY (Mainline-Regel)
-  # -> restart-ms NUR bei can0 DOWN setzen, dann hochfahren
-  # Listen-Only/Loopback persistieren ueber down/up (siehe Stufe 6): mit aus
+  # IMPORTANT: IFLA_CAN_RESTART_MS returns -EBUSY while the interface is running (mainline rule)
+  # -> set restart-ms ONLY while can0 is DOWN, then bring it up
+  # Listen-only/loopback persist across down/up (see stage 6): turn off
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 listen-only off loopback off
   run ip link set can0 type can restart-ms 100
@@ -319,9 +319,9 @@ s7_restart_ms() {
   fi
   run ip link set can0 up
   local i st tec txv
-  # SPEC-KORREKTUR wie Stufe 6: Lone-Node erreicht nur ERROR-PASSIVE.
-  # restart-ms wirkt nur auf BUS-OFF → Auto-Recovery ist OHNE
-  # dominante Stoerung nicht pruefbar (Hinweis, kein FAIL).
+  # SPEC CORRECTION as in stage 6: a lone node reaches only ERROR-PASSIVE.
+  # restart-ms applies only to BUS-OFF → auto-recovery cannot be tested WITHOUT
+  # dominant disturbance (note, not a FAIL).
   for i in $(seq 1 60); do run cansend can0 123#AA; done
   sleep 2
   st=$(can_state)
@@ -346,7 +346,7 @@ s7_restart_ms() {
   [ "$(can_state)" = "ERROR-ACTIVE" ] && pass "Normalbetrieb wiederhergestellt" || warn "state $(can_state)"
 }
 
-# ---------------------------------------------------------------- Stufe 8
+# ---------------------------------------------------------------- Stage 8
 s8_errframes() {
   stage 8 "Error-Frames (CAN_ERR_*) bei Stoerung"
   echo -e "      ${C_Y}CAN-Kabel JETZT ABZIEHEN (wird fuer Stoerungen gebraucht)${C_0}"
@@ -364,10 +364,10 @@ s8_errframes() {
   ask "Kabel dran?"
 }
 
-# ---------------------------------------------------------------- Stufe 9
+# ---------------------------------------------------------------- Stage 9
 s9_loopback() {
-  # Beweis 2026-12-26, Phasen 1/3 und V1/V2: Kernel-Local-Loopback ist
-  # immer aktiv; die FW liefert nur bei HW-Loopback ON ein zusaetzliches Echo.
+  # Proof 2026-12-26, phases 1/3 and V1/V2: kernel local loopback is
+  # always active; the FW provides an additional echo only when HW loopback is ON.
   stage 9 "Loopback: ON=2x (Kernel+FW), OFF=1x (nur Kernel)"
   run ip link set can0 down
   run ip link set can0 type can bitrate 500000 loopback on
@@ -400,7 +400,7 @@ s9_loopback() {
   fi
 }
 
-# ---------------------------------------------------------------- Stufe 10
+# ---------------------------------------------------------------- Stage 10
 s10_listenonly() {
   stage 10 "Listen-Only: empfangen ja, senden nein"
   run ip link set can0 down
@@ -423,7 +423,7 @@ s10_listenonly() {
   run ip link set can0 up
 }
 
-# ---------------------------------------------------------------- Stufe 11
+# ---------------------------------------------------------------- Stage 11
 s11_3samples() {
   stage 11 "Triple-Sampling: 500k ok, 1M abgelehnt"
   run ip link set can0 down
@@ -442,7 +442,7 @@ s11_3samples() {
   run ip link set can0 up
 }
 
-# ---------------------------------------------------------------- Stufe 12
+# ---------------------------------------------------------------- Stage 12
 s12_ts() {
   stage 12 "RX-Zeitstempel (ltick-Korrelation) + URB-Zaehler"
   ( timeout 45 candump -t d -n 60 can0 > "$RUN/ts.candump" ) &
@@ -465,14 +465,14 @@ s12_ts() {
     || warn "fremde-ch-Warnungen im dmesg ($fc)"
 }
 
-# ---------------------------------------------------------------- Stufe 13
+# ---------------------------------------------------------------- Stage 13
 s13_config_op() {
   stage 13 "Config-Op 0x25: Monitor + 3x 250000 bit/s mit 0x33-Lebensbeweis"
   local out rc i
   run ip link set can0 down
 
-  # LETZTE Stufe: die Probe detacht den Kernel-Treiber. FW-Size und MD5
-  # wurden bereits in Stufe 0 gegen die Release-Pins geprueft.
+  # LAST STAGE: the probe detaches the kernel driver. FW size and MD5
+  # were already checked against the release pins in stage 0.
   out=$(cd "$TESTDIR" && python3 xlcan_probe.py --monitor 2 2>&1)
   rc=$?
   echo "$out" >> "$LOG"
@@ -484,7 +484,7 @@ s13_config_op() {
     return 1
   fi
 
-  # Kein Stromzyklus und kein Replug zwischen diesen drei Durchlaeufen.
+  # No power cycle and no replug between these three runs.
   for i in 1 2 3; do
     info "0x25-Durchlauf $i/3: bitrate=250000, danach 0x33"
     out=$(cd "$TESTDIR" && python3 xlcan_probe.py --bitrate 250000 2>&1)
@@ -509,7 +509,7 @@ ONLY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) FROM="$2"; shift 2 ;;
-    --only) ONLY="$2"; shift 2 ;;   # z.B. --only "1 2 3" (Stufen-Nummern)
+    --only) ONLY="$2"; shift 2 ;;   # e.g. --only "1 2 3" (stage numbers)
     *) shift ;;
   esac
 done
@@ -522,18 +522,18 @@ echo "      Log: $LOG | Rohdaten: $RUN/"
 [ -n "$ONLY" ] && echo "      Nur Stufen: $ONLY"
 
 for i in "${!STAGES[@]}"; do
-  # Stufen-Nummerierung = GEDRUCKTE Nummern (0-13): --only 6 meint
-  # wirklich Stufe 6 (s6_busoff). Vorher zaehlte das Script 1-basiert
-  # (1 = Stufe 0) — off-by-one gegenueber der Ausgabe!
+  # Stage numbering = PRINTED numbers (0-13): --only 6 means
+  # actually stage 6 (s6_busoff). Previously the script counted 1-based
+  # (1 = stage 0) — off-by-one compared to the output!
   n=$i
   [ "$n" -lt "$FROM" ] && continue
   if [ -n "$ONLY" ]; then
     case " $ONLY " in *" $n "*) ;; *) continue ;; esac
   fi
   if ! "${STAGES[$i]}"; then
-    # PROZESS-REGEL: Stufe 0 = Voraussetzungen (FW-MD5, Modul, Bind).
-    # Ohne sie ist JEDE folgende Stufe wertlos (v0.8-Doppelblindflug
-    # 22:49 + 23:03: Script lief trotz FW-MD5-FAIL weiter!).
+    # PROCESS RULE: stage 0 = prerequisites (FW MD5, module, bind).
+    # Without it, EVERY subsequent stage is worthless (v0.8 run without visibility
+    # 22:49 + 23:03: script continued despite FW-MD5 FAIL!).
     if [ "$n" = "0" ]; then
       echo -e "${C_R}ABBRUCH: Stufe 0 (Voraussetzungen) fehlgeschlagen — FW/Modul pruefen, NICHT fortfahren.${C_0}"
       exit 1

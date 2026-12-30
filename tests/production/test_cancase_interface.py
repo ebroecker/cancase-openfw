@@ -22,7 +22,7 @@ from can.exceptions import (
 
 import cancase_interface as ci
 import v020_peek_ack as pump_codec
-from test_v020_peek_ack import FakeFirmware, record
+from .test_v020_peek_ack import FakeFirmware, record
 
 
 def generic_reply(op, payload=b"", status=0):
