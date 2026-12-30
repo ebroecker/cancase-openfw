@@ -27,7 +27,7 @@ CFLAGS  += $(CFLAGS_EXTRA)
 LDFLAGS := -nostdlib -nostartfiles -T $(LDSCRIPT) \
            -Wl,--gc-sections -Wl,-Map,$(BUILD)/firmware.map
 
-SRCS := src/startup.S src/board_hal.c src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c src/usb_transport.c \
+SRCS := src/startup.S src/board_hal.c src/candriver_core.c src/candriver.c src/candriver_status.c src/led.c src/usb_transport.c \
         src/main.c src/op_dispatch.c src/diag_legacy.c
 
 # Link the cyclic TX selftest only when the release flag is absent.
@@ -74,11 +74,11 @@ $(BUILD)/firmware.bin: $(BUILD)/firmware.elf
 test:
 	@mkdir -p $(BUILD)
 	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -DHOST_TESTS \
-	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c test/hal_stubs.c test/test_candriver.c \
+	    src/candriver_core.c src/candriver.c src/candriver_status.c src/led.c test/hal_stubs.c test/test_candriver.c \
 	    -o $(BUILD)/test_candriver
 	$(BUILD)/test_candriver
 	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -Itest -DHOST_TESTS \
-	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c src/usb_transport.c src/op_dispatch.c \
+	    src/candriver_core.c src/candriver.c src/candriver_status.c src/led.c src/usb_transport.c src/op_dispatch.c \
     src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
 	    test/test_binary_protocol.c \
 	    -o $(BUILD)/test_binary_protocol

@@ -1,4 +1,4 @@
-/* candriver_tx.c, Layer 2. SJA1000 PeliCAN recipes, oracle-verified. */
+/* candriver.c, Layer 2: frame data path: RX poll and TX send. */
 #include "candriver_internal.h"
 #include "led_internal.h"
 
