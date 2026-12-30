@@ -6,7 +6,7 @@
  *   ctx()      = REG32(0x0000A380) + 0x48; cmd at ctx+0x24
  *   reply hdr  = 16 B {u16 0x90, u16 status, u32 op, u32 addr, u32 len}
  *
- * This layer knows NO CAN registers and NO slcan commands.
+ * This layer knows NO CAN registers and NO protocol-specific commands.
  * It provides the op handler (e.g. op_dispatch.c) with:
  *   usb_transport_poll()      Service call per main-loop iteration:
  *                             drains pending reply chunks and

@@ -8,8 +8,8 @@ OP21 Peek+ACK pump. CAN FD, custom timing, listen-only mode and
 `receive_own_messages=True` are unsupported.
 
 Linux RX/TX and the scoped CH0 v0.21 acceptance are proven. Windows 11 is
-proven with v0.21 (two consecutive 2000-frame soak runs); CH1 and the full
-xlcan staged run remain untested.
+proven with v0.21 (two consecutive 2000-frame soak runs via the python-can
+backend). CH1 and the full xlcan staged run remain untested.
 
 ## Prerequisites
 

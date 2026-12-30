@@ -30,9 +30,11 @@ md5sum kernel/xlcan/fw/cancase-openfw.bin
 - **Linux SocketCAN:** CAN RX/TX through the `xlcan` kernel module.
 - **RX/TX/ERR LEDs:** visual channel status on supported hardware.
 - **RAM load:** proven boot-code loading; power-cycling restores boot code.
+- **Peek+ACK protocol:** safe RX retries with request IDs and
+  acknowledgement-based commit.
 
-Windows 11 is proven with v0.21 (two consecutive 2000-frame soak runs); CH1
-and the full xlcan staged run remain untested.
+Windows 11 is proven with v0.21 (two consecutive 2000-frame soak runs via the
+python-can backend). CH1 and the full xlcan staged run remain untested.
 
 ### Known limits
 

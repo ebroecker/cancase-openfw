@@ -1,5 +1,5 @@
 /* cancase-openfw, Layer 2: SJA1000 PeliCAN CAN driver (both channels).
- * Recipes verified against the original firmware and a slcan oracle.
+ * Recipes verified against the original firmware and a byte-level CAN oracle.
  */
 #ifndef CANCASE_CANDRIVER_H
 #define CANCASE_CANDRIVER_H
