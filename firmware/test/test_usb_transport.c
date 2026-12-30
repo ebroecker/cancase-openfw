@@ -1,6 +1,6 @@
-/* Host-Unit-Tests gegen die usb_transport-Schnittstelle.
- * Abgedeckt: RX-Ring, Kommandoabruf und bounded Reply-Drain. Die
- * Transport-Primitiven werden durch den Host-Mock ersetzt.
+/* Host unit tests against the usb_transport interface.
+ * Covered: RX ring, command fetch, and bounded reply drain. The
+ * transport primitives are replaced by the host mock.
  * gcc -std=c11 -Iinclude -Itest -DHOST_TESTS \
  *     src/usb_transport.c test/usb_transport_host.c test/test_usb_transport.c
  */
@@ -52,9 +52,9 @@ static void test_single_chunk_reply_unchanged(void)
 
     queue_command(cmd, sizeof cmd);
     CHECK(usb_transport_poll() == (int)sizeof cmd);
-    CHECK(host_usb_send_calls == 1); /* kein zusaetzlicher Chunk */
+    CHECK(host_usb_send_calls == 1); /* no additional chunk */
     CHECK(host_usb_recv_calls == 1);
-    CHECK(host_usb_drain_gate_calls == 0); /* Einzelchunk-Latenz unveraendert */
+    CHECK(host_usb_drain_gate_calls == 0); /* single-chunk latency unchanged */
     CHECK(host_usb_recv_final_pending == 0);
     CHECK(*ctx_reg(0x72c) == 0);
     CHECK(usb_transport_receive(out, sizeof out) == (int)sizeof out);
@@ -77,18 +77,18 @@ static void test_multi_chunk_reply_then_new_reply(void)
     CHECK(*ctx_reg(0x728) != 0);
     CHECK(*ctx_reg(0x72c) == 1);
 
-    /* Der pending Reply wird vollstaendig entleert, erst danach wird das
-     * neue Kommando abgerufen. 296 B benoetigen fuenf Chunks insgesamt. */
+    /* The pending reply is drained completely; only then is the
+     * new command fetched. 296 B require five chunks in total. */
     CHECK(usb_transport_poll() == (int)sizeof cmd);
     CHECK(host_usb_send_calls == 5);
     CHECK(host_usb_recv_calls == 1);
-    CHECK(host_usb_drain_gate_calls == 5); /* 4x vor Chunk + 1x nach finalem */
-    CHECK(host_usb_recv_final_pending == 0); /* kein Overtake des letzten Chunks */
+    CHECK(host_usb_drain_gate_calls == 5); /* 4x before chunk + 1x after final */
+    CHECK(host_usb_recv_final_pending == 0); /* no overtaking of the final chunk */
     CHECK(*ctx_reg(0x728) == 0);
     CHECK(*ctx_reg(0x72c) == 0);
 
-    /* Der Reply auf das eben abgerufene Kommando wird nicht mehr still
-     * verworfen, weil kein Reply mehr in flight ist. */
+    /* The reply to the command just fetched is no longer silently
+     * discarded because no reply is in flight anymore. */
     usb_transport_send(next_reply, sizeof next_reply);
     CHECK(host_usb_send_calls == 6);
     CHECK(memcmp((uint8_t *)host_usb_ctx + 0x524,
@@ -126,11 +126,11 @@ static void test_stalled_drain_is_bounded(void)
 
     CHECK(usb_transport_poll() == 0);
     CHECK(host_usb_send_calls == 1 + USB_TRANSPORT_DRAIN_MAX);
-    CHECK(host_usb_recv_calls == 0); /* kein Kommandoabruf waehrend Reply */
+    CHECK(host_usb_recv_calls == 0); /* no command fetch during reply */
     CHECK(host_usb_drain_gate_calls == USB_TRANSPORT_DRAIN_MAX);
     CHECK(*ctx_reg(0x72c) == 1);
 
-    /* Definiertes Weiterarbeiten im naechsten Poll, kein Haenger. */
+    /* Defined continued operation in the next poll; no hang. */
     host_usb_send_stall = 0;
     CHECK(usb_transport_poll() == (int)sizeof cmd);
     CHECK(host_usb_recv_calls == 1);
@@ -150,7 +150,7 @@ static void test_rx_ring(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(h == 0 && t == 0 && u == 0);
 
-    /* FIFO-Reihenfolge ueber 3 Records */
+    /* FIFO order across 3 records */
     for (int k = 0; k < 3; k++) {
         memset(rec, 0, sizeof rec);
         rec[0] = (uint8_t)k;
@@ -164,8 +164,8 @@ static void test_rx_ring(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 0 && h == t);
 
-    /* Vollstand: Head-Write + Tail-Advance bei Vollstand -> maximal
-     * USB_TRANSPORT_RXQ_N - 1 Records nutzbar (ein wasted Slot). */
+    /* Full condition: head write + tail advance when full -> at most
+     * USB_TRANSPORT_RXQ_N - 1 records usable (one wasted slot). */
     for (unsigned k = 0; k < USB_TRANSPORT_RXQ_N + 2u; k++) {
         memset(rec, 0, sizeof rec);
         rec[0] = (uint8_t)k;
@@ -179,7 +179,7 @@ static void test_rx_ring(void)
     CHECK(out[(USB_TRANSPORT_RXQ_N - 2) * USB_TRANSPORT_RXQ_REC] ==
           (uint8_t)(USB_TRANSPORT_RXQ_N + 1));
 
-    /* max_rec-Begrenzung: Teil-Drain, Rest bleibt */
+    /* max_rec limit: partial drain, remainder stays */
     usb_transport_rxq_reset();
     for (int k = 0; k < 5; k++) {
         memset(rec, 0, sizeof rec);
@@ -212,7 +212,7 @@ static void test_rx_peek_commit(void)
     CHECK(usb_transport_rxq_peek(out, 2) == 2);
     CHECK(out[0] == 0x20 && out[USB_TRANSPORT_RXQ_REC] == 0x21);
     usb_transport_rxq_state(&h, &t, &u);
-    CHECK(u == 4 && t == 0); /* Peek konsumiert nichts. */
+    CHECK(u == 4 && t == 0); /* Peek consumes nothing. */
     CHECK(usb_transport_rxq_peek(out, 2) == 2 && out[0] == 0x20);
 
     usb_transport_rxq_commit(2);
@@ -221,7 +221,7 @@ static void test_rx_peek_commit(void)
     CHECK(usb_transport_rxq_peek(out, 16) == 2);
     CHECK(out[0] == 0x22 && out[USB_TRANSPORT_RXQ_REC] == 0x23);
 
-    /* Commit ist auf die tatsaechliche Belegung begrenzt, kein Unterlauf. */
+    /* Commit is limited to the actual occupancy; no underflow. */
     usb_transport_rxq_commit(99);
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 0 && h == t);
@@ -229,9 +229,9 @@ static void test_rx_peek_commit(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 0 && h == t);
 
-    /* Ein un-ACKter Stage darf auch bei Vollauslastung nicht durch
-     * overwrite-oldest ueberschrieben werden. Neue Records werden dann
-     * verworfen; Tail und die bereits gestagten Bytes bleiben stabil. */
+    /* An un-ACKed stage must not be overwritten by
+     * overwrite-oldest even at full utilization. New records are then
+     * discarded; the tail and the already staged bytes remain stable. */
     usb_transport_rxq_reset();
     for (int k = 0; k < 3; k++) {
         memset(rec, 0, sizeof rec);

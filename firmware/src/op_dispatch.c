@@ -1,25 +1,25 @@
 /* op_dispatch.c, Layer 3: binary example app (ops 0x33/21/25/23/46/47/50) over usb_transport.
  *
- * Der Bootcode-Transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx-Adressen,
- * Framing/Chunking/Drain-Gate) lebt in usb_transport.c/.h — diese Datei
- * enthaelt KEINE direkten Transport-Zugriffe mehr (Umbau, kein Fix: alle
- * uebrigen Op-Semantiken bleiben wie zuvor; ASCII op 0x20 ist seit FW
- * v0.8 vollstaendig entfernt, Rohdaten phase-D/transport/strict/).
+ * The boot code transport (BC_RECV/BC_SEND/BC_DISPATCH, ctx addresses,
+ * framing/chunking/drain gate) lives in usb_transport.c/.h — this file
+ * contains NO direct transport accesses anymore (refactor, not a fix: all
+ * remaining op semantics remain as before; ASCII op 0x20 was completely
+ * removed in FW v0.8; raw data in phase-D/transport/strict/).
  *
  * Host protocol (used by tools/cancased.py):
  *   packet  = {u16 op, u16 0, u32 plen, payload...}
  *   op 0x33 identity        -> payload = ASCII fw_ident
  *   op 0x23 binary TX       -> payload = 16 B {ext, rtr, dlc, channel,
  *                              u32 id LE, data[8]}, reply = 1 B Status
- *   op 0x24 counter reset   -> payload = 1 B Kanal, reply = 1 B rc
- *   op 0x48 TX trace        -> payload = 16 B Completion-Snapshot
- *                              (SR/IR/ECC/TEC vorher/nachher/RC), RAM-only
+ *   op 0x24 counter reset   -> payload = 1 B channel, reply = 1 B rc
+ *   op 0x48 TX trace        -> payload = 16 B completion snapshot
+ *                              (SR/IR/ECC/TEC before/after/RC), RAM-only
  *   op 0x21 RX POLL (v0.20) -> OUT-Payload {u32 request_id, u32 ack_request_id,
  *                              u8 max_records}; Reply = {u16 0x00A1, u16 errcode,
  *                              u32 request_id, u8 n, n x 20 B Records}.
  *                              Records: {u32 ltick, u8 ch, u8 ext, u8 rtr,
- *                              u8 dlc, u32 id, u8 data[8]}. Peek veraendert den
- *                              Ring-Tail nicht; nur ein passender ACK commitet.
+ *                              u8 dlc, u32 id, u8 data[8]}. Peek does not change the
+ *                              ring tail; only a matching ACK commits.
  *   op 0x25 config          -> a = bitrate, b = bit0 listen-only,
  *                              bit1 busoff-policy (v0.3: 1 = AUTO
  *                              default, 0 = NOTIFY/host-controlled),
@@ -31,15 +31,15 @@
 #include "cancase/usb_backend.h"
 #include "cancase/usb_transport.h"
 #include "cancase/op_dispatch.h"
+#include "op_dispatch_internal.h"
 #include "cancase/diag_legacy.h"
 #include "cancase/board_hal.h"
 
 #ifdef CANCASE_EP0_PROBE
-#include "cancase/ep0_probe.h"   /* G0'-Liveprobe: NUR im Probe-Build */
+#include "ep0_probe.h"          /* G0' live probe: ONLY in the probe build */
 #endif
 
 extern const char fw_ident[];
-extern hal_status_t hal_init_step(unsigned step);
 
 
 /* Phase B diagnostics (op 0x46, read-only) */
@@ -73,8 +73,8 @@ static uint32_t slcan_get_le32(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Baut genau den produktiven op-0x46-Reply. Der Host-Test ruft diese
- * Funktion mit gemockten SJA-Registern auf, ohne USB-Transport zu benoetigen. */
+/* Builds exactly the production op 0x46 reply. The host test calls this
+ * function with mocked SJA registers, without needing USB transport. */
 int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
 {
     can_status_t s;
@@ -82,11 +82,11 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
 
     if (!r || cap < SLCAN_DIAG_REPLY_LEN ||
         (ch != CAN_CH0 && ch != CAN_CH1)) return -1;
-    can_get_status(ch, &s);            /* zentrale IR-/ECC-/ALC-Dekodierung */
+    can_get_status(ch, &s);            /* central IR/ECC/ALC decoding */
     usb_transport_rxq_state(&rh46, &rt46, &used46);
     usb_transport_reply_hdr(r, 0x46u, 0u, SLCAN_DIAG_PAYLOAD_LEN);
 
-    /* Payload-Layout (Offsets relativ zu r[16]), v0.4: 42 B:
+    /* Payload layout (offsets relative to r[16]), v0.4: 42 B:
      *  [0] hal_rc  [1] restore_err  [2] can_init_rc  [3] CAN err state
      *  [4..7] tx_count  [8..11] rx_count  [12..15] busoff_count
      *  [16] ring h  [17] ring t  [18] ring used
@@ -94,13 +94,13 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
      *  [25] selftest  [26] TXERR  [27] RXERR
      *  [28] last_ecc  [29] last_alc
      *  [30..33] bus_error_count  [34..37] arb_lost_count
-     *  [38..41] overrun_count (alle u32 LE)
+     *  [38..41] overrun_count (all u32 LE)
      */
     r[16] = (uint8_t)(g_hal_rc == -1000 ? 0x7F : (int8_t)g_hal_rc);
     r[17] = g_restore_err;
     r[18] = (uint8_t)(g_can_init_rc[ch] == -1000 ? 0x7F :
                        (int8_t)g_can_init_rc[ch]);
-    r[19] = (uint8_t)s.err;             /* ACTIVE/PASSIVE/BUSOFF, nicht lifecycle */
+    r[19] = (uint8_t)s.err;             /* ACTIVE/PASSIVE/BUSOFF, not lifecycle */
     slcan_put_le32(&r[20], s.tx_count);
     slcan_put_le32(&r[24], s.rx_count);
     slcan_put_le32(&r[28], s.busoff_count);
@@ -123,7 +123,7 @@ int slcan_build_diag_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
     return (int)SLCAN_DIAG_REPLY_LEN;
 }
 
-/* Alter Host-/Testaufruf bleibt ausdrücklich CH0. */
+/* The old host/test call still explicitly uses CH0. */
 int slcan_build_diag_reply(uint8_t *r, uint32_t cap)
 {
     return slcan_build_diag_reply_ch(r, cap, CAN_CH0);
@@ -135,13 +135,13 @@ int slcan_build_tx_trace_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
 
     if (!r || cap < SLCAN_TX_TRACE_REPLY_LEN ||
         (ch != CAN_CH0 && ch != CAN_CH1)) return -1;
-    can_get_tx_trace(ch, &t);           /* RAM-only, kein IR-Read */
+    can_get_tx_trace(ch, &t);           /* RAM-only, no IR read */
     usb_transport_reply_hdr(r, 0x48u, 0u, SLCAN_TX_TRACE_PAYLOAD_LEN);
 
-    /* Payload-Layout, alle Offsets relativ zu r[16]:
+    /* Payload layout, all offsets relative to r[16]:
      * [0..3] sequence u32 LE  [4] SR  [5] IR  [6] ECC  [7] CAN err
-     * [8] TEC vor CMR  [9] TEC nach Completion  [10] RXERR nach Completion
-     * [11] rc s8  [12] polls  [13] valid  [14..15] reserviert (0). */
+     * [8] TEC before CMR  [9] TEC after completion  [10] RXERR after completion
+     * [11] rc s8  [12] polls  [13] valid  [14..15] reserved (0). */
     slcan_put_le32(&r[16], t.sequence);
     r[20] = t.sr;
     r[21] = t.ir;
@@ -160,7 +160,7 @@ int slcan_build_tx_trace_reply_ch(uint8_t *r, uint32_t cap, can_channel_t ch)
 
 int slcan_config_channel(const uint8_t *payload, uint32_t pl2)
 {
-    /* Alte 8-B-Payloads haben kein Kanalbyte und bleiben CH0. */
+    /* Old 8-B payloads have no channel byte and remain CH0. */
     if (pl2 < 9u) return CAN_CH0;
     if (!payload || payload[8] > (uint8_t)CAN_CH1) return -1;
     return payload[8];
@@ -168,17 +168,17 @@ int slcan_config_channel(const uint8_t *payload, uint32_t pl2)
 
 int slcan_diag_channel(const uint8_t *payload, uint32_t pl2)
 {
-    /* 0x46/0x48 ohne optionales Kanalbyte bleiben CH0. */
+    /* 0x46/0x48 without an optional channel byte remain CH0. */
     if (pl2 < 1u) return CAN_CH0;
     if (!payload || payload[0] > (uint8_t)CAN_CH1) return -1;
     return payload[0];
 }
 
 /* ---- pure helpers (host-testable) ---------------------------------------- */
-/* op 0x23: kompaktes Binaerformat. Byte 3 ist seit v0.7 der Kanal (0/1);
- * alte Treiber senden dort 0.
- * Die acht Datenbytes werden immer vollstaendig uebernommen; dlc begrenzt
- * spaeter im bewährten Sende-Pfad die tatsaechlich gueltigen Bytes. */
+/* op 0x23: compact binary format. Byte 3 has been the channel since v0.7 (0/1);
+ * old drivers send 0 there.
+ * All eight data bytes are always copied; dlc later limits
+ * the actually valid bytes in the proven transmit path. */
 int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
 {
     uint32_t id;
@@ -206,9 +206,9 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
 }
 
 /* ---- backend vtable ------------------------------------------------------ */
-/* EIN Staging-Slot fuer OP 0x21. Die Records sind Kopien; der Ring-Tail
- * bleibt bis zum passenden ACK unveraendert. Bei Re-Emission mit neuer
- * request_id wird nur die Staging-ID mitgefuehrt, niemals der Inhalt. */
+/* ONE staging slot for OP 0x21. The records are copies; the ring tail
+ * remains unchanged until the matching ACK. On re-emission with a new
+ * request_id, only the staging ID is updated, never the content. */
 static uint8_t s_op21_records[SLCAN_OP21_MAX_RECORDS * USB_TRANSPORT_RXQ_REC];
 static uint8_t s_op21_staged_n;
 static uint32_t s_op21_staging_id;
@@ -222,29 +222,29 @@ static int slc_init(void) {
     return 0;
 }
 
-/* ---- op 0x6D: minimal_tx_6d — ALTER DIAGNOSEPFAD (nicht produktiv). ----
- * Portiert aus fw/main.c minimal_tx() (v0.61..v0.73-Ara). Flags =
- * cmd[12..15] (u32), Reply = 16+400 B (st[]-Layout wie Referenz).
- * WICHTIG (Referenzmatrix-Korrektur):
- *  - NICHT die Referenz fuer den produktiven TX/RX-Pfad. Produktiv-Referenz
- *    ist die PoC detect_harvest()-Familie (op 0x10/memtype 0x6C):
- *    TX = Stage 18 (TXB-Readback, eindeutiger Payload), RX = Stage 19/20
- *    (SJA-Poll RBS, RXB-Fenster, RRB, FIFO/Overrun).
- *  - Die FI/DLC-Behandlung dieses Diagnosepfads (stale TXB-Mirror etc.)
- *    ist keine funktionierende Referenz.
- *  - Die Doorbell-Abbruchbedingung (Abbruch nach dem Doorbell-Fenstercheck
- *    bei totem Fenster) ist NICHT 1:1 zur PoC — dokumentierte Absicht.
+/* ---- op 0x6D: minimal_tx_6d — OLD DIAGNOSTIC PATH (not production). ----
+ * Ported from fw/main.c minimal_tx() (v0.61..v0.73 era). Flags =
+ * cmd[12..15] (u32), reply = 16+400 B (st[] layout as in the reference).
+ * IMPORTANT (reference matrix correction):
+ *  - NOT the reference for the production TX/RX path. The production reference
+ *    is the PoC detect_harvest() family (op 0x10/memtype 0x6C):
+ *    TX = Stage 18 (TXB readback, unique payload), RX = Stage 19/20
+ *    (SJA poll RBS, RXB window, RRB, FIFO/overrun).
+ *  - The FI/DLC handling of this diagnostic path (stale TXB mirror etc.)
+ *    is not a working reference.
+ *  - The doorbell abort condition (abort after the doorbell window check
+ *    with a dead window) is NOT 1:1 with the PoC — documented intent.
  * -------------------------------------------------------------- */
 static void slc_poll(void) {
     uint8_t *cmd;
     uint16_t op;
 
 #ifdef CANCASE_EP0_PROBE
-    ep0_probe_poll();        /* G0': EP0-Eventwort-Sampling, JEDE Loop-Pass */
+    ep0_probe_poll();        /* G0': EP0 event word sampling, EVERY loop pass */
 #endif
-    int plen = usb_transport_poll();     /* Reply-Chunks entleeren VOR dem
-                                        naechsten Kommando (bootcode
-                                        0x14d30 1:1), dann Kommando holen */
+    int plen = usb_transport_poll();     /* Drain reply chunks BEFORE the
+                                        next command (boot code
+                                        0x14d30 1:1), then fetch the command */
     if (plen == 0)
         return;
     cmd = (uint8_t *)(uintptr_t)usb_transport_cmd();
@@ -260,18 +260,18 @@ static void slc_poll(void) {
                                               * raw USB-port-reset over our
                                               * RUNNING fw (the engine-wedge
                                               * behind every stochastic death) */
-        /* v1.08c: Soft-Reboot als ECHTER CPU-Reset über den Watchdog.
-         * Der Raw-Jump zu 0x01000000 liess die USB-Session kollabieren
-         * (live verifiziert: nach dem Jump bleibt das Gerät enumeriert,
-         * aber STUMM — der Bootcode-Re-Entry bedient die Endpoints nicht
-         * mehr; der fwloader fällt darauf auf usb_reset, der das Gerät
-         * endgültig verliert, 40+ s Enumerations-Chaos). Der WD-Reset
-         * kalt-resetet die komplette CPU: Pull-up fällt, saubere
-         * Re-Enumeration, Bootcode im definierten Power-up-Zustand. */
+        /* v1.08c: soft reboot as a REAL CPU reset via the watchdog.
+         * The raw jump to 0x01000000 caused the USB session to collapse
+         * (verified live: after the jump the device remains enumerated,
+         * but SILENT — boot code re-entry no longer services the endpoints;
+         * the fwloader falls back to usb_reset, which
+         * permanently loses the device, 40+ s of enumeration chaos). The WD reset
+         * cold-resets the entire CPU: pull-up drops, clean
+         * re-enumeration, boot code in the defined power-up state. */
         *(volatile uint16_t *)WD_CMR = WD_CMR_OEM;      /* OEM-Timeout      */
-        *(volatile uint16_t *)WD_CR  = WD_KEY_RESTART;  /* Zaehler restart  */
+        *(volatile uint16_t *)WD_CR  = WD_KEY_RESTART;  /* counter restart  */
         *(volatile uint16_t *)WD_OMR = WD_OMR_ARM_RSTEN;/* arm + reset-on-ovf*/
-        for (;;) { }                         /* WD uebernimmt in Sekunden */
+        for (;;) { }                         /* WD takes over within seconds */
     }
     if (op == 0x33u) {                       /* identity */
         uint8_t r[16 + 64];
@@ -282,13 +282,13 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x23u) {                       /* binary TX, 16 B payload */
-        /* Reply ZUERST senden, can_send_frame erst DANACH ausfuehren:
-         * TXB/CMR-Writes waehrend des USB-Reply-Transfers koennen in der
-         * Engine-Bridge verloren gehen. Status = Parse-Abnahme; das echte
-         * TX-Result landet danach in g_last_tx_rc[ch] (via 0x46/0x47).
-         * Der 17-B-Reply wird vom unbeaenderten, bewaehrten Transport als
-         * ein Chunk submitted; kein Transport-Umbau in diesem Fix.
-         * Byte 3 der Payload (cmd[11]) waehlt den Kanal (0/1). */
+        /* Send reply FIRST, execute can_send_frame only AFTERWARDS:
+         * TXB/CMR writes during the USB reply transfer can be lost in the
+         * engine bridge. Status = parse acceptance; the actual
+         * TX result lands afterwards in g_last_tx_rc[ch] (via 0x46/0x47).
+         * The 17-B reply is submitted by the unchanged, proven transport as
+         * one chunk; no transport refactor in this fix.
+         * Byte 3 of the payload (cmd[11]) selects the channel (0/1). */
         uint8_t r[17];
         can_frame_t f;
         int ch = (pl2 >= 4u && cmd[11] <= (uint8_t)CAN_CH1) ?
@@ -296,7 +296,7 @@ static void slc_poll(void) {
         int used = slcan_parse_bin_tx(cmd + 8, pl2, &f);
         int rc = (used > 0) ? 0 : -3;
 
-        if (ch < 0) {                   /* ungueltiger Kanal: kein CH0-Update */
+        if (ch < 0) {                   /* invalid channel: no CH0 update */
             r[16] = 2u;
             usb_transport_reply_hdr(r, op, 0u, 1u);
             usb_transport_send(r, 17u);
@@ -307,7 +307,7 @@ static void slc_poll(void) {
         usb_transport_reply_hdr(r, op, 0u, 1u);
         usb_transport_send(r, 17u);
         if (used > 0) {
-            int trc = can_send_frame((can_channel_t)ch, &f); /* nach Reply */
+            int trc = can_send_frame((can_channel_t)ch, &f); /* after reply */
             g_last_tx_rc[ch] = trc;
         }
         return;
@@ -318,7 +318,7 @@ static void slc_poll(void) {
                  (int)cmd[8] : -1;
         int rc;
 
-        if (ch < 0) {                   /* Payload/Kanal ungueltig */
+        if (ch < 0) {                   /* payload/channel invalid */
             r[16] = 2u;
             usb_transport_reply_hdr(r, op, 0u, 1u);
             usb_transport_send(r, 17u);
@@ -336,16 +336,16 @@ static void slc_poll(void) {
         uint8_t max_records = 0u, errcode = 0u;
         int n = 0;
 
-        /* BC_RECV meldet laut Bootcode-Disassembly nur 1=command-ready,
-         * nicht die Gesamt-Kommandolaenge. Daher plen hier nicht gegen
-         * 8+payload pruefen; pl2 validiert die OP21-Payload wie bei den
-         * anderen Op-Handlern. */
+        /* According to the boot code disassembly, BC_RECV reports only 1=command-ready,
+         * not the total command length. Therefore do not check plen here against
+         * 8+payload; pl2 validates the OP21 payload as with the
+         * other op handlers. */
         if (pl2 == SLCAN_OP21_CMD_PAYLOAD_LEN) {
             request_id = slcan_get_le32(cmd + 8);
             ack_request_id = slcan_get_le32(cmd + 12);
             max_records = cmd[16];
-            /* request_id=0 ist reserviert: ack==0 bedeutet "kein ACK",
-             * ein Stage mit ID 0 koennte sonst niemals commitet werden. */
+            /* request_id=0 is reserved: ack==0 means "no ACK",
+             * a stage with ID 0 could otherwise never be committed. */
             if (request_id == 0u || max_records > SLCAN_OP21_MAX_RECORDS)
                 errcode = 2u;
         } else {
@@ -353,8 +353,8 @@ static void slc_poll(void) {
         }
 
         if (errcode == 0u) {
-            /* ACK zuerst: genau ein Commit des zuvor gestagten Blocks.
-             * ack==0 oder eine andere ID ist ausdruecklich kein ACK. */
+            /* ACK first: exactly one commit of the previously staged block.
+             * ack==0 or a different ID is explicitly not an ACK. */
             if (s_op21_staged && ack_request_id != 0u &&
                 ack_request_id == s_op21_staging_id) {
                 usb_transport_rxq_commit(s_op21_staged_n);
@@ -363,13 +363,13 @@ static void slc_poll(void) {
             }
 
             if (s_op21_staged) {
-                /* Reply-Verlust/OUT-Retry: identische Records erneut
-                 * senden. max_records wird bis zum ACK nicht neu angewandt. */
+                /* Reply loss/OUT retry: send identical records again.
+                 * max_records is not reapplied before the ACK. */
                 n = s_op21_staged_n;
                 s_op21_staging_id = request_id;
             } else {
-                /* Peek kopiert ab Tail, veraendert aber weder Head noch
-                 * Tail. Ein leerer Ring antwortet sofort mit n=0. */
+                /* Peek copies from the tail but changes neither head nor
+                 * tail. An empty ring responds immediately with n=0. */
                 n = usb_transport_rxq_peek(s_op21_records, max_records);
                 if (n > 0) {
                     s_op21_staged_n = (uint8_t)n;
@@ -392,8 +392,8 @@ static void slc_poll(void) {
                               (uint32_t)n * USB_TRANSPORT_RXQ_REC);
         return;
     }
-    /* 0x22 ist reserviert und darf nicht als Host-Kommando verwendet
-     * werden. Die Konfiguration liegt deshalb auf 0x25. */
+    /* 0x22 is reserved and must not be used as a host command
+     * Configuration is therefore on 0x25. */
     if (op == 0x25u) {                       /* config: a=bitrate, b=flags, ch */
         uint32_t a = (uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8) |
                      ((uint32_t)cmd[10] << 16) | ((uint32_t)cmd[11] << 24);
@@ -404,7 +404,7 @@ static void slc_poll(void) {
         can_config_t cfg;
         int init_rc;
 
-        if (ch < 0) {                       /* ungueltiger Kanal: reject */
+        if (ch < 0) {                       /* invalid channel: reject */
             r[16] = 2u;
             usb_transport_reply_hdr(r, op, 0u, 1u);
             usb_transport_send(r, 17u);
@@ -417,14 +417,14 @@ static void slc_poll(void) {
         cfg.triple_sampling = (b & 8u) != 0u;
         cfg.use_raw_btr = false; cfg.btr0 = cfg.btr1 = 0;
         /* v0.5: bit2 = loopback (STM + SRR), bit3 = triple-sampling
-         * (BTR1.SAM, nur bis 500 kbit/s). Das bestehende
-         * Command-/Payload-Layout und die Bits 0/1 bleiben unveraendert. */
+         * (BTR1.SAM, only up to 500 kbit/s). The existing
+         * command/payload layout and bits 0/1 remain unchanged. */
         /* v0.3 M2: b bit1 = busoff-policy. 1 = AUTO (FW-Default,
-         * abwaertskompatibel), 0 = NOTIFY (Host entscheidet per
-         * restart_ms / restart; Kernel-Treiber fordert 0 an). */
-        /* v0.7: cmd[16] bzw. Payload-Offset 8 waehlt den Kanal. Fehlendes
-         * Byte (alte 8-B-Payload) bedeutet CH0; nur dieser Kanal wird
-         * re-initialisiert. */
+         * backwards-compatible), 0 = NOTIFY (host decides via
+         * restart_ms / restart; kernel driver requests 0). */
+        /* v0.7: cmd[16] or payload offset 8 selects the channel. A missing
+         * byte (old 8-B payload) means CH0; only this channel is
+         * reinitialized. */
         init_rc = can_init_channel((can_channel_t)ch, &cfg);
         g_can_init_rc[ch] = init_rc;
         r[16] = (init_rc == 0) ? 0u : 1u;
@@ -436,28 +436,28 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x47u) {
-        /* Transport-Validierung (Phase D): RAM-only Diagnoseop. KEIN
-         * SJA-, Engine-, CAN- oder Watchdog-Zugriff. Die ctx-Felder
-         * werden GELESEN bevor der eigene send_reply sie veraendert.
-         * Feldbedeutungen erst NACH der Bootcode-Pruefung beschriften:
+        /* Transport validation (Phase D): RAM-only diagnostic op. NO
+         * SJA, engine, CAN, or watchdog access. The ctx fields
+         * are READ before our own send_reply changes them.
+         * Label field meanings only AFTER the boot code check:
          *   [0..3]   c = ctx_ptr()
-         *   [4..7]   u32 @ c+0x000   (BC_SEND-Limit-Feld!)
+         *   [4..7]   u32 @ c+0x000   (BC_SEND limit field!)
          *   [8..11]  u32 @ c+0x004
          *   [12..15] u32 @ c+0x724
          *   [16..19] u32 @ c+0x728
          *   [20..23] u32 @ c+0x72c
-         * RAM-only-Status (can_get_status_ram, keine SJA-Reads):
+         * RAM-only status (can_get_status_ram, no SJA reads):
          *   [24]     can state
          *   [25..28] tx_count   [29..32] rx_count   [33..36] busoff_count
          *   [37..40] last_tx_rc (s32)
          *   [41] ring head  [42] tail  [43] used
-         * Reply gesamt 16+44 = 60 B < 64. */
+         * Total reply 16+44 = 60 B < 64. */
         {
             uint8_t r9[16 + 44];
             can_status_t s;
             uint8_t ctxd[24];
             can_get_status_ram(CAN_CH0, &s);
-            usb_transport_diag_ctx(ctxd);   /* RAM-only, VOR eigenem Reply */
+            usb_transport_diag_ctx(ctxd);   /* RAM-only, BEFORE our own reply */
             for (int k = 0; k < 24; k++) r9[16 + k] = ctxd[k];
             usb_transport_rxq_state(&r9[57], &r9[58], &r9[59]);
             r9[40] = (uint8_t)s.state;
@@ -477,24 +477,24 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x50u) {
-        /* v1.07: synthetic reply-size probe. GESAMTANTWORT = 16+N Byte
-         * (16-B-Header + N Nutzdaten), max. 512 B. NO SJA access involved.
-         * Verbindliches Protokoll (0x50-Fix, konsistent validiert):
-         *   gueltig:   N = 1..496          -> 16+N Byte Nutzdaten-Reply
-         *   ungueltig: N = 0 und N > 496
-         *              (inkl. N = 513..65535) -> EXPLIZITER 17-B-Reject:
-         *              Header-Status 0x03 (Feld [2..3], wie PoC read_hdr)
-         *              + Payload 0xEE. KEIN stilles Kuerzen, KEINE Ersetzung
-         *              durch N=1, KEIN Timeout.
-         *   ungueltige Payload-Laengen (pl2 == 0 oder pl2 > 2) werden
-         *   ebenfalls explizit mit 0x03/0xEE abgelehnt.
-         * N-Protokoll: pl2 == 1 -> N = cmd[8] (byte-kompatibel)
+        /* v1.07: synthetic reply-size probe. TOTAL RESPONSE = 16+N bytes
+         * (16-B header + N payload), max. 512 B. NO SJA access involved.
+         * Binding protocol (0x50 fix, consistently validated):
+         *   valid:     N = 1..496          -> 16+N-byte total reply
+         *   invalid:   N = 0 and N > 496
+         *              (incl. N = 513..65535) -> EXPLICIT 17-B reject:
+         *              header status 0x03 (field [2..3], as in PoC read_hdr)
+         *              + payload 0xEE. NO silent truncation, NO replacement
+         *              with N=1, NO timeout.
+         *   invalid payload lengths (pl2 == 0 or pl2 > 2) are
+         *   likewise explicitly rejected with 0x03/0xEE.
+         * N protocol: pl2 == 1 -> N = cmd[8] (byte-compatible)
          *              pl2 == 2 -> N = cmd[8] | cmd[9]<<8 (u16)
-         * send_reply-Kapazitaet: 0x724-0x524 = 512 B GESAMT inkl. 16-B-
-         * Header, daher N <= 496. */
+         * send_reply capacity: 0x724-0x524 = 512 B TOTAL incl. 16-B-
+         * header, therefore N <= 496. */
         uint32_t nn;
         uint8_t rrej[17];
-        if (pl2 == 0u || pl2 > 2u) {         /* ungueltige Payload-Laenge */
+        if (pl2 == 0u || pl2 > 2u) {         /* invalid payload length */
             usb_transport_reply_hdr(rrej, op, 0u, 1u);
             rrej[2] = 0x03u; rrej[16] = 0xEEu;
             usb_transport_send(rrej, 17u);
@@ -502,7 +502,7 @@ static void slc_poll(void) {
         }
         nn = (pl2 == 2u) ? ((uint32_t)cmd[8] | ((uint32_t)cmd[9] << 8))
                          : (uint32_t)cmd[8];
-        if (nn == 0u || nn > 496u) {         /* ungueltiges N: explizit */
+        if (nn == 0u || nn > 496u) {         /* invalid N: explicit */
             usb_transport_reply_hdr(rrej, op, 0u, 1u);
             rrej[2] = 0x03u; rrej[16] = 0xEEu;
             usb_transport_send(rrej, 17u);
@@ -518,8 +518,8 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x48u) {
-        /* Letzter TX-Completion-Snapshot; wie 0x46 optional ein Kanalbyte.
-         * Die Abfrage ist RAM-only und loest insbesondere kein IR-Read aus. */
+        /* Latest TX completion snapshot; optionally one channel byte as with 0x46.
+         * The query is RAM-only and in particular does not trigger an IR read. */
         int ch = slcan_diag_channel(cmd + 8, pl2);
         uint8_t r8[SLCAN_TX_TRACE_REPLY_LEN];
         int len;
@@ -536,9 +536,9 @@ static void slc_poll(void) {
         return;
     }
     if (op == 0x46u) {
-        /* v0.7: optionales ein Byte Kanal-Payload (cmd[8]); ohne Byte
-         * bleibt die Abfrage CH0. Die 42-B-Antwort bleibt unveraendert;
-         * p[3] meldet jetzt den CAN-Fehlerzustand, p[24] den Lifecycle. */
+        /* v0.7: optional one-byte channel payload (cmd[8]); without a byte
+         * the query remains CH0. The 42-B response remains unchanged;
+         * p[3] now reports the CAN error state, p[24] the lifecycle. */
         int ch = slcan_diag_channel(cmd + 8, pl2);
         uint8_t r7[SLCAN_DIAG_REPLY_LEN];
         int len;
@@ -554,14 +554,14 @@ static void slc_poll(void) {
             usb_transport_send(r7, (uint32_t)len);
         return;
     }
-    if (diag_legacy_op(op, cmd))             /* Legacy-Diagnose (0x44/45/52/6D) */
+    if (diag_legacy_op(op, cmd))             /* legacy diagnostics (0x44/45/52/6D) */
         return;
 #ifdef CANCASE_EP0_PROBE
     if (op == 0x53u) {
-        /* G0'-Liveprobe (NUR Probe-Build): EP0-Event-Status lesen oder
-         * Stage 2 (Mailbox-14-Fetch) scharf schalten. payload[0]:
-         *   0 (oder leer) = nur lesen, 1 = Stage 2 aktivieren.
-         * Reply = 16 + 80 B, Layout siehe ep0_probe.c. */
+        /* G0' live probe (ONLY in the probe build): read EP0 event status or
+         * activate stage 2 (mailbox 14 fetch). payload[0]:
+         *   0 (or empty) = read only, 1 = activate stage 2.
+         * Reply = 16 + 80 B, layout: see ep0_probe.c. */
         {
             uint8_t mode = (pl2 >= 1u) ? cmd[8] : 0u;
             const uint8_t *p53 = ep0_probe_op53(mode);

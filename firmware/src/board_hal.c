@@ -24,14 +24,14 @@ void hal_busy_wait_ms(uint32_t ms)
 }
 
 /* ---- watchdog ------------------------------------------------------------
- * v1.07 KORREKTUR: 0xFFFF8000 ist bei AT91X40 der SYSTEM TIMER (ST), kein
- * Watchdog. Die Bring-up-FW hat diese Register-Gruppe EXPLIZIT NIE
- * beschrieben ("die echten WD-Register @0xFFFF8000 werden von uns NIE
- * beschrieben", fw/main.c 5394; echter OEM-WDT = 0xFFFFFD40 und dessen
- * Pet "geht auf dieser MC-Klasse ins Leere, dabt=0 bewiesen").
- * Unser hal_wdt_disarm/arm_kick schrieb ST_CR/ST_PIMR = 0x2340/0x3700 und
- * hal_wdt_kick ST_CR = 0xC071 JE LOOP-ITERATION — der maßgebliche
- * Wedge-Verdacht. Default (CANCASE_WDT_TOUCH=0): gar kein Zugriff mehr. */
+ * v1.07 CORRECTION: 0xFFFF8000 is the SYSTEM TIMER (ST) on AT91X40, not a
+ * watchdog. The bring-up FW has NEVER EXPLICITLY written this register group
+ * ("the real WD registers @0xFFFF8000 are NEVER written by us",
+ * fw/main.c 5394; real OEM WDT = 0xFFFFFD40 and its
+ * kick "goes nowhere on this MCU class, dabt=0 proven").
+ * Our hal_wdt_disarm/arm_kick wrote ST_CR/ST_PIMR = 0x2340/0x3700 and
+ * hal_wdt_kick ST_CR = 0xC071 EVERY LOOP ITERATION — the prime
+ * wedge suspect. Default (CANCASE_WDT_TOUCH=0): no access at all anymore. */
 #ifndef CANCASE_WDT_TOUCH
 #define CANCASE_WDT_TOUCH 0
 #endif
@@ -90,7 +90,7 @@ hal_status_t hal_doorbell_channel(unsigned ch) {
 hal_status_t hal_engine_channel_flow(unsigned ch) {
     /* 0x2596c mirror (proven "bare" variant): e6 bic 0x10, 1 ms,
      * GCH(0)+0x00 = 0, GCH+0x0C enable bits (ch0: 0x0001, ch1: 0x0010).
-     * Der ch0-Zweig bleibt die bewährte Originalsequenz. */
+     * The ch0 branch remains the proven original sequence. */
     if (ch == 0) {
         { uint16_t v = *eng16(ENGINE_E6); v &= (uint16_t)~0x10u;
           *eng16(ENGINE_E6) = v; }
@@ -104,9 +104,9 @@ hal_status_t hal_engine_channel_flow(unsigned ch) {
     if (ch != 1)
         return HAL_BAD_STATE;
 
-    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
-     * Nur die ch1-Bank und ihr belegtes Enable-Bit 0x0010 verwenden;
-     * die ch0-Bank wird in diesem Zweig nicht neu initialisiert. */
+    /* INTERPRETATION: ch1 analogy to ch0, must be verified on hardware.
+     * Use only the ch1 bank and its occupied enable bit 0x0010;
+     * the ch0 bank is not reinitialized in this branch. */
     { uint16_t v = *eng16(ENGINE_E6); v &= (uint16_t)~0x20u;
       *eng16(ENGINE_E6) = v; }
     hal_busy_wait_ms(1);
@@ -129,9 +129,9 @@ hal_status_t hal_engine_doorbell_dances(void) {
 
 hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other) {
     if (ch == 0) {
-        /* Bewährte ch0-Werte und Schreibreihenfolge unveraendert. Ist CH1
-         * aktiv, darf dessen TX-Direction nicht durch eine CH0-Reinit
-         * geloescht werden; der CH0-Start mit CH1 OFF bleibt exakt gleich. */
+        /* Proven ch0 values and write order unchanged. If CH1
+         * is active, its TX direction must not be cleared by a CH0 reinit;
+         * the CH0 start with CH1 OFF remains exactly the same. */
         *eng16(GCH(0) + 0x00) = 0x000f;   /* TX direction -> ch0 */
         if (!preserve_other)
             *eng16(GCH(1) + 0x00) = 0x0000;
@@ -141,9 +141,9 @@ hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other) {
     if (ch != 1)
         return HAL_BAD_STATE;
 
-    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
-     * TX-Direction 0x000f und Strobe 0x0004 auf der ch1-Bank; ch0 wird
-     * hier nicht ueberschrieben. */
+    /* INTERPRETATION: ch1 analogy to ch0, must be verified on hardware.
+     * TX direction 0x000f and strobe 0x0004 on the ch1 bank; ch0 is
+     * not overwritten here. */
     *eng16(GCH(1) + 0x00) = 0x000f;
     *eng16(GCH(1) + 0x06) = 0x0004;
     return HAL_OK;
@@ -152,9 +152,9 @@ hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other) {
 hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other) {
     /* stage-8 mirror: the values the engine materializes in warm state */
     if (ch == 0) {
-        /* Bewährte ch0-Werte und Reihenfolge. Bei aktivem CH1 werden nur
-         * die Schreibzugriffe auf dessen Bank ausgelassen, damit eine
-         * CH0-Reinit nicht CH1s Direction/Warmwerte ueberschreibt. */
+        /* Proven ch0 values and order. With CH1 active, only
+         * writes to its bank are omitted so that a CH0 reinit does not
+         * overwrite CH1's direction/warm values. */
         if (!preserve_other)
             *eng16(GCH(1) + 0x00) = 0x000Eu;
         *eng16(GCH(0) + 0x02) = 0x0011u;
@@ -168,10 +168,10 @@ hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other) {
     if (ch != 1)
         return HAL_BAD_STATE;
 
-    /* INTERPRETATION: ch1-Analogie zu ch0, hardware-zu-verifizieren.
-     * 0x000e an GCH(1)+0x00 ist bereits im HAL-Spiegel belegt; die
-     * ausgewählten +0x02-Schreibzugriffe und ihre Reihenfolge sind die
-     * ch1-Analogie. Der FPGA-Schritt ist gemeinsam und bleibt gleich. */
+    /* INTERPRETATION: ch1 analogy to ch0, must be verified on hardware.
+     * 0x000e at GCH(1)+0x00 is already proven in the HAL mirror; the
+     * selected +0x02 writes and their order are the ch1 analogy. The FPGA
+     * step is shared and remains the same. */
     *eng16(GCH(1) + 0x00) = 0x000Eu;
     *eng16(GCH(1) + 0x02) = 0x0011u;
     { uint16_t fv = *eng16(FPGA_WINDOW);
@@ -333,12 +333,12 @@ hal_status_t hal_init(hal_bootinfo_t *info) {
     return HAL_OK;
 }
 
-/* v1.08b: kumulative hal_init-Präfixe für die Host-Bisektion (op 0x40).
- * Jeder Schritt = genau EIN neuer Block gegenüber dem letzten grünen
- * Lauf; der Host fährt H0 (noop) → H10 und sichert nach jedem Schritt
- * 0x33/0x52. Die Steps sind NICHT kumulativ im Aufruf — jeder Lauf
- * startet vom sauberen Replug/Bootcode-Zustand und führt die Präfixe
- * 1..step der Reihe nach aus. */
+/* v1.08b: cumulative hal_init prefixes for host bisection (op 0x40).
+ * Each step = exactly ONE new block compared with the last green
+ * run; the host runs H0 (noop) → H10 and captures 0x33/0x52 after each step.
+ * The steps are NOT cumulative in the invocation — each run
+ * starts from the clean replug/bootcode state and executes prefixes
+ * 1..step in order. */
 hal_status_t hal_init_step(unsigned step)
 {
     uint16_t w[3];
@@ -416,7 +416,7 @@ void hal_ltick_step(void)
      * read hal_led_ms_now directly, so their timestamp needs no function call. */
     s_led_fraction = hal_led_fraction_step(s_led_fraction, &hal_led_ms_now);
 }
-void hal_ltick_calibrate(void)      { /* TODO: host-raster tie-in */ }
+void hal_ltick_calibrate(void)      { /* TODO: host timing reference tie-in */ }
 
 /* Busy waits add their measured milliseconds directly to the same LED-only
  * clock. Protocol/frame ltick remains unchanged. */

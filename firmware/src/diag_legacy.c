@@ -1,13 +1,13 @@
-/* diag_legacy.c, Layer 3b: Legacy-Diagnose-Ops — aus usb_backend_slcan.c
- * 1:1 uebernommen (Stand 0177e0dc), nur der Versand geht ueber die
- * oeffentliche usb_transport-Schnittstelle. */
+/* diag_legacy.c, Layer 3b: legacy diagnostic ops — from usb_backend_slcan.c
+ * copied 1:1 (as of 0177e0dc); only sending goes through the
+ * public usb_transport interface. */
 #include "cancase/usb_transport.h"
 #include "cancase/board_hal.h"
 #include "cancase/candriver.h"
 #include "cancase/diag_legacy.h"
 
-/* IR ist clear-on-read: auch Legacy-Diagnose geht ueber die einzige
- * zentralisierte Lese-/Dekodierstelle in can_get_status(). */
+/* IR is clear-on-read: legacy diagnostics also go through the single
+ * centralized read/decode point in can_get_status(). */
 static uint8_t diag_legacy_read_ir(void)
 {
     can_status_t status;
@@ -18,7 +18,7 @@ static uint8_t diag_legacy_read_ir(void)
 extern const char fw_ident[];
 extern hal_status_t hal_init_step(unsigned step);
 
-#define MT_WDT_CR     (*(volatile uint32_t *)0xFFFFFD40UL)  /* echter WD  */
+#define MT_WDT_CR     (*(volatile uint32_t *)0xFFFFFD40UL)  /* real WD  */
 #define MT_PDSR       0xFFFFF03CUL
 #define MT_PDR        0xFFFF0004UL
 #define MT_PER        0xFFFF0000UL
@@ -32,7 +32,7 @@ static void mt_spin(uint32_t iters)
     volatile uint32_t n = iters;      /* verbatim fw/main.c spin() */
     while (n--) { }
 }
-#define mt_r16(a)  (*(volatile uint16_t *)(uintptr_t)(a))   /* lvalue, wie REG16 */
+#define mt_r16(a)  (*(volatile uint16_t *)(uintptr_t)(a))   /* lvalue, like REG16 */
 #define mt_r32(a)  (*(volatile uint32_t *)(uintptr_t)(a))
 #define MT_WDT_KICK()  (MT_WDT_CR = 0xA5000001u)
 
@@ -52,7 +52,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
     st[2] = can[0x00];
     st[3] = (uint8_t)winfo; st[4] = (uint8_t)(winfo >> 8);
 
-    /* v0.73: DETECT-LOOP (bit7) — Original 0x2c7d8 ff, verbatim */
+    /* v0.73: DETECT-LOOP (bit7) — original code from 0x2c7d8 onwards, verbatim */
     if (flags & 0x80u) {
         uint32_t it, ack_it = 0xFFFFu, stable = 0;
         uint8_t last_pb = 0xFFu;
@@ -85,13 +85,13 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[326] = (ack_it == 0xFFFFu) ? 0xFFu : (uint8_t)ack_it;
         st[327] = last_pb;
         st[328] = (uint8_t)stable;
-        st[296] = (uint8_t)mt_r16(0x04000000UL + 0x102u);   /* Phase C: war 0x040000102 (falsch) */
+        st[296] = (uint8_t)mt_r16(0x04000000UL + 0x102u);   /* Phase C: was 0x040000102 (wrong) */
         st[297] = (uint8_t)(mt_r16(0x04000000UL + 0x102u) >> 8);
         st[298] = (uint8_t)mt_r16(0x04000000UL + 0x106u);
         st[299] = (uint8_t)(mt_r16(0x04000000UL + 0x106u) >> 8);
     }
 
-    /* v0.66: Doorbell-Arming (bit4) — verbatim */
+    /* v0.66: doorbell arming (bit4) — verbatim */
     if (flags & 0x10u) {
         uint16_t vpig;
         st[220] = (uint8_t)mt_r16(0x04000004UL);
@@ -121,7 +121,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[232] = (uint8_t)mt_r16(0x04000000UL + 0x0Cu);
             st[233] = (uint8_t)(mt_r16(0x04000000UL + 0x0Cu) >> 8);
         }
-        if (vpig & 0x10u) {                         /* Variantenpfad */
+        if (vpig & 0x10u) {                         /* variant path */
             uint16_t cfg = mt_r16(0x04000000UL + 0x0Cu);
             cfg = (uint16_t)((cfg & ~0x10u) | 0x20u);
             mt_r16(0x04000000UL + 0x0Cu) = cfg;
@@ -140,7 +140,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[236] = (uint8_t)mt_r16(0x04000000UL);
         st[237] = (uint8_t)(mt_r16(0x04000000UL) >> 8);
 
-        /* v0.67: ch0-Nibble -> 0x14 (0x2c184 mode-2-Rezept) (bit5) */
+        /* v0.67: ch0 nibble -> 0x14 (0x2c184 mode-2 recipe) (bit5) */
         if (flags & 0x20u) {
             const uint16_t nb = mt_r16(0x04000000UL + 0x0Au);
             st[240] = (uint8_t)nb; st[241] = (uint8_t)(nb >> 8);
@@ -151,7 +151,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[245] = (uint8_t)(mt_r16(0x04000000UL) >> 8);
             mt_spin(96000u);                        /* 50 ms Settle */
         }
-        /* v0.67: PIO-Paket (plain) + AIC NACH dem Nibble (0x2b460/0x2ccb4) */
+        /* v0.67: PIO packet (plain) + AIC AFTER the nibble (0x2b460/0x2ccb4) */
         if (flags & 8u) {
             mt_r32(MT_PDR)    = 0x800u;
             mt_r32(MT_PER)    = 0xf3000000u;
@@ -162,7 +162,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         }
         mt_spin(14400u);                            /* 3 ms */
 
-        /* FENSTER-CHECK: MOD=0x08 schreiben, Poll bis 500 ms */
+        /* WINDOW CHECK: write MOD=0x08, poll up to 500 ms */
         st[50] = can[0x00];
         {
             uint32_t k;
@@ -176,25 +176,25 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[53] = (k < 50u) ? 1u : 0u;
         }
         if (!st[53] && !(flags & 0x40u)) {
-            /* Fenster tot -> Report ohne TX (v0.72: RX-Test laeuft weiter) */
+            /* window dead -> report without TX (v0.72: RX test continues) */
             for (i = 0; i < 400u; i++) r[16 + i] = st[i];
             return;
         }
     }
 
-    /* v0.65b: Isolation — NUR wenn kein Doorbell-Modus (Phase C: war in
-     * OpenFW komplett absent; 1:1 aus fw/main.c minimal_tx uebernommen).
-     * Flags: bit1 = Isolation-Modus, bit2 = Strobe an (Run B),
-     * bit3 = PIO an (Run A). st: [40..41] FPGA-Version, [42..45] EBI_CSA,
-     * [46] fpga-ok, [47] nibble-read, [49] strobe-pre, [50] MOD vor
-     * Fenster-Check, [51] danach, [52] Iterationen, [53] Fenster-lebendig,
+    /* v0.65b: isolation — ONLY when not in doorbell mode (Phase C: this was
+     * completely absent from OpenFW; copied 1:1 from fw/main.c minimal_tx).
+     * Flags: bit1 = isolation mode, bit2 = strobe on (Run B),
+     * bit3 = PIO on (Run A). st: [40..41] FPGA version, [42..45] EBI_CSA,
+     * [46] fpga-ok, [47] nibble-read, [49] strobe-pre, [50] MOD before
+     * window check, [51] afterwards, [52] iterations, [53] window alive,
      * [54] Doorbell-Readback. */
     if (!(flags & 0x10u)) {
         const uint16_t fver = mt_r16(0x04000004UL);
         st[40] = (uint8_t)fver; st[41] = (uint8_t)(fver >> 8);
         st[46] = (fver != 0x0000u && fver != 0xFFFFu) ? 1u : 0u;
         if (!st[46]) {
-            /* kein FPGA gemappt -> STOP, kein Arming (PoC-identisch) */
+            /* no FPGA mapped -> STOP, no arming (PoC-identical) */
             for (i = 0; i < 400u; i++) r[16 + i] = st[i];
             return;
         }
@@ -203,15 +203,15 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[42] = (uint8_t)csa; st[43] = (uint8_t)(csa >> 8);
             st[44] = (uint8_t)(csa >> 16); st[45] = (uint8_t)(csa >> 24);
         }
-        st[47] = (uint8_t)mt_r16(0x04000000UL + 0x0Au);  /* nur lesen, loggen */
+        st[47] = (uint8_t)mt_r16(0x04000000UL + 0x0Au);  /* read only, log */
         if (flags & 4u) {                                /* Run B: Strobe */
             st[49] = (uint8_t)mt_r16(0x04000000UL);
             mt_r16(0x04000000UL) = (uint16_t)(st[49] | 0x2000u);
             mt_spin(19200u);                             /* 20 ms */
-            st[54] = (uint8_t)mt_r16(0x04000000UL);      /* Doorbell-Quittung */
+            st[54] = (uint8_t)mt_r16(0x04000000UL);      /* doorbell acknowledgement */
         }
         if (flags & 8u) {                                /* Run A: PIO */
-            /* PDR ist set-only — PLAIN writes, kein |= */
+            /* PDR is set-only — PLAIN writes, no |= */
             mt_r32(MT_PDR)    = 0x800u;
             mt_r32(MT_PER)    = 0xf3000000u;
             mt_r32(MT_IDR)    = 0xf3000000u;
@@ -220,7 +220,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             mt_r32(MT_AIC_IDCR) = 0x40000u;
         }
         mt_spin(14400u);                                 /* 3 ms */
-        /* FENSTER-CHECK: MOD=0x08 schreiben, Readback, Poll bis 500 ms */
+        /* WINDOW CHECK: write MOD=0x08, readback, poll up to 500 ms */
         st[50] = can[0x00];
         {
             uint32_t k;
@@ -234,13 +234,13 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[53] = (k < 50u) ? 1u : 0u;
         }
         if (!st[53] && !(flags & 0x40u)) {
-            /* v0.72: RX-Test laeuft trotz totem Fenster (PoC-identisch) */
+            /* v0.72: RX test continues despite dead window (PoC-identical) */
             for (i = 0; i < 400u; i++) r[16 + i] = st[i];
             return;
         }
-    }   /* Ende v0.65b-Isolation */
+    }   /* end v0.65b isolation */
 
-    /* 3a: Reset-Mode an, poll bit0 bis 1 (max 10 Versuche, 0x2d708) */
+    /* 3a: reset mode on, poll bit0 until 1 (max 10 attempts, 0x2d708) */
     for (i = 0; i < 10u; i++) {
         can[0x00] = (uint8_t)(can[0x00] | 1u);
         mt_spin(30000u);                            /* 6.25 ms */
@@ -249,9 +249,9 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
     st[5] = (uint8_t)rm;
     st[6] = can[0x00];
 
-    /* 3b/3c/3d/3e: nur wenn der Reset-Mode sitzt */
+    /* 3b/3c/3d/3e: only if reset mode is set */
     if (rm) {
-        can[0x1f] = (uint8_t)(can[0x1f] | 0x80u);   /* CDR: CBP/Peli? nur |= */
+        can[0x1f] = (uint8_t)(can[0x1f] | 0x80u);   /* CDR: CBP/Peli? only |= */
         can[0x01] = 4u;                             /* CMR: abort            */
         can[0x01] = 8u;                             /* CMR: clear overrun    */
         can[0x01] = 2u;                             /* CMR: release RX buf   */
@@ -267,7 +267,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         can[0x06] = 0x00u;                          /* BTR0                  */
         can[0x07] = 0x1cu;                          /* BTR1: 500 kbit        */
 
-        /* 3f: AFM an, Reset-Mode aus, poll bit0 bis 0, mb6=4-Strobe */
+        /* 3f: AFM on, reset mode off, poll bit0 until 0, mb6=4 strobe */
         can[0x00] = (uint8_t)(can[0x00] | 8u);
         can[0x00] = (uint8_t)(can[0x00] & ~1u);
         for (i = 0; i < 10u; i++) {
@@ -277,9 +277,9 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[7] = can[0x00];
         mt_r16(0x04000000UL + 0x106u) = 4u;         /* Window-Strobe         */
         if (flags & 1u) {
-            /* v0.61c: exakte 0x18-Kette (cand-bit-23-Pfad): mb6=4 ->
+            /* v0.61c: exact 0x18 chain (cand-bit-23 path): mb6=4 ->
              * Delay(750k) -> Transceiver-Enable G6 |= 0x30 (0x2c3a8,
-             * ch0 bits 4/5) -> mb6=5 (0x2b660, Kanal-aktiv) */
+             * ch0 bits 4/5) -> mb6=5 (0x2b660, channel active) */
             mt_spin(750000u);
             mt_r16(0x04000000UL + 0x06u) = (uint16_t)(mt_r16(0x04000000UL + 0x06u) | 0x30u);
             mt_r16(0x04000000UL + 0x106u) = 5u;
@@ -293,7 +293,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             st[8] = (uint8_t)mt_r16(0x04000000UL + 0x106u);
             st[9] = (i >= 10u) ? 1u : 0u;
         }
-        /* v0.61c-2: 1-s-Beobachtungsfenster, MOD alle ~10 ms */
+        /* v0.61c-2: 1-s observation window, MOD every ~10 ms */
         {
             uint8_t last = can[0x00];
             uint8_t nw = 0;
@@ -314,7 +314,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         }
     }
 
-    /* v0.71 I4: mb+6 = 5 nach Bus-on (bit7) */
+    /* v0.71 I4: mb+6 = 5 after bus-on (bit7) */
     if (flags & 0x80u) {
         st[300] = (uint8_t)mt_r16(0x04000000UL + 0x102u);
         st[301] = (uint8_t)(mt_r16(0x04000000UL + 0x102u) >> 8);
@@ -336,7 +336,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[321] = (uint8_t)(mt_r16(0x04000000UL) >> 8);
     }
 
-    /* v0.68: RX-TEST (bit6) — kein TX; 5 s Poll-Loop (50-ms-Raster) */
+    /* v0.68: RX TEST (bit6) — no TX; 5 s poll loop (50-ms intervals) */
     if (flags & 0x40u) {
         uint32_t polls = 0, rbs = 0, nf = 0, ndl = 0;
         uint8_t lsr = 0xFFu, lir = 0xFFu, lrxe = 0xFFu;
@@ -355,7 +355,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
                 }
                 lsr = sr; lir = ir; lrxe = rxe;
             }
-            if (sr & 1u) {                          /* RBS: Frame im FIFO */
+            if (sr & 1u) {                          /* RBS: frame in FIFO */
                 rbs++;
                 if (nf < 4u) {
                     st[244 + nf * 16u] = can[0x10];
@@ -381,11 +381,11 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         return;
     }
 
-    /* v0.65: EIN TX — PeliCAN-TXB ab 0x10, ID 0x321 (0x64/0x20) bzw.
+    /* v0.65: ONE TX — PeliCAN TXB from 0x10, ID 0x321 (0x64/0x20) or
      * v0.71: ID 0x123 (0x24/0x60) + mg-Payload, DLC 8, CMR=0x01 */
     if (rm && !(can[0x00] & 1u)) {
         uint32_t w, nt = 0;
-        can[0x10] = 0x00u;                          /* FF: Standardframe */
+        can[0x10] = 0x00u;                          /* FF: standard frame */
         can[0x11] = (flags & 0x80u) ? 0x24u : 0x64u;
         can[0x12] = (flags & 0x80u) ? 0x60u : 0x20u;
         can[0x13] = 0x08u;                          /* DLC */
@@ -396,7 +396,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
                 can[0x14 + i] = (flags & 0x80u) ? mg[i] : (uint8_t)i;
         }
         can[0x01] = 0x01u;                          /* CMR: TR */
-        /* (a) TXERR-Puls: ~1 ms Raster, 50 ms, nur Nicht-Null loggen */
+        /* (a) TXERR pulse: ~1 ms intervals, 50 ms, log only non-zero */
         for (w = 0; w < 50u; w++) {
             mt_spin(4800u);
             if ((w & 0x3FFFu) == 0u) MT_WDT_KICK();
@@ -408,7 +408,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
             }
         }
         st[96 + 100u] = (uint8_t)nt;
-        /* (b) MOD-Poll: 10-ms-Raster, 1 s — st[36..38], st[200..] */
+        /* (b) MOD poll: 10-ms intervals, 1 s — st[36..38], st[200..] */
         {
             uint8_t last = can[0x00];
             uint8_t nw = 0;
@@ -423,12 +423,12 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
                     nw++;
                     last = mod;
                 }
-                if (mod & 1u) break;                /* RM-Rueckkehr: STOP */
+                if (mod & 1u) break;                /* RM return: STOP */
             }
             st[37] = nw;
             st[38] = can[0x00];
         }
-        /* (c) Einmal-Reads + ECC/RXERR/TXERR */
+        /* (c) one-shot reads + ECC/RXERR/TXERR */
         st[24] = can[0x02];                         /* SR   */
         st[25] = diag_legacy_read_ir();              /* IR   */
         st[26] = can[0x1c];                         /* TXERR (RM-Alias) */
@@ -438,7 +438,7 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
         st[62] = can[0x0f];
         st[28] = can[0x1c];
         st[29] = can[0x1d];
-        st[30] = 1u;                                /* TX-Sequenz lief */
+        st[30] = 1u;                                /* TX sequence ran */
     }
 
     for (i = 0; i < 400u; i++)
@@ -448,18 +448,18 @@ static void minimal_tx_6d(uint8_t *r, const uint8_t *cmd)
 
 int diag_legacy_op(uint16_t op, const uint8_t *cmd)
 {
-    /* slc_poll hatte st und pl2 im Scope; hier lokal nachgebildet (1:1):
-     * pl2 = Payload-Laenge u32 @ cmd+4 (Kommando-Layout ctx+0x24). */
+    /* slc_poll had st and pl2 in scope; reproduced locally here (1:1):
+     * pl2 = payload length u32 @ cmd+4 (command layout ctx+0x24). */
     uint32_t pl2 = (uint32_t)cmd[4] | ((uint32_t)cmd[5] << 8) |
                    ((uint32_t)cmd[6] << 16) | ((uint32_t)cmd[7] << 24);
     hal_status_t st;
-    if (op == 0x44u) {   /* 0x44, NICHT 0x40: 0x40 = Bootcode-Download-Op, wird vom
-                                      * Bootcode geschluckt (nie im Image angekommen) */
-        /* v1.08c: Reply MINIMAL ({step, err}) ohne SJA-Reads — der erste
-         * Hardware-Kontakt zeigte: mit den SJA-Reads im Reply stallt der
-         * Reply-Versand 20-30 s (live: H0-Reply erst nach >8 s, die
-         * naechste 0x33 lieferte die stale 0x40-Bytes). Die SJA-Reads
-         * macht jetzt der 0x52-Op — der geht seit je in <10 ms. */
+    if (op == 0x44u) {   /* 0x44, NOT 0x40: 0x40 = boot code download op, is
+                                      * swallowed by the boot code (never reached the image) */
+        /* v1.08c: reply MINIMAL ({step, err}) without SJA reads — the first
+         * hardware contact showed: with the SJA reads in the reply, the
+         * reply sending stalls for 20-30 s (live: H0 reply only after >8 s, the
+         * next 0x33 returned the stale 0x40 bytes). The SJA reads
+         * are now done by the 0x52 op — which has always taken <10 ms. */
         st = hal_init_step(cmd[8]);
         {
             uint8_t r2[18];
@@ -471,8 +471,8 @@ int diag_legacy_op(uint16_t op, const uint8_t *cmd)
         return 1;
     }
     if (op == 0x45u) {
-        /* Diagnose: Engine-Basis-Region lesen (0x0A/0x0C/0x0E + e4 + GCH02)
-         * OHNE Writes — Diskriminator: wedgen die READS der Region? */
+        /* Diagnostics: read engine base region (0x0A/0x0C/0x0E + e4 + GCH02)
+         * WITHOUT writes — discriminator: do the region READS cause a wedge? */
         uint8_t r5[16 + 12];
         {
             uint16_t v;
@@ -493,17 +493,17 @@ int diag_legacy_op(uint16_t op, const uint8_t *cmd)
         uint8_t r[16 + 5];
         r[16] = can[0x00];   /* MOD   */
         r[17] = can[0x02];   /* SR    */
-        r[18] = diag_legacy_read_ir();   /* IR, zentral ueber can_get_status */
+        r[18] = diag_legacy_read_ir();   /* IR, centrally via can_get_status */
         r[19] = can[0x0F];   /* TXERR */
         r[20] = can[0x0E];   /* RXERR */
         usb_transport_reply_hdr(r, op, 0u, 5u);
         usb_transport_send(r, 21u);
         return 1;
     }
-    if (op == 0x6Du ||                       /* direkt                     */
-        (op == 0x10u && pl2 == 0x6Du)) {     /* bewaehrte Codierung: op 0x10,
-                                              * memtype 0x6D (v068-v073-Runner:
-                                              * '<HHIII', Flags in [12..15]) */
+    if (op == 0x6Du ||                       /* direct                     */
+        (op == 0x10u && pl2 == 0x6Du)) {     /* proven encoding: op 0x10,
+                                              * memtype 0x6D (v068-v073 runner:
+                                              * '<HHIII', flags in [12..15]) */
         uint8_t r6[16 + 400];
         minimal_tx_6d(r6, cmd);
         /* Phase C: PoC read_hdr echoes REG32(cmd+8) as addr — not 0. */

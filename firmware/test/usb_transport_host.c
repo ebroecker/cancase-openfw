@@ -61,9 +61,9 @@ void host_usb_send(void)
             *pen -= 64u;
         } else {
             *pen = 0;
-            /* Nur ein finaler Service-Chunk braucht das ausdrueckliche
-             * Post-Gate. Der initiale Einzelchunk behaelt sein altes
-             * Main-Loop-Verhalten und wird hier nicht kuenstlich verzoegert. */
+            /* Only a final service chunk needs the explicit
+             * post-gate. The initial single chunk retains its old
+             * main-loop behavior and is not artificially delayed here. */
             if (service_send)
                 final_chunk_pending = 1;
         }
@@ -74,7 +74,7 @@ void host_usb_send(void)
 void host_usb_drain_gate(void)
 {
     host_usb_drain_gate_calls++;
-    final_chunk_pending = 0; /* FIFO hat waehrend der Pause entleert */
+    final_chunk_pending = 0; /* FIFO drained during the pause */
 }
 
 void host_usb_dispatch(void *cmd)

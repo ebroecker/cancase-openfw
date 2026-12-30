@@ -1,6 +1,6 @@
 /* candriver_tx.c, Layer 2. SJA1000 PeliCAN recipes, oracle-verified. */
-#include "cancase/candriver_internal.h"
-#include "cancase/led.h"
+#include "candriver_internal.h"
+#include "led_internal.h"
 
 static void can_sample_registers(can_channel_t ch, can_reg_snapshot_t *s)
 {
@@ -48,8 +48,8 @@ void can_sample_and_decode(can_channel_t ch, can_reg_snapshot_t *s)
     can_decode_events(ch, s);
 }
 
-/* Freestanding ohne libc: keine Struct-Zuweisung, aus der GCC memcpy
- * machen koennte. */
+/* Freestanding without libc: no struct assignment that GCC could turn
+ * into memcpy. */
 void can_tx_trace_copy(can_tx_trace_t *dst, const can_tx_trace_t *src)
 {
     dst->sequence = src->sequence;
@@ -65,9 +65,9 @@ void can_tx_trace_copy(can_tx_trace_t *dst, const can_tx_trace_t *src)
     dst->valid = src->valid;
 }
 
-/* Nach CMR_AT muss die Sendung tatsaechlich verschwunden sein: TBS=1 und
- * TS=0. Der Poll ist bewusst endlich und wird pro Aufruf hoechstens zweimal
- * benutzt (direkter Verify und ein eskalierter Verify). */
+/* After CMR_AT the transmission must actually have disappeared: TBS=1 and
+ * TS=0. The poll is deliberately finite and is used at most twice per call
+ * (direct verify and one escalated verify). */
 static bool can_tx_release_poll(can_channel_t ch)
 {
     unsigned k;
@@ -124,16 +124,16 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
         if (!f->rtr) for (int i = 0; i < f->dlc; i++) win[3 + i] = f->data[i];
     }
 
-    /* NUR lesen: TEC/REC duerfen laut AN97076 nur im Reset Mode
-     * geschrieben werden. Der Hardware-Zaehler bleibt die einzige Quelle. */
+    /* READ ONLY: per AN97076, TEC/REC may only be written in reset mode.
+     * The hardware counters remain the only source. */
     tec_before = SJA_READ(ch, SJA_TXERR);
-    /* Loopback benötigt STM + SRR; die zurückkommenden Frames laufen
-     * über can_poll_frame() in den normalen RX-Pfad (op 0x21). */
+    /* Loopback requires STM + SRR; returning frames pass through
+     * can_poll_frame() into the normal RX path (op 0x21). */
     SJA_WRITE(ch, SJA_CMR, ctx[ch].loopback ? CMR_SRR : CMR_TR);
-    ctx[ch].tx_count++;                 /* Submission, nicht Erfolg */
+    ctx[ch].tx_count++;                 /* Submission, not success */
 
-    /* Diagnose und echte Completion: nach CMR auf TCS/BS warten. Ein
-     * Timeout ist "nicht bestaetigt", weil Auto-Retry noch laufen kann. */
+    /* Diagnostics and actual completion: after CMR, wait for TCS/BS. A
+     * timeout is "unconfirmed" because auto-retry may still be running. */
     {
         can_reg_snapshot_t s;
         can_tx_trace_t trace;
@@ -148,27 +148,27 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
             hal_busy_wait_ms(1);
         }
 
-        /* ECC vor IR; der gemeinsame Sampler dekodiert zugleich alle
-         * inzwischen pending Fehlerereignisse genau einmal. */
+        /* ECC before IR; the shared sampler also decodes all
+         * currently pending error events exactly once. */
         can_sample_and_decode(ch, &s);
         if (s.sr & SR_BS)
             rc = CAN_TX_ERR_BUSOFF;
         else if ((s.sr & SR_TCS) && (s.ir & IR_TI) &&
                  s.txerr < 128u)
-            /* TI allein ist kein Erfolg (kann auch Abort melden); BEI kann
-             * von RX oder einem frueheren Fehler stammen und vetoed ein
-             * bestaedigtes TCS+TI nicht. RXERR beeinflusst das TX-Verdikt
-             * ebenfalls nicht; es bleibt nur im Status/err-state massgebend. */
+            /* TI alone is not success (it can also report an abort); BEI can
+             * originate from RX or an earlier error and does not veto a
+             * confirmed TCS+TI. RXERR likewise does not affect the TX verdict;
+             * it remains authoritative only for status/err state. */
             rc = CAN_TX_OK;
         else if ((s.ir & IR_TI) && !(s.sr & SR_TCS))
-            rc = CAN_TX_ERR_NOT_CONFIRMED;  /* Abort: TI, aber TCS incomplete */
+            rc = CAN_TX_ERR_NOT_CONFIRMED;  /* Abort: TI, but TCS incomplete */
         else if (s.ir & IR_BEI)
             rc = CAN_TX_ERR_BUS;
         else if (!(s.sr & SR_TCS))
             rc = CAN_TX_ERR_COMPLETION_TIMEOUT;
         else
-            /* PROJEKT-BEWIS v0.99: Error-passive bricht ohne Retransmission
-             * ab; TCS/TI ist dann Abort-Bestaetigung, kein Sendeerfolg. */
+            /* PROJECT PROOF v0.99: error-passive aborts without retransmission;
+             * TCS/TI is then abort confirmation, not transmission success. */
             rc = CAN_TX_ERR_NOT_CONFIRMED;
 
         if (rc == CAN_TX_OK) {
@@ -193,24 +193,24 @@ static int can_send_frame_capped(can_channel_t ch, const can_frame_t *f)
              rc == CAN_TX_ERR_BUS) &&
             polls == CAN_TX_COMPLETION_POLLS &&
             !(s.sr & (SR_TCS | SR_BS))) {
-            /* TIMEOUT und BUS bei nie gesetztem TCS bedeuten jeweils,
-             * dass die Sendung noch im Auto-Retry haengt. Der Trace bleibt
-             * der Stand VOR dem Abort. AT allein ist im Transmit-Status
-             * nicht ausreichend: erst TBS/TS verifizieren. */
+            /* For TIMEOUT and BUS, TCS was never set; in either case,
+             * the transmission is still stuck in auto-retry. The trace remains
+             * the state BEFORE the abort. AT alone is not sufficient in transmit status:
+             * verify TBS/TS first. */
             SJA_WRITE(ch, SJA_CMR, CMR_AT);
             if (!can_tx_release_poll(ch)) {
-                /* Genau eine Teardown-Eskalation pro can_send_frame(). */
+                /* Exactly one teardown escalation per can_send_frame(). */
                 can_channel_teardown(ch);
                 hal_transceiver_enable(ch);
                 if (!can_tx_release_poll(ch)) {
-                    /* Option b (v0.13): letzte, ebenfalls genau einmalige
-                     * Stufe. Der RM-Toggle endet im RM; vor dem operativen
-                     * TBS/TS-Verify wird er deshalb wieder verlassen. */
+                    /* Option b (v0.13): final stage, also used exactly once.
+                     * The RM toggle ends in RM; it is therefore left again before the operational
+                     * TBS/TS verify. */
                     if (sja_rm_toggle(ch) || sja_rm_leave(ch))
                         can_channel_fail_stop(ch);
                     else
-                        /* Nur nach nachweislichem RM-Austritt darf der
-                         * operative TBS/TS-Verify laufen. */
+                        /* Only after proven RM exit may the
+                         * operational TBS/TS verify run. */
                         (void)can_tx_release_poll(ch);
                 }
             }

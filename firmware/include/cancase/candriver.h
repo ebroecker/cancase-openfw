@@ -17,11 +17,11 @@ typedef enum {
     CAN_ERR_ACTIVE = 0, CAN_ERR_PASSIVE, CAN_BUSOFF
 } can_error_state_t;
 
-/* can_send_frame()-Ergebnis: Submission und tatsaechlicher TX-Abschluss
- * werden getrennt gemeldet. 0 = TCS+TI mit TEC<128; -2 = TBS-Timeout,
- * -3 = Completion-Timeout (nach endlichem AT/Self-Heal), -6 = TI ohne TCS
- * oder Error-Passive-Abort via TEC>=128. RXERR/REC vetoed niemals ein
- * TX-Verdikt; es wirkt weiter ueber can_error_state_from_counters(). */
+/* can_send_frame() result: submission and actual TX completion
+ * are reported separately. 0 = TCS+TI with TEC<128; -2 = TBS timeout,
+ * -3 = completion timeout (after finite AT/self-heal), -6 = TI without TCS
+ * or error-passive abort via TEC>=128. RXERR/REC never veto a
+ * TX verdict; they remain effective via can_error_state_from_counters(). */
 typedef enum {
     CAN_TX_OK = 0,
     CAN_TX_ERR_STATE = -1,
@@ -57,9 +57,9 @@ typedef struct {
     can_channel_t    ch;
 } can_event_t;
 
-/* Letzter TX-Abschluss als RAM-Snapshot fuer den Diagnose-Op 0x48.
- * Alle Registerwerte stammen aus demselben Completion-Sample; IR wurde
- * beim Lesen geloescht, bleibt hier aber als Snapshot erhalten. */
+/* Last TX completion as a RAM snapshot for diagnostic op 0x48.
+ * All register values come from the same completion sample; IR was
+ * cleared when read but is retained here as a snapshot. */
 typedef struct {
     uint32_t sequence;
     uint8_t  sr, ir, ecc;
@@ -92,9 +92,9 @@ typedef struct {
 } can_config_t;
 
 /* ---- lifecycle ---------------------------------------------------------- */
-/* can_init_channel()/can_busoff_recovery(): -1 = bestehender Init-Fehler,
- * -2 = TEC/REC auch nach dem einen Post-Start-Retry nicht verifiziert.
- * Der Wert landet als int8 in 0x46 Payload[2] (can_init_rc). */
+/* can_init_channel()/can_busoff_recovery(): -1 = existing init error,
+ * -2 = TEC/REC not verified even after the single post-start retry.
+ * The value is stored as int8 in 0x46 payload[2] (can_init_rc). */
 typedef enum {
     CAN_INIT_ERR_GENERIC = -1,
     CAN_INIT_ERR_COUNTER_VERIFY = -2
@@ -102,7 +102,7 @@ typedef enum {
 
 int  can_init_channel(can_channel_t ch, const can_config_t *cfg);
 int  sja_full_init(can_channel_t ch, const can_config_t *cfg);
-int  can_clear_error_counters(can_channel_t ch); /* nur RM + TEC/REC */
+int  can_clear_error_counters(can_channel_t ch); /* RM + TEC/REC only */
 int  can_set_state(can_channel_t ch, can_state_t st);
 int  can_set_baudrate(can_channel_t ch, uint32_t bitrate); /* only in STOPPED/RM */
 int  can_set_btr(can_channel_t ch, uint8_t btr0, uint8_t btr1);   /* ditto */
@@ -141,7 +141,7 @@ can_error_state_t can_error_state_from(uint8_t txerr);
 can_error_state_t can_error_state_from_counters(uint8_t txerr, uint8_t rxerr);
 
 #ifdef HOST_TESTS
-/* Host-only Testhooks, siehe candriver.c. */
+/* Host-only test hooks, see candriver.c. */
 void can_test_reset(void);
 void can_test_set_state(can_channel_t ch, can_state_t state);
 void can_test_set_loopback(can_channel_t ch, bool loopback);

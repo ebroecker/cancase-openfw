@@ -30,10 +30,17 @@ LDFLAGS := -nostdlib -nostartfiles -T $(LDSCRIPT) \
 SRCS := src/startup.S src/board_hal.c src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c src/usb_transport.c \
         src/main.c src/op_dispatch.c src/diag_legacy.c
 
-# G0'-EP0-Liveprobe (siehe doc/ bzw. G0P_ANLEITUNG.md): "make EP0_PROBE=1"
-# baut src/ep0_probe.c MIT und setzt -DCANCASE_EP0_PROBE (Op 0x53 + Eventwort-
-# Sampling in op_dispatch.c). OHNE EP0_PROBE=1 bleibt der Build bit-identisch
-# (Hash-Gate 2c337962...): keine neuen Dateien, keine neuen Flags.
+# Link the cyclic TX selftest only when the release flag is absent.
+# With CANCASE_NO_SELFTEST, the release SRCS and link order stay unchanged.
+ifeq ($(findstring -DCANCASE_NO_SELFTEST,$(CFLAGS_EXTRA)),)
+SRCS += src/selftest.c
+endif
+
+# G0' EP0 live probe (see doc/ or G0P_ANLEITUNG.md):
+# "make EP0_PROBE=1" includes src/ep0_probe.c and defines
+# -DCANCASE_EP0_PROBE (op 0x53 + event-word sampling in op_dispatch.c).
+# Without EP0_PROBE=1, the build remains bit-identical
+# (hash gate 2c337962...): no new files, no new flags.
 ifeq ($(EP0_PROBE),1)
 SRCS += src/ep0_probe.c
 CFLAGS += -DCANCASE_EP0_PROBE
@@ -66,17 +73,17 @@ $(BUILD)/firmware.bin: $(BUILD)/firmware.elf
 # two separate binaries because each test file carries its own main)
 test:
 	@mkdir -p $(BUILD)
-	gcc -std=c11 -Wall -Wextra -Iinclude -DHOST_TESTS \
+	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -DHOST_TESTS \
 	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c test/hal_stubs.c test/test_candriver.c \
 	    -o $(BUILD)/test_candriver
 	$(BUILD)/test_candriver
-	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
+	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -Itest -DHOST_TESTS \
 	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c src/usb_transport.c src/op_dispatch.c \
     src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
 	    test/test_slcan.c \
 	    -o $(BUILD)/test_slcan
 	$(BUILD)/test_slcan
-	gcc -std=c11 -Wall -Wextra -Iinclude -Itest -DHOST_TESTS \
+	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -Itest -DHOST_TESTS \
 	    src/usb_transport.c test/usb_transport_host.c \
 	    test/test_usb_transport.c \
 	    -o $(BUILD)/test_usb_transport
@@ -91,10 +98,10 @@ flash: $(BUILD)/firmware.bin
 clean:
 	rm -rf $(BUILD)
 
-# G0'-Probe-Build in EINEM Schritt: clean erzwingt Neuuebersetzung ALLER
-# Objekte mit dem Define (Stale-Object-Falle: op_dispatch.o aus einem
-# Default-Build enthaelt Op 0x53 nicht; --gc-sections entfernt dann die
-# ganze Probe). noselftest = bewiesene E2E-Variante (Hash-Gate-Basis).
+# G0' probe build in ONE step: clean forces recompilation of ALL
+# objects with the define (stale-object trap: op_dispatch.o from a
+# default build does not contain op 0x53; --gc-sections then removes the
+# entire probe). noselftest = proven E2E variant (hash gate baseline).
 .PHONY: probe-build
 probe-build:
 	$(MAKE) clean
