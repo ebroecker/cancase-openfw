@@ -21,11 +21,11 @@ import usb.util
 import fwloader
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO_ROOT / "kernel/xlcan/test"))
+sys.path.insert(0, str(REPO_ROOT / "kernel/xlcan/test/hardware"))
 import xlcan_probe as wire  # noqa: E402
 
 EXPECTED_IDENT = "openfw cancase-openfw v0.21"
-# Reproduzierbarer v0.21-Release-Build: 37368 B.
+# Reproducible v0.21 release build: 37368 B.
 NORMAL_BUILD_MD5 = "a85793d985639ef1bd4e0265b54ea366"
 ORACLE_ID = 0x7A1
 ORACLE_DATA = tuple(bytes([seq]) + b"\xA5" * 7 for seq in range(50))
@@ -535,7 +535,7 @@ def main(argv=None):
         REPO_ROOT / "artifacts/v0.20-peek-ack/a1"))
     parser.add_argument("--oracle-port", default="/dev/ttyUSB0")
     parser.add_argument("--oracle-script", default=str(
-        REPO_ROOT / "kernel/xlcan/test/xlcan_oracle.py"))
+        REPO_ROOT / "kernel/xlcan/test/hardware/xlcan_oracle.py"))
     args = parser.parse_args(argv)
     return run(args)
 

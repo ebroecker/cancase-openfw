@@ -1,11 +1,11 @@
-/* Host-Tests fuer Binaer-TX, Kanal-Selektion, RX-Tags und Diagnose.
- * Die ASCII-Parser-/Formatter-Tests wurden mit op 0x20 in FW v0.8
- * entfernt. Host-only: gcc -std=c11 -Iinclude test/... (Makefile target test).
+/* Host tests for binary TX, channel selection, RX tags, and diagnostics.
+ * The ASCII parser/formatter tests were removed with op 0x20 in FW v0.8.
+ * Host-only: gcc -std=c11 -Iinclude test/... (Makefile target test).
  */
 #include <stdio.h>
 #include <string.h>
 #include "cancase/candriver.h"
-#include "cancase/op_dispatch.h"
+#include "op_dispatch_internal.h"
 #include "cancase/usb_transport.h"
 #include "usb_transport_host.h"
 
@@ -23,7 +23,7 @@ static void t_bin_tx(void)
     };
     can_frame_t f;
 
-    /* Standardframe, DLC 8: ID little-endian und alle Datenbytes exakt. */
+    /* Standard frame, DLC 8: ID is little-endian and all data bytes are exact. */
     p[2] = 8;
     p[4] = 0x23; p[5] = 0x01;       /* 0x123 LE */
     memcpy(&p[8], expected, sizeof expected);
@@ -33,7 +33,7 @@ static void t_bin_tx(void)
     CHECK(!f.extended && !f.rtr && f.dlc == 8 && f.id == 0x123);
     CHECK(memcmp(f.data, expected, sizeof expected) == 0);
 
-    /* Standardframe mit DLC 0; die vollen acht Bytes bleiben im Frame. */
+    /* Standard frame with DLC 0; the full eight bytes remain in the frame. */
     memset(p, 0, sizeof p);
     p[4] = 0xFF; p[5] = 0x07;       /* 0x7FF LE */
     memcpy(&p[8], expected, sizeof expected);
@@ -43,7 +43,7 @@ static void t_bin_tx(void)
     CHECK(!f.extended && !f.rtr && f.dlc == 0 && f.id == 0x7FF);
     CHECK(memcmp(f.data, expected, sizeof expected) == 0);
 
-    /* Extended-RTR-Frame mit 29-Bit-ID und DLC 0. */
+    /* Extended RTR frame with 29-bit ID and DLC 0. */
     memset(p, 0, sizeof p);
     p[0] = 1; p[1] = 1;
     p[4] = 0xDE; p[5] = 0xBC; p[6] = 0x1A;  /* 0x1ABCDE LE */
@@ -52,12 +52,12 @@ static void t_bin_tx(void)
           (int)SLCAN_BIN_TX_PAYLOAD_LEN);
     CHECK(f.extended && f.rtr && f.dlc == 0 && f.id == 0x1ABCDE);
 
-    /* Ungueltige Laengen und DLC werden mit -3 abgelehnt. */
+    /* Invalid lengths and DLC are rejected with -3. */
     CHECK(slcan_parse_bin_tx(p, SLCAN_BIN_TX_PAYLOAD_LEN - 1u, &f) == -3);
     p[2] = 9;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 
-    /* Byte 3 ist seit v0.7 der Kanal: CH1 ist gueltig, CH2 nicht. */
+    /* Byte 3 has been the channel since v0.7: CH1 is valid, CH2 is not. */
     memset(p, 0, sizeof p);
     p[3] = 1;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
@@ -65,9 +65,9 @@ static void t_bin_tx(void)
     p[3] = 2;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 
-    /* Flag-Werte und ID-Bereiche werden weiterhin validiert. */
+    /* Flag values and ID ranges are still validated. */
     memset(p, 0, sizeof p);
-    p[4] = 0x00; p[5] = 0x08;       /* Standard-ID 0x800 */
+    p[4] = 0x00; p[5] = 0x08;       /* Standard ID 0x800 */
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 }
 
@@ -81,7 +81,7 @@ static void t_channel_selectors(void)
 {
     uint8_t p[9] = {0};
 
-    /* Config-Payloads ohne neuntes Byte und 0x46 ohne Kanalbyte. */
+    /* Config payloads without a ninth byte and 0x46 without a channel byte. */
     CHECK(slcan_config_channel(p, 8) == CAN_CH0);
     CHECK(slcan_diag_channel(p, 0) == CAN_CH0);
 
@@ -157,7 +157,7 @@ static void t_tx_trace_reply(void)
     reads = host_sja_read_count;
     CHECK(slcan_build_tx_trace_reply_ch(reply, sizeof reply, CAN_CH0) ==
           (int)SLCAN_TX_TRACE_REPLY_LEN);
-    CHECK(host_sja_read_count == reads); /* RAM-only, kein IR-Clear */
+    CHECK(host_sja_read_count == reads); /* RAM-only, no IR clear */
     CHECK(SLCAN_TX_TRACE_PAYLOAD_LEN == 16u);
     CHECK(SLCAN_TX_TRACE_REPLY_LEN == 32u);
     CHECK(reply[4] == 0x48 && reply[12] == 16);
@@ -224,8 +224,8 @@ static int test_op21_exchange_pl2(uint32_t request_id, uint32_t ack_request_id,
     cmd[16] = max_records;
     memcpy((uint8_t *)host_usb_ctx + 0x24, cmd, sizeof cmd);
     host_usb_recv_length = sizeof cmd;
-    /* Hardware-Disassembly: BC_RECV liefert 1=ready, nicht sizeof(cmd).
-     * Jeder OP21-Test muss genau diese Semantik durchlaufen. */
+    /* Hardware disassembly: BC_RECV returns 1=ready, not sizeof(cmd).
+     * Every OP21 test must exercise exactly this behavior. */
     host_usb_recv_ready_only = 1;
     usb_backend_slcan.poll();
     CHECK(host_usb_recv_calls > 0);
@@ -267,7 +267,7 @@ static void t_op21_peek_ack(void)
     test_op21_push(0x101);
     test_op21_push(0x102);
 
-    /* Peek: zwei Records, Tail und Belegung bleiben unveraendert. */
+    /* Peek: two records; tail and occupancy remain unchanged. */
     len = test_op21_exchange(1, 0, 2, reply, sizeof reply);
     CHECK(len == 9 + 2 * 20);
     test_op21_reply_header(reply, 1, 0, 2);
@@ -277,9 +277,9 @@ static void t_op21_peek_ack(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 3 && t == 0);
 
-    /* Neuer Request ohne ACK: identische Re-Emission, nur ID wird
-     * mitgefuehrt; max_records wird auf den bestehenden Stage nicht
-     * erneut angewandt. */
+    /* New request without ACK: identical re-emission; only the ID is
+     * carried along; max_records is not applied again to the existing
+     * stage. */
     len = test_op21_exchange(2, 0, 16, reply, sizeof reply);
     CHECK(len == 9 + 2 * 20);
     test_op21_reply_header(reply, 2, 0, 2);
@@ -287,16 +287,16 @@ static void t_op21_peek_ack(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 3 && t == 0);
 
-    /* Falscher ACK ist kein Commit, aber auch diese Re-Emission traegt
-     * ihre neue Request-ID als aktuelle Staging-ID. */
+    /* An incorrect ACK is not a commit, but this re-emission also carries
+     * its new request ID as the current staging ID. */
     len = test_op21_exchange(3, 999, 16, reply, sizeof reply);
     test_op21_reply_header(reply, 3, 0, 2);
     CHECK(memcmp(reply + 9, first, sizeof first) == 0);
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 3 && t == 0);
 
-    /* Passender ACK commitet genau den alten Zwei-Record-Block und
-     * peeked anschliessend den verbleibenden Record. */
+    /* A matching ACK commits exactly the old two-record block and
+     * then peeks at the remaining record. */
     len = test_op21_exchange(4, 3, 2, reply, sizeof reply);
     CHECK(len == 9 + 20);
     test_op21_reply_header(reply, 4, 0, 1);
@@ -304,8 +304,8 @@ static void t_op21_peek_ack(void)
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 1 && t == 2);
 
-    /* ACK des neuen Stages + leerer Folge-Peek; wiederholter alter ACK
-     * darf nichts weiter committen. */
+    /* ACK of the new stage + empty follow-up peek; a repeated old ACK
+     * must not commit anything further. */
     len = test_op21_exchange(5, 4, 16, reply, sizeof reply);
     CHECK(len == 9);
     test_op21_reply_header(reply, 5, 0, 0);
@@ -330,25 +330,25 @@ static void t_op21_reject_preserves_stage(void)
     len = test_op21_exchange(10, 0, 1, reply, sizeof reply);
     test_op21_reply_header(reply, 10, 0, 1);
 
-    /* Auch eine falsche Payload-Laenge wird trotz BC_RECV=1=ready
-     * abgelehnt und veraendert den offenen Stage nicht. Da das Payload-
-     * Layout ungueltig ist, bleibt die Request-ID im Fehler-Reply 0. */
+    /* An invalid payload length is also rejected despite BC_RECV=1=ready
+     * and does not change the open stage. Because the payload layout is
+     * invalid, the request ID in the error reply remains 0. */
     len = test_op21_exchange_pl2(99, 0, 1, reply, sizeof reply, 8);
     CHECK(len == 9);
     test_op21_reply_header(reply, 0, 2, 0);
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 1 && t == 0);
 
-    /* Ungueltiges max_records erzeugt einen Fehler-Reply und veraendert
-     * weder Stage-ID noch Records noch Ring-Tail. */
+    /* Invalid max_records produces an error reply and changes
+     * neither the stage ID nor the records nor the ring tail. */
     len = test_op21_exchange(11, 0, 17, reply, sizeof reply);
     CHECK(len == 9);
     test_op21_reply_header(reply, 11, 2, 0);
     usb_transport_rxq_state(&h, &t, &u);
     CHECK(u == 1 && t == 0);
 
-    /* ID 0 ist reserviert und darf keinen nicht committbaren Stage
-     * erzeugen; auch dieser Fehler laesst den bestehenden Stage unveraendert. */
+    /* ID 0 is reserved and must not create an uncommittable stage;
+     * this error also leaves the existing stage unchanged. */
     len = test_op21_exchange(0, 0, 1, reply, sizeof reply);
     CHECK(len == 9);
     test_op21_reply_header(reply, 0, 2, 0);
@@ -390,7 +390,7 @@ static void t_diag_v4_layout(void)
     CHECK(test_get_le32(&p[38]) == 1);   /* overrun */
     CHECK(slcan_build_diag_reply(reply, 16) == -1);
 
-    /* 255 weitere BEI-Events: 256 = 00 01 00 00 LE im Payload. */
+    /* 255 additional BEI events: 256 = 00 01 00 00 LE in the payload. */
     for (unsigned i = 0; i < 255; i++) {
         host_sja_regs[0][0x03] = 0x20;   /* BEI */
         host_sja_regs[0][0x0B] = 0x2A;
@@ -402,7 +402,7 @@ static void t_diag_v4_layout(void)
     CHECK(p[30] == 0x00 && p[31] == 0x01 && p[32] == 0x00 && p[33] == 0x00);
     CHECK(test_get_le32(&p[34]) == 1 && test_get_le32(&p[38]) == 1);
 
-    /* Clear-on-Read: ohne neues IR-Ereignis keine Doppelzählung. */
+    /* Clear-on-read: no double counting without a new IR event. */
     n = slcan_build_diag_reply(reply, sizeof reply);
     CHECK(n == (int)SLCAN_DIAG_REPLY_LEN);
     CHECK(test_get_le32(&p[30]) == 256);

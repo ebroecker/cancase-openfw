@@ -1,22 +1,22 @@
-/* Statischer Grenzfalltest: op 0x50 / send_reply-Kapazitaet.
- * send_reply-Kapazitaet = 0x724 - 0x524 = 0x200 B GESAMT (inkl. 16-B-Header).
- * op 0x50-Reply = 16 + N  =>  N <= 496 zulaessig, N >= 497 expliziter Reject.
- * Kompilierbar auf Host:  gcc -c test/test_replylimit.c
+/* Static boundary-case test: op 0x50 / send_reply capacity.
+ * send_reply capacity = 0x724 - 0x524 = 0x200 B TOTAL (incl. 16-B header).
+ * op 0x50 reply = 16 + N  =>  N <= 496 is allowed; N >= 497 is explicitly rejected.
+ * Compilable on host:  gcc -c test/test_replylimit.c
  */
 #include <stdint.h>
-#define REPLY_BUF_CAP   0x200u   /* 0x724-0x524, siehe usb_backend_slcan.c */
+#define REPLY_BUF_CAP   0x200u   /* 0x724-0x524, see usb_backend_slcan.c */
 #define REPLY_HDR       16u
 #define OP50_MAX_N      (REPLY_BUF_CAP - REPLY_HDR)   /* 496 */
 
-/* statische Grenzfaelle: exakt die FW-Bedingungen */
+/* static boundary cases: exactly the FW conditions */
 _Static_assert((OP50_MAX_N) == 496u, "op 0x50 max payload ist 496");
 _Static_assert((OP50_MAX_N + REPLY_HDR) <= REPLY_BUF_CAP, "N=496 passt in Reply-Buffer");
 _Static_assert((OP50_MAX_N + 1u + REPLY_HDR) > REPLY_BUF_CAP, "N=497 ueberlaufte Buffer (muss rejected werden)");
 
-/* Mirror der FW-Bedingung (usb_backend_slcan.c op 0x50): */
+/* Mirror of the FW condition (usb_backend_slcan.c op 0x50): */
 static uint8_t op50_reject(uint32_t n) { return (n > 496u) ? 1u : 0u; }
 
-/* Host-runnable Check der Grenzfaelle:
+/* Host-runnable check of the boundary cases:
    gcc -DMAIN -o /tmp/test_replylimit test/test_replylimit.c && /tmp/test_replylimit */
 #ifdef MAIN
 #include <stdio.h>

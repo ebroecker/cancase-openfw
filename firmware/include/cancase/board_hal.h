@@ -14,7 +14,7 @@
 #define ENGINE_E6          (ENGINE_BASE + 0x06)  /* 16-bit RMW only, flickers */
 #define GCH(n)             (ENGINE_BASE + 0x100UL + 0x40UL * (n))
 #ifdef HOST_TESTS
-/* Host-only MMIO-Attrappe: das Array ersetzt das physische SJA-Fenster.
+/* Host-only MMIO stub: the array replaces the physical SJA window.
  * host_sja_read() logs reads and models IR clear-on-read. */
 #define HOST_SJA_REG_COUNT     0x20u
 #define HOST_SJA_READ_LOG_MAX  128u
@@ -34,10 +34,10 @@ extern uint32_t host_hal_event_values[HOST_HAL_EVENT_LOG_MAX];
 extern uint16_t host_engine_window[HOST_ENGINE_WINDOW_WORDS];
 extern uint32_t host_ltick;
 extern uint32_t host_led_ms;
-/* Optionaler Host-Hook nach einem Mock-Write, z.B. um das SJA-Verhalten
- * nach CMR (TCS/TI/BEI und TEC) deterministisch zu simulieren. */
+/* Optional host hook after a mock write, e.g. to deterministically simulate
+ * SJA behavior after CMR (TCS/TI/BEI and TEC). */
 extern void (*host_sja_write_hook)(unsigned ch, unsigned reg, uint8_t value);
-/* Optionaler Hook VOR einem Mock-Read, z.B. fuer spaetes TCS. */
+/* Optional hook BEFORE a mock read, e.g. for late TCS. */
 extern void (*host_sja_read_hook)(unsigned ch, unsigned reg);
 uint8_t host_sja_read(unsigned ch, unsigned reg);
 void host_sja_write(unsigned ch, unsigned reg, uint8_t value);
@@ -111,7 +111,7 @@ hal_status_t hal_doorbell_channel(unsigned ch); /* DB-RMW (e0&0x33E)|... */
 hal_status_t hal_engine_channel_flow(unsigned ch);   /* 0x2596c mirror    */
 hal_status_t hal_engine_doorbell_dances(void);        /* |=0x300,0x0e,0x80 */
 hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other); /* GCH masks 0x000f  */
-hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other); /* GCH-Warmwerte, FPGA */
+hal_status_t hal_engine_warm_values(unsigned ch, bool preserve_other); /* GCH warm values, FPGA */
 hal_status_t hal_e0_cleanup(void);           /* e0 &= ~0x400             */
 
 /* e6 transceiver control: RMW only; enable AFTER channel start (proven!) */
@@ -157,10 +157,5 @@ piggy_type_t hal_piggy_detect(unsigned ch);  /* SPI dialog @0xFFFD0000, stub */
 void hal_heartbeat_init(void);
 void hal_heartbeat_tick(void);
 uint32_t hal_heartbeat_count(void);
-
-/* ---- engine channel-context writes (bring-up recipe, proven) ----------- */
-hal_status_t hal_engine_channel_flow(unsigned ch);   /* 0x2596c mirror    */
-hal_status_t hal_engine_doorbell_dances(void);        /* |=2, |=0x300,...  */
-hal_status_t hal_engine_dir_masks(unsigned ch, bool preserve_other); /* GCH+0x00 */
 
 #endif /* CANCASE_BOARD_HAL_H */

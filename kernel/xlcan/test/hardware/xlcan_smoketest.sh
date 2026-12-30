@@ -1,19 +1,19 @@
 #!/bin/bash
-# xlcan_smoketest.sh — gestufter Aufbau D0–D2 (Orakel-Pruefungen D3/D4
-# brauchen Sichtkontakt zum Orakel-Stick und laufen von Hand, siehe README).
-# Projekt-Disziplin: EIN Schritt pro Lauf, nichts kaputt machen.
+# xlcan_smoketest.sh — staged D0–D2 setup (oracle checks D3/D4
+# require line of sight to the oracle stick and are run manually, see README).
+# Project discipline: ONE step per run, do not break anything.
 
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 echo "== D0: Userspace-Protokollcheck (Treiber darf NICHT geladen sein) =="
 if lsmod | grep -q '^xlcan '; then
     echo "xlcan ist geladen — erst: sudo rmmod xlcan"
     exit 1
 fi
-sudo python3 test/xlcan_probe.py || { echo "D0 ROT — Stop. Report schicken."; exit 1; }
+sudo python3 test/hardware/xlcan_probe.py || { echo "D0 ROT — Stop. Report schicken."; exit 1; }
 echo "-- D0 ok. Fuer die volle D0-Kette (Bitrate/TX/RX) mit Orakel:"
-echo "   sudo python3 test/xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10"
+echo "   sudo python3 test/hardware/xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10"
 echo
 echo "== D1: Treiber bauen + laden =="
 make || exit 1

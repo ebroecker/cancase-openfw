@@ -1,8 +1,8 @@
 /* candriver_status.c, Layer 2. SJA1000 PeliCAN recipes, oracle-verified. */
-#include "cancase/candriver_internal.h"
+#include "candriver_internal.h"
 
 /* ---- status / recovery -------------------------------------------------- */
-/* Gemeinsame RAM-Felder; Registerwerte werden vom Aufrufer gesetzt. */
+/* Shared RAM fields; register values are set by the caller. */
 static void can_status_from_ctx(can_channel_t ch, can_status_t *out)
 {
     out->rx_count = ctx[ch].rx_count;
@@ -30,8 +30,8 @@ void can_get_status_ram(can_channel_t ch, can_status_t *out)
 
 void can_get_tx_trace(can_channel_t ch, can_tx_trace_t *out)
 {
-    /* Bewusst RAM-only: ein Diagnoseabruf darf kein zweites IR-Read
-     * ausloesen und den Completion-Snapshot nicht veraendern. */
+    /* Deliberately RAM-only: a diagnostic retrieval must not trigger a second
+     * IR read or alter the completion snapshot. */
     can_tx_trace_copy(out, &ctx[ch].tx_trace);
 }
 

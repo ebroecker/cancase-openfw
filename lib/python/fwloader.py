@@ -178,9 +178,9 @@ def download(dev, image):
 
 def start(dev):
     # bRequest=1, wValue=1, vendor OUT to device
-    # Final-Chunk-Auto-Start: nach erfolgreichem Download startet der
-    # Bootcode das Image von selbst; das Start-Kommando laeuft dann ins
-    # Leere (USB gone ist normal) — kein Traceback, klare Notiz.
+    # Final-chunk auto-start: after a successful download, the boot code
+    # starts the image itself; the start command then goes nowhere (USB
+    # disconnect is normal) — no traceback, just a clear note.
     try:
         dev.ctrl_transfer(0x40, 1, 1, 0, b'', timeout=2000)
         print("firmware start request sent")
@@ -249,8 +249,8 @@ def alive_reload(dev, image):
         try:
             dev.write(EP_OUT, struct.pack('<HH', 0x33, 0), timeout=2000)
             rep = bytes(dev.read(EP_IN, 512, timeout=1500))
-            # das Reply kann im verzoegerten Format kommen (aa/b3 auf
-            # Offset 2) — Inhalt zaehlt, nicht die Position
+            # The reply may arrive in the delayed format (aa/b3 at
+            # offset 2) — content matters, not position
             if b'vibe-openfw' in rep:
                 break
         except usb.core.USBError:
@@ -289,7 +289,7 @@ def boot_cycle(image):
     # find + claim now (works whether boot or runtime code answers)
     dev, cfg = open_device()
     # v0.43: native reload (op 0x40 stub) is opt-in ONLY — the stub start
-    # reliably kills the USB ("USB stirbt beim Stub-Start", v0.26 note) and
+    # reliably kills USB ("USB dies during stub startup", v0.26 note) and
     # each occurrence costs a physical replug. Default: soft 0x66 reboot
     # into boot code (reliable) / USB reset.
     if '--native' in sys.argv:

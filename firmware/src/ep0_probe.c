@@ -73,7 +73,7 @@
  */
 #ifdef CANCASE_EP0_PROBE
 
-#include "cancase/ep0_probe.h"
+#include "ep0_probe.h"
 #include "cancase/board_hal.h"
 
 /* ---- FPGA-Fenster-Offsets (EP0_BEFUND.md, FINDINGS 9.53 erweitert) ----- */

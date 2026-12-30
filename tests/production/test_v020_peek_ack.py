@@ -396,7 +396,7 @@ class PumpTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pump.poll(attempts=1, deliver=fail_once)
         self.assertIsNone(pump.last_complete_id)
-        pump.abort()  # nach Quarantaene, ohne ACK
+        pump.abort()  # after quarantine, without ACK
         reply = pump.poll(attempts=1, deliver=fail_once)
         self.assertEqual(reply.request_id, 2)
         self.assertEqual(fw.ack_ids(), [0, 0])

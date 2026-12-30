@@ -1,33 +1,33 @@
 #!/bin/bash
-# sign-module.sh — Secure-Boot-Signierung für xlcan.ko (Ubuntu-Standardweg).
+# sign-module.sh — Secure Boot signing for xlcan.ko (standard Ubuntu method).
 #
-# Symptom ohne Signierung: insmod meldet
+# Symptom without signing: insmod reports
 #   "ERROR: could not insert module xlcan.ko: Key was rejected by service"
-# Ursache: Secure Boot aktiv → der Kernel lädt nur Module, deren
-# Signatur von einem Schlüssel im UEFI db / MOK beglaubigt ist.
+# Cause: Secure Boot is enabled → the kernel loads only modules whose
+# signature is certified by a key in the UEFI db / MOK.
 #
-# EINMALIG (Key erzeugen + enrollieren):
+# ONE-TIME (create key + enroll it):
 #   ./sign-module.sh init
-#     → erzeugt MOK.priv/MOK.der (nicht committen, privat behalten)
+#     → creates MOK.priv/MOK.der (do not commit, keep private)
 #   sudo mokutil --import MOK.der
-#     → Passwort wählen, NEUSTART: im blauen "Perform MOK management"-
-#       Menü: Enroll MOK → Continue → Passwort eingeben.
-#   Danach: make (Makefile signiert xlcan.ko automatisch) und insmod.
+#     → choose a password, REBOOT: in the blue "Perform MOK management"-
+#       menu: Enroll MOK → Continue → enter the password.
+#   Afterwards: make (Makefile signs xlcan.ko automatically) and insmod.
 #
-# Status prüfen:
+# Check status:
 #   mokutil --sb-state                 # SecureBoot enabled?
-#   mokutil --test-key MOK.der         # bereits enrolliert?
+#   mokutil --test-key MOK.der         # already enrolled?
 #   sudo dmesg | grep -i "module verification"
 set -e
 cd "$(dirname "$0")"
 
 case "${1:-help}" in
 use-ubuntu)
-	# Abkuerzer OHNE Reboot: Ubuntu pflegt selbst einen MOK in
-	# /var/lib/shim-signed/mok/ (von update-secureboot-policy, z. B.
-	# beim VirtualBox-Install angelegt und bereits enrolliert —
-	# genau damit laden die vbox-Module). Verlinke ihn hierher,
-	# dann signiert `sudo make` mit einem ALREADY-ENROLLED Key.
+	# Shortcut WITHOUT reboot: Ubuntu maintains its own MOK in
+	# /var/lib/shim-signed/mok/ (created by update-secureboot-policy, e.g.
+	# during VirtualBox installation and already enrolled —
+	# this is exactly what allows the vbox modules to load). Link it here,
+	# then `sudo make` signs with an ALREADY-ENROLLED key.
 	sudo ln -sf /var/lib/shim-signed/mok/MOK.priv MOK.priv
 	sudo ln -sf /var/lib/shim-signed/mok/MOK.der MOK.der
 	echo "OK: Symlinks auf den Ubuntu-MOK (enrolliert) gesetzt."

@@ -609,7 +609,7 @@ class PumpAndRunTests(unittest.TestCase):
 
 class MainHostLogTests(unittest.TestCase):
     def _fake_run_with_pending_green(self, args):
-        # Schreiben durch das echte Tee aus main(); nur die HW-Messung ist fake.
+        # Writing through the real Tee from main(); only the HW measurement is fake.
         print("FAKE RUN: alle Gates erfuellt")
         path = Path(args.artifact_dir) / "t3.csv"
         provisional = [

@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
-"""xlcan_oracle.py — Orakel-Stick als Gegenspieler fuer xlcan-Tests.
+"""xlcan_oracle.py — oracle stick as the counterpart for xlcan tests.
 
-BASIERT AUF DEM BEWAEHRTEN WEG (E2E-GRUEN 2026-12-19, e2e_pycan3.py /
-phase_next stick_preflight): roh pyserial @ 1000000 Baud + VALIDIERTER
-C/S6/O/F-Preflight mit max. 2 Zyklen (S6-BEL-Erstzugriffs-Quirk: Zyklus 1
-kann mit BEL quittieren, Zyklus 2 OK). python-cans slcan-Init ist auf
-diesem Stick VERBOTEN (offnet ihn nicht zuverlaessig).
+BASED ON THE PROVEN APPROACH (E2E-GREEN 2026-12-19, e2e_pycan3.py /
+phase_next stick_preflight): raw pyserial @ 1000000 baud + VALIDATED
+C/S6/O/F preflight with max. 2 cycles (S6-BEL first-access quirk: cycle 1
+may acknowledge with BEL, cycle 2 OK). python-cans slcan init is FORBIDDEN
+on this stick (does not open it reliably).
 
-Rollenauswahl:
-  --send N [@Intervall]   N Frames senden (fuer DUT-Empfangstests: der
-                          Monitor/D3/candump auf der DUT-Seite muss sie
-                          sehen). Payload = Seq-Byte + 0xA5-Fuellung.
-  --listen SEK            SEK Sekunden zuhoeren und Frames dekodieren
-                          (fuer DUT-Sendetests D4/D0 --tx).
-  --expect ZEILE          genau EINE erwartete slcan-Zeile (ohne CR,
-                          z. B. 't1234DEADBEEF') im --listen-Fenster,
-                          Hintergrund=0 -> URTEIL GRUEN/ROT.
-  --echo                  jeder empfangene Frame wird mit ID+0x100 und
-                          Seq+1 zurueckgeschickt (Dauerschleifen-Modus,
-                          gut fuer --monitor).
-  Kombinationen gehen: '--send 10 --listen 5', '--echo --listen 30'.
+Role selection:
+  --send N [@interval]    Send N frames (for DUT receive tests: the
+                          monitor/D3/candump on the DUT side must see them).
+                          Payload = seq byte + 0xA5 filler.
+  --listen SEC            Listen for SEC seconds and decode frames
+                          (for DUT transmit tests D4/D0 --tx).
+  --expect LINE           Exactly ONE expected slcan line (without CR,
+                          e.g. 't1234DEADBEEF') in the --listen window,
+                          background=0 -> VERDICT GREEN/RED.
+  --echo                  Send every received frame back with ID+0x100 and
+                          seq+1 (continuous loop mode, good for
+                          --monitor).
+  Combinations work: '--send 10 --listen 5', '--echo --listen 30'.
 
-Disziplin (Projekt-Akte): EIN Versuch pro Aufruf, fail-closed, kein
-Replug-Gezaehre am laufenden Test, Bitrate NUR via Preflight-S-Kommando
-(kein 0x25 an die FW — das macht die DUT-Seite; 0x22 ist reserviert).
+Discipline (project record): ONE attempt per invocation, fail-closed, no
+replug shenanigans during a running test, bitrate ONLY via the preflight S
+command (no 0x25 to the FW — the DUT side does that; 0x22 is reserved).
 
-Aufruf:
-  sudo python3 xlcan_oracle.py --send 10                # 10 Frames 0x7A1
-  sudo python3 xlcan_oracle.py --listen 10             # zuhoeren/dekodieren
+Invocation:
+  sudo python3 xlcan_oracle.py --send 10                # 10 frames 0x7A1
+  sudo python3 xlcan_oracle.py --listen 10             # listen/decode
   sudo python3 xlcan_oracle.py --listen 5 --expect 't1234DEADBEEF'   # D4
-  sudo python3 xlcan_oracle.py --listen 30 --echo      # Dauer-Dialog
-  sudo python3 xlcan_oracle.py --send 100 --scode S8    # 1 Mbit statt 500k
+  sudo python3 xlcan_oracle.py --listen 30 --echo      # continuous dialogue
+  sudo python3 xlcan_oracle.py --send 100 --scode S8    # 1 Mbit instead of 500k
 """
 import sys
 import time
@@ -42,7 +42,7 @@ except ImportError:
     print("FEHLER: pyserial fehlt: sudo apt install python3-serial")
     sys.exit(1)
 
-# slcan S-Codes (Standard-Belegung, S6 = 500k ist die bewiesene E2E-Stellung)
+# slcan S codes (standard assignment; S6 = 500k is the proven E2E setting)
 S_CODES = {
     "S0": 100000, "S1": 125000, "S2": 50000, "S3": 25000,
     "S4": 10000, "S5": 5000, "S6": 500000, "S7": 800000, "S8": 1000000,
@@ -54,12 +54,12 @@ def log(msg):
 
 
 def stick_preflight(sl, scode, tries=4):
-    """Validierter C/<S>/O/F-Zyklus (bewaehrte Logik, fail-closed).
-    Der S6-BEL-Erstzugriffs-Quirk ist FLAKY (2026-12-22 beobachtet:
-    BEL auch in Zyklus 2) — deshalb: BEL/leere Antwort des S-Codes in
-    JEDEM Zyklus retry-faehig, max. <tries> Zyklen, 1 s Beruhigungs-
-    pause zwischen Zyklen. Erst wenn ein kompletter Zyklus sauber ist,
-    gilt der Preflight."""
+    """Validated C/<S>/O/F cycle (proven logic, fail-closed).
+    The S6-BEL first-access quirk is FLAKY (observed 2026-12-22:
+    BEL even in cycle 2) — therefore: a BEL/empty response to the S code
+    is retryable in EVERY cycle, max. <tries> cycles, 1 s settling
+    pause between cycles. The preflight passes only once a complete cycle
+    is clean."""
     scmd = ("%s\r" % scode).encode()
     for attempt in range(tries):
         ok_cycle = True
@@ -81,14 +81,14 @@ def stick_preflight(sl, scode, tries=4):
         if ok_cycle:
             log("Stick-Preflight GRUEN (C, %s, O, F alle OK)" % scode)
             return True
-        time.sleep(1.0)		# Stick beruhigen lassen
+        time.sleep(1.0)		# Let the stick settle
     log("Stick-Preflight ROT nach %d Zyklen — fail-closed, KEIN Test."
         % tries)
     return False
 
 
 def fmt_line(frame_id, data, ext=False, rtr=False):
-    """slcan-Zeile OHNE CR (Stil der E2E-Referenz: 't3218DEADBEEF...')."""
+    """slcan line WITHOUT CR (E2E reference style: 't3218DEADBEEF...')."""
     if ext:
         line = ("R" if rtr else "T") + ("%08X" % frame_id)
     else:
@@ -100,7 +100,7 @@ def fmt_line(frame_id, data, ext=False, rtr=False):
 
 
 def parse_line(part):
-    """Eingehende slcan-Zeile dekodieren: (id, data, ext, rtr) oder None."""
+    """Decode an incoming slcan line: (id, data, ext, rtr) or None."""
     if not part or part[0:1] not in b"tTrR":
         return None
     ext = part[0:1] in b"TR"
@@ -129,8 +129,8 @@ def send_frames(sl, n, frame_id, interval):
 
 
 def listen(sl, seconds, expect=None, echo=False, echo_off=0x100):
-    """Hoeren, dekodieren, optional erwartete Zeile pruefen und/oder
-    echoen. Rueckgabe (hits, bg, rx_count)."""
+    """Listen, decode, optionally check the expected line and/or
+    echo. Returns (hits, bg, rx_count)."""
     hits = 0
     rx_count = 0
     bg = []
@@ -206,7 +206,7 @@ def main():
     if not (args.send or args.listen or args.expect):
         ap.error("Nichts zu tun: --send, --listen oder --expect angeben")
     if args.expect and not args.listen:
-        args.listen = 5.0          # Standard-Erwartungsfenster 5 s
+        args.listen = 5.0          # Default expectation window 5 s
         log("--expect ohne --listen: nutze Standardfenster 5 s")
 
     log("=== Orakel %s @%d Baud, Bitrate %s (%d bit/s) ===" %
@@ -222,7 +222,7 @@ def main():
         return 1
     sl.reset_input_buffer()
 
-    # Optional erst senden, dann (im selben Lauf) hoeren
+    # Optionally send first, then listen (in the same run)
     if args.send:
         send_frames(sl, args.send, args.send_id, args.interval)
 
@@ -233,7 +233,7 @@ def main():
         hits, bg, rx = listen(sl, args.listen, args.expect,
                               args.echo, args.echo_offset)
 
-    # Shutdown: Stick bleibt bewusst in O-Stellung (bewaehrte Praxis)
+    # Shutdown: deliberately leave the stick in O state (proven practice)
     sl.close()
     log("Stick-Serial geschlossen (Stick bleibt in O-Stellung)")
 

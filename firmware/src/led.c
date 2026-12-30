@@ -1,7 +1,7 @@
 /* Cooperative LED clear manager. Dedicated event counters make every set
  * visible even when entry and recovery happen between two task passes. */
-#include "cancase/led.h"
-#include "cancase/candriver_internal.h"
+#include "led_internal.h"
+#include "candriver_internal.h"
 
 typedef struct {
     uint32_t rx_events;

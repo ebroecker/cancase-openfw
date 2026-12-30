@@ -21,11 +21,11 @@
 #define SJA_CDR   0x1F
 #define SJA_WIN   0x10   /* TXB/RXB window: FI, ID, data */
 
-/* SJA IRQ enable: 0xA7 ohne EIE (Bit 0x04) = 0xA3. Der Error-Warning-
- * Interrupt haelt die INT-Leitung bei REC>=96 sonst daueraktiv; die
- * Warning-Information bleibt ueber 0x46-Polling verfuegbar. Eine
- * Wiedereinfuehrung von EIE erfordert ein separates AIC-Review.
- * CANCASE_SJA_IRQ=0 maskiert weiterhin alle SJA-Interrupts. */
+/* SJA IRQ enable: 0xA7 without EIE (bit 0x04) = 0xA3. The error-warning
+ * interrupt would otherwise keep the INT line continuously active at REC>=96; the
+ * warning information remains available via 0x46 polling. Reintroducing EIE
+ * requires a separate AIC review.
+ * CANCASE_SJA_IRQ=0 still masks all SJA interrupts. */
 #ifndef CANCASE_SJA_IRQ
 #define CANCASE_SJA_IRQ 1
 #endif
@@ -60,8 +60,8 @@
 #define SR_ES     0x40
 #define SR_BS     0x80
 /* IR bits, AN97076 PeliCAN: RI/TI/DOI/WUI/EPI/BEI/ALI/EWI.
- * Die alten Namen waren falsch: 0x20 ist BEI, 0x80 ist EWI; 0x10 ist EPI.
- * IER ist seit v0.12 0xA3: EIE bleibt bis zum AIC-Review deaktiviert. */
+ * The old names were wrong: 0x20 is BEI, 0x80 is EWI; 0x10 is EPI.
+ * IER has been 0xA3 since v0.12: EIE remains disabled until the AIC review. */
 #define IR_RI     0x01
 #define IR_TI     0x02
 #define IR_DOI    0x04
@@ -71,9 +71,9 @@
 #define IR_ALI    0x40
 #define IR_EWI    0x80
 
-/* Ein klassischer Frame ist auch bei 125 kbit/s deutlich kürzer als
- * 10 ms. Auto-Retry ohne ACK kann länger dauern; dann meldet der
- * Completion-Timeout den weiterhin nicht bestaetigten Sendeversuch. */
+/* A classic frame is also significantly shorter than
+ * 10 ms at 125 kbit/s. Auto-retry without ACK can take longer; the
+ * completion timeout then reports the still unconfirmed transmission attempt. */
 #define CAN_TX_COMPLETION_POLLS 10u
 
 void hal_read_pace(void);
@@ -99,8 +99,8 @@ void hal_read_pace(void);
                                    hal_read_pace(); } while (0)
 #endif
 
-/* Init-Gates bleiben im Ziel die bewährten direkten, ungepaceten Zugriffe.
- * Nur der Host-Mock leitet sie fuer deterministische Fehlerinjektion um. */
+/* The init gates retain the proven direct accesses without added pacing in the target.
+ * Only the host mock redirects them for deterministic fault injection. */
 #ifdef HOST_TESTS
 #define SJA_INIT_READ(ch, reg)   SJA_READ((ch), (reg))
 #define SJA_INIT_WRITE(ch, reg, v) SJA_WRITE((ch), (reg), (v))
@@ -127,9 +127,9 @@ typedef struct {
 
 extern chan_ctx_t ctx[2];
 
-/* Gemeinsamer SJA-Snapshot fuer Status und TX-Completion. ALC/ECC stehen
- * vor IR (AN97076); diese Funktion enthaelt den EINZIGEN IR-Read, weil
- * das Register clear-on-read ist. */
+/* Shared SJA snapshot for status and TX completion. ALC/ECC are captured
+ * before IR (AN97076); this function contains the ONLY IR read because
+ * the register is clear-on-read. */
 typedef struct {
     uint8_t alc, ecc, ir, sr, txerr, rxerr;
 } can_reg_snapshot_t;

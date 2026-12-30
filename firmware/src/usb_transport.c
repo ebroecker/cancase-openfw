@@ -1,8 +1,8 @@
 /* usb_transport.c, Layer 1: bootcode USB transport (device side).
  *
- * Chunking, Kapazitaeten, Transport-Adressen und Drain-Gate-Pause bleiben
- * unveraendert. v0.15 ergaenzt nur einen bounded Reply-Drain vor dem
- * naechsten Kommandoabruf.
+ * Chunking, capacities, transport addresses and drain-gate pause remain
+ * unchanged. v0.15 only adds a bounded reply drain before the
+ * next command fetch.
  */
 #include "cancase/usb_transport.h"
 #include <stdbool.h>
@@ -34,31 +34,31 @@ void usb_transport_send(const uint8_t *data, const uint32_t len) {
     volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
     uint8_t *buf = (uint8_t *)(uintptr_t)(c + 0x524);
-    /* Transport-Validierung (Phase D, run_A/run_B/verify + bc_main.dis):
-     * BC_SEND (0x010146D8) sendet PRO Aufruf genau EINEN Chunk
+    /* Transport validation (phase D, run_A/run_B/verify + bc_main.dis):
+     * BC_SEND (0x010146D8) sends exactly ONE chunk PER call
      *   chunk = min([ctx+0x728] pending, [ctx+0x00] limit (=0x40, live))
-     * von 0x524+ctx+[ctx+0x724] in die FPGA-FIFO und setzt [ctx+0x72c]=1.
-     * Der BOOTCODE entlaedt die Folge-Chunks in seiner Main-Loop (0x14d30):
+     * from 0x524+ctx+[ctx+0x724] into the FPGA FIFO and sets [ctx+0x72c]=1.
+     * The BOOTCODE drains the subsequent chunks in its main loop (0x14d30):
      *   if (0x72c==1) { if (0x728!=0) BC_SEND(); else 0x72c=0; }
-     * Back-to-back-BC_SENDs aus einem tight Loop ueberlaufen die FPGA-FIFO
-     * (128 B = 2 USB-Pakete tief, gemessen: N=200 -> nur 128 B kamen an).
-     * Deshalb 1:1 wie der Bootcode: HIER erster Chunk + Queue aufsetzen,
-     * usb_transport_poll() entlaedt den Rest im Main-Loop-Rhythmus.
-     * Kapazitaet 0x724-0x524 = 512 B (max. Reply 416). */
+     * Back-to-back BC_SENDs from a tight loop overflow the FPGA FIFO
+     * (128 B = 2 USB packets deep, measured: N=200 -> only 128 B arrived).
+     * Therefore 1:1 like the bootcode: HERE first chunk + set up queue,
+     * usb_transport_poll() drains the rest at the main-loop cadence.
+     * Capacity 0x724-0x524 = 512 B (max. reply 416). */
     if (len == 0u || len > 0x200u) return;
-    if (*act_p != 0u && *pen_p != 0u) return;   /* Vorheriger Reply laeuft
-                                        noch: verwerfen (kann in unserem
-                                        single-threaded Op-Handler nicht
-                                        vorkommen; defensiv) */
+    if (*act_p != 0u && *pen_p != 0u) return;   /* Previous reply still
+                                        running: discard (cannot occur in our
+                                        single-threaded op handler;
+                                        defensive) */
     for (uint32_t i = 0; i < len; i++)
         buf[i] = data[i];
     *off_p = 0u;
     *pen_p = len;
-    BC_SEND();                           /* erster Chunk geht sofort raus */
+    BC_SEND();                           /* first chunk goes out immediately */
 }
 
-/* Unveraendertes Drain-Gate: ~0,3 ms zwischen Chunk-Pushs und nach dem
- * letzten Chunk eines mehretchunkigen Replies. */
+/* Unchanged drain gate: ~0.3 ms between chunk pushes and after the
+ * last chunk of a multi-chunk reply. */
 static void usb_drain_gate(void) {
 #ifdef HOST_TESTS
     host_usb_drain_gate();
@@ -68,20 +68,20 @@ static void usb_drain_gate(void) {
 #endif
 }
 
-/* Service-Routine zum Entleeren der Reply-Chunks. Wird von
- * usb_transport_poll() vor jedem Kommandoabruf aufgerufen. */
+/* Service routine for draining reply chunks. Called by
+ * usb_transport_poll() before every command fetch. */
 static void usb_send_service(void) {
     uintptr_t c = ctx_ptr();
     volatile uint32_t *pen_p = (volatile uint32_t *)(uintptr_t)(c + 0x728);
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
     if (*act_p != 1u) return;
     if (*pen_p != 0u) {
-        /* Pushen wir Chunks schneller, als die FPGA-FIFO entleert, kommt
-         * der USB-Stream verschoben mit Prefix-Garbage an. */
+        /* If we push chunks faster than the FPGA FIFO drains, the
+         * USB stream arrives shifted with prefix garbage. */
         usb_drain_gate();
-        BC_SEND();                       /* naechster Chunk */
+        BC_SEND();                       /* next chunk */
     } else {
-        *act_p = 0u;                     /* Reply vollstaendig zugestellt */
+        *act_p = 0u;                     /* reply fully delivered */
     }
 }
 
@@ -99,17 +99,17 @@ void usb_transport_reply_hdr(uint8_t *r, uint32_t op, uint32_t addr,
 /* ---- RX record ring (callback pushes, op handler drains) ----------------- */
 static uint8_t s_rxq[USB_TRANSPORT_RXQ_N][USB_TRANSPORT_RXQ_REC];
 static volatile uint8_t s_rh, s_rt;             /* head/tail */
-static volatile bool s_rt_locked;               /* un-ACKter Peek-Stage */
+static volatile bool s_rt_locked;               /* un-ACKed peek stage */
 
 void usb_transport_rxq_push(const uint8_t *rec) {
     uint8_t next = (uint8_t)((s_rh + 1u) % USB_TRANSPORT_RXQ_N);
     uint8_t *s;
 
     if (next == s_rt) {
-        /* Solange Records un-ACKt gestaged sind, duerfen sie nicht durch
-         * overwrite-oldest verloren gehen. Der Ring bleibt auf 15 nutzbare
-         * Slots begrenzt; zusaetzliche Records werden dann verworfen und
-         * bleiben ueber rx_count/gelieferte Records als Verlust sichtbar. */
+        /* While records are staged un-ACKed, they must not be lost through
+         * overwrite-oldest. The ring remains limited to 15 usable
+         * slots; additional records are then discarded and
+         * remain visible as loss via rx_count/delivered records. */
         if (s_rt_locked)
             return;
         s_rt = (uint8_t)((s_rt + 1u) % USB_TRANSPORT_RXQ_N);
@@ -163,9 +163,9 @@ void usb_transport_rxq_state(uint8_t *head, uint8_t *tail, uint8_t *used) {
 }
 
 /* ---- command fetch -------------------------------------------------------- */
-/* Regressionstest 2026-12-18: s_cmd-Kopieschicht zurueckgenommen.
- * usb_transport_cmd() zeigt wieder direkt auf ctx + 0x24 (alter Direktpfad).
- * Keine USB-, CAN-, Timer- oder Op-Handler-Aenderungen. */
+/* Regression test 2026-12-18: s_cmd copy layer reverted.
+ * usb_transport_cmd() points directly to ctx + 0x24 again (old direct path).
+ * No USB, CAN, timer or op-handler changes. */
 static int     s_cmd_len;
 
 int usb_transport_poll(void) {
@@ -175,22 +175,22 @@ int usb_transport_poll(void) {
     volatile uint32_t *act_p = (volatile uint32_t *)(uintptr_t)(c + 0x72c);
 
     s_cmd_len = 0;
-    /* v0.15: Niemals ein neues Kommando abrufen, solange eine Antwort
-     * noch aktiv ist. Sonst kann usb_transport_send() diese Antwort still
-     * verwerfen; der Host laeuft dann in Timeout/Retry und verstaerkt den
-     * Reply-Stau. Maximal sieben Service-Durchlaeufe decken einen
-     * 416-B-Reply (7 Chunks) ab. Bei etwa 0,3 ms Drain-Gate je Chunk sind
-     * das rund 2-3 ms zusaetzliche Worst-Case-Latenz. Bleibt die Antwort
-     * danach aktiv, wird erst im naechsten Poll weiter entleert; es gibt
-     * keinen unbegrenzten Wait und keinen Kommandoabruf. */
+    /* v0.15: Never fetch a new command while a reply
+     * is still active. Otherwise usb_transport_send() can silently
+     * discard that reply; the host then times out/retries and worsens the
+     * reply backlog. A maximum of seven service passes covers a
+     * 416-B reply (7 chunks). At about 0.3 ms drain gate per chunk, this is
+     * roughly 2-3 ms additional worst-case latency. If the reply remains
+     * active afterwards, draining continues on the next poll; there is
+     * no unbounded wait and no command fetch. */
     for (unsigned i = 0; i < USB_TRANSPORT_DRAIN_MAX && *act_p != 0u; i++) {
         usb_send_service();
-        /* Der bisherige Main-Loop-Takt liess nach dem letzten Chunk noch
-         * Zeit, bevor active geloescht und das naechste Kommando geholt
-         * wurde. Der bounded Loop darf diese Pause nicht auslassen, sonst
-         * kann der folgende Reply den finalen Chunk im FIFO ueberholen.
-         * Ein Einzelchunk-Reply kommt hier mit pen==0 herein: service
-         * loescht active sofort, es gibt dort keine zusaetzliche Latenz. */
+        /* The previous main-loop cadence still allowed time after the last
+         * chunk before active was cleared and the next command fetched.
+         * The bounded loop must not omit this pause, otherwise the following
+         * reply can overtake the final chunk in the FIFO. A single-chunk
+         * reply enters here with pen==0: service clears active immediately;
+         * there is no additional latency there. */
         if (*act_p == 1u && *pen_p == 0u)
             usb_drain_gate();
     }

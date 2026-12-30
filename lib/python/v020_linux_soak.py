@@ -31,20 +31,20 @@ import v020_config1 as a1
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOTAL_FRAMES = 12000
 EXPECTED_IDENT = "openfw cancase-openfw v0.21"
-# Reproduzierbarer v0.21-Release-Build: 37368 B.
+# Reproducible v0.21 release build: 37368 B.
 EXPECTED_MD5 = "a85793d985639ef1bd4e0265b54ea366"
 ORACLE_PORT = "/dev/ttyUSB0"
-ORACLE_SCRIPT_REL = "kernel/xlcan/test/xlcan_oracle.py"
+ORACLE_SCRIPT_REL = "kernel/xlcan/test/hardware/xlcan_oracle.py"
 PIN_RELPATHS = (
     "lib/python/v020_linux_soak.py",
     "lib/python/v020_config1.py",
     "lib/python/v020_peek_ack.py",
     "lib/python/fwloader.py",
-    "lib/python/test_v020_linux_soak.py",
-    "lib/python/test_v020_config1.py",
-    "lib/python/test_v020_peek_ack.py",
-    "kernel/xlcan/test/xlcan_probe.py",
-    "kernel/xlcan/test/test_xlcan_v020_probe.py",
+    "tests/hardware/test_v020_linux_soak.py",
+    "tests/hardware/test_v020_config1.py",
+    "tests/production/test_v020_peek_ack.py",
+    "kernel/xlcan/test/hardware/xlcan_probe.py",
+    "tests/diagnostic/test_xlcan_v020_probe.py",
     ORACLE_SCRIPT_REL,
     "docs/v0.20-preregistration.md",
 )
@@ -226,8 +226,8 @@ class T3Stats:
         expected_index = self.received
         expected_seq = arrival_index % 256
         seq = data[0] if data else None
-        # Die physische Order-Evidence gilt fuer JEDEN Record, auch fuer
-        # unerwartete. Deren zusaetzliches Unexpected-Gate bleibt separat ROT.
+        # Physical order evidence applies to EVERY record, including
+        # unexpected ones. Their additional unexpected-frame gate remains separately RED.
         order_ok = seq == expected_seq
         row = {
             "arrival_index": arrival_index,
@@ -327,9 +327,9 @@ class T3Pump:
             if (reply is None and read_timeout and got == 0 and
                     write_error is None and
                     getattr(self.dev, "_xlcan_last_error", None) is None):
-                # Peek+ACK hat bounded mit frischen IDs wiederholt. Nichts
-                # wurde ACK't; ein spaeter Reply wird vor dem naechsten Op
-                # gequarantennt. Das ist kein transport_error.
+                # Peek+ACK retried with fresh IDs within the bound. Nothing
+                # was ACKed; a late reply is quarantined before the next op.
+                # This is not a transport_error.
                 kind = "ACTIVE_TIMEOUT" if phase == ACTIVE else "IDLE_TIMEOUT"
                 stats.timeout_events += 1
                 self.dev._xlcan_desync = True
@@ -583,9 +583,9 @@ def atomic_write_text(path, text):
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        # Alle fehleranfaelligen Directory-Operationen liegen VOR dem Publish.
-        # os.replace ist der letzte fehlerfaelle Schritt: Nach seinem Erfolg
-        # kann kein spaeterer fsync/close-Fehler mehr GRUEN sichtbar machen.
+        # All failure-prone directory operations occur BEFORE publication.
+        # os.replace is the last failure-prone step: after it succeeds,
+        # no later fsync/close error can make GREEN visible.
         directory_fd = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
@@ -802,14 +802,14 @@ def run(args):
 
         overall = all(row[3] for row in summary)
         verdict = "GRUEN" if overall else "ROT"
-        # Das Gesamturteil wird erst NACH erfolgreichem, atomarem Schreiben
-        # aller Ergebnisdateien als GRUEN protokolliert.
+        # The overall verdict is logged as GREEN only AFTER all result files
+        # have been written successfully and atomically.
         summary.append(["T3_gesamt", "alle Gates GRUEN", verdict,
                         int(overall)])
         write_dynamic_artifacts()
         if overall and getattr(args, "defer_green_until_host_log_close", False):
-            # main() hat host.log noch offen. Bis zu dessen erfolgreichem
-            # flush/fsync/close bleibt die oeffentliche Summary ausdrücklich ROT.
+            # main() still has host.log open. Until its successful
+            # flush/fsync/close, the public summary explicitly remains RED.
             final_rows = [list(row) for row in summary]
             provisional_rows = [list(row) for row in summary]
             provisional_rows[-1][2] = "ROT (Hostlog-Abschluss ausstehend)"
@@ -834,8 +834,8 @@ def run(args):
         return 0 if overall else 1
     except Exception as exc:
         log("T3 ABBRUCH: %s; URTEIL ROT" % exc)
-        # Ein spaeter Artefakt-Schreibfehler darf ein zuvor berechnetes
-        # GRUEN nie stehen lassen. Die erneute Summary enthaelt dann ROT.
+        # A later artifact-writing error must never leave a previously
+        # computed GREEN in place. The rewritten summary then contains RED.
         for row in summary:
             if row[0] == "T3_gesamt":
                 row[2] = "ROT"
@@ -906,13 +906,13 @@ def main(argv=None):
 
     pending = getattr(args, "_t3_pending_green", None)
     if pending is not None and rc != 0 and failure is None:
-        # Auch ein bereits von run() behandelter Fehler darf durch das
-        # noch vorhandene Pending-Objekt nicht zu GRUEN publik werden.
+        # Even an error already handled by run() must not become publicly
+        # GREEN through the still-existing pending object.
         failure = RuntimeError("run() meldete RC=%d trotz Pending-Green" % rc)
     if pending is not None and failure is None:
         try:
-            # Erster und einziger Publikationspunkt fuer GRUEN. Danach finden
-            # keine Hostlog- oder anderen Artefakt-Schreibzugriffe mehr statt.
+            # First and only publication point for GREEN. After this, no
+            # host-log or other artifact writes occur.
             write_summary(pending["path"], pending["final_rows"])
         except Exception as exc:
             failure = exc
@@ -926,7 +926,7 @@ def main(argv=None):
             try:
                 write_summary(pending["path"], rows)
             except Exception:
-                # Die atomare Provisorium-Summary ist bereits ROT.
+                # The atomic provisional summary is already RED.
                 pass
         try:
             print("T3 URTEIL: ROT (Hostlog-/Artefaktfehler: %s)" % failure,

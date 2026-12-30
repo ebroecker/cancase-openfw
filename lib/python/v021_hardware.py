@@ -28,7 +28,7 @@ import cancase_interface as ci
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ARTIFACT_ROOT = REPO_ROOT / "artifacts/v0.21-led"
-DEFAULT_ORACLE = REPO_ROOT / "kernel/xlcan/test/xlcan_oracle.py"
+DEFAULT_ORACLE = REPO_ROOT / "kernel/xlcan/test/hardware/xlcan_oracle.py"
 ORACLE_ID = 0x7A1
 D4_SLCAN = "t1234DEADBEEF"
 PIN_RELPATHS = (
@@ -36,10 +36,10 @@ PIN_RELPATHS = (
     "lib/python/v020_peek_ack.py",
     "lib/python/fwloader.py",
     "lib/python/v021_hardware.py",
-    "lib/python/test_cancase_interface.py",
-    "lib/python/test_v021_hardware.py",
-    "lib/python/test_v020_peek_ack.py",
-    "kernel/xlcan/test/xlcan_oracle.py",
+    "tests/production/test_cancase_interface.py",
+    "tests/hardware/test_v021_hardware.py",
+    "tests/production/test_v020_peek_ack.py",
+    "kernel/xlcan/test/hardware/xlcan_oracle.py",
     "docs/v0.21-normal-led-preregistration.md",
 )
 

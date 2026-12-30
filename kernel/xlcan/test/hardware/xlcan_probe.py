@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""xlcan_probe.py — D0: Userspace-Protokollcheck gegen openfw FW v0.21.
+"""xlcan_probe.py — D0: userspace protocol check against openfw FW v0.21.
 
-PFLICHT-GATE vor dem Treiber: Laesst das Wire-Protokoll (ops 0x33/0x25/
-0x23/0x24/0x21/0x46, optional 0x48 TX-Trace) sauber antworten, OHNE
-Kernelbeteiligung. Nutzt die ueber 60 Laeufe bewaehrte Transportlogik aus
-ep0_probe.py (0x90-Marker-
-Scan, Chunk-Akkumulation, Drain). OP 0x21 nutzt ab v0.20 stattdessen den
-eigenen 9-B-Peek+ACK-Header aus lib/python/v020_peek_ack.py.
-KEIN set_configuration, KEIN op 0x66.
+MANDATORY GATE before the driver: Check that the wire protocol (ops 0x33/0x25/
+0x23/0x24/0x21/0x46, optional 0x48 TX trace) responds cleanly, WITHOUT
+kernel involvement. Uses transport logic proven over more than 60 runs in
+ep0_probe.py (0x90 marker scan, chunk accumulation, drain). From v0.20,
+OP 0x21 instead uses its own 9-byte Peek+ACK header from
+lib/python/v020_peek_ack.py.
+NO set_configuration, NO op 0x66.
 
-Nutzung:
-    sudo python3 xlcan_probe.py                       # Ident + Diag
+Usage:
+    sudo python3 xlcan_probe.py                       # Ident + diagnostics
     sudo python3 xlcan_probe.py --bitrate 500000
     sudo python3 xlcan_probe.py --clear-counters --channel 0
     sudo python3 xlcan_probe.py --bitrate 500000 --tx 't1234DEADBEEF' --rx 10
     sudo python3 xlcan_probe.py --listen-only --bitrate 500000
 
---tx nur mit haengendem Orakel-Setup schicken (Projekt-Disziplin)!
+Send --tx only with the oracle connected (project discipline)!
 """
 import sys
 import time
@@ -25,8 +25,8 @@ import atexit
 import struct
 from pathlib import Path
 
-# Produktions-Peek+ACK-Pump gemeinsam mit den Offline-/Soak-Tests nutzen.
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "lib" / "python"))
+# Share the production Peek+ACK pump with the offline and soak tests.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "lib" / "python"))
 import v020_peek_ack as v020
 
 try:
@@ -51,7 +51,7 @@ def log(msg):
 
 
 def _rawdump_flush(dev):
-    """Anzahl aufeinanderfolgender identischer Dumps nachziehen."""
+    """Report the count of consecutive identical dumps."""
     repeats = getattr(dev, "_xlcan_rawdump_repeats", 0)
     if not repeats:
         return
@@ -62,7 +62,7 @@ def _rawdump_flush(dev):
 
 
 def _rawdump(dev, op, buf):
-    """Erste 32 Bytes ausgeben, nur identische Folgen zusammenfassen."""
+    """Print the first 32 bytes, coalescing only identical sequences."""
     got = len(buf)
     hexdata = buf[:32].hex()
     key = (op, got, hexdata)
@@ -76,7 +76,7 @@ def _rawdump(dev, op, buf):
 
 
 def reply_ident(reply):
-    """Ident aus einem vollstaendigen 0x33-Reply dekodieren."""
+    """Decode the ident from a complete 0x33 reply."""
     if reply is None or len(reply) < 16:
         return None
     length = struct.unpack_from("<I", reply, 12)[0]
@@ -103,7 +103,7 @@ def attach():
             "(xlcan?) — detach.")
         dev.detach_kernel_driver(iface.bInterfaceNumber)
     usb.util.claim_interface(dev, iface)
-    # Drain: EP leeren (bewaehrte Praxis, 5x512)
+    # Drain: empty the EP (proven practice, 5x512)
     for _ in range(5):
         try:
             dev.read(EP_IN, 512, IO_TIMEOUT_MS)
@@ -127,7 +127,7 @@ def _is_overflow(error):
 
 
 def _drain_in(dev):
-    """EP_IN begrenzt mit 512-B-Reads leeren; True nur bei sauberem Timeout."""
+    """Empty EP_IN with bounded 512-byte reads; True only on a clean timeout."""
     for _ in range(DRAIN_MAX_READS):
         try:
             dev.read(EP_IN, REPLY_CAP, IO_TIMEOUT_MS)
@@ -141,13 +141,13 @@ def _drain_in(dev):
 
 
 def _retryable_op(op):
-    """Nur seiteneffektfreie Generic-Ops wiederholen. OP21 läuft separat
-    als Peek+ACK; 0x46 liest clear-on-read IR, 0x25/0x23 haben Effekte."""
+    """Retry only side-effect-free generic ops. OP21 runs separately
+    as Peek+ACK; 0x46 reads clear-on-read IR, and 0x25/0x23 have effects."""
     return op in (0x33, 0x48)
 
 
 def _reset_last_reply(dev):
-    """Diagnose-State fuer Timeout-Ursache und Partial-Messungen."""
+    """Diagnostic state for timeout causes and partial measurements."""
     dev._xlcan_last_op = None
     dev._xlcan_last_got = 0
     dev._xlcan_last_reply_op = None
@@ -159,8 +159,8 @@ def _reset_last_reply(dev):
 
 def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
                   reply_budget_s=None):
-    """Bewaehrte Transportlogik (ep0_probe.py): Kommando senden,
-    Antwort akkumulieren, 0x90-Marker + op-Echo pruefen."""
+    """Proven transport logic (ep0_probe.py): send the command,
+    accumulate the reply, and check the 0x90 marker + op echo."""
     _reset_last_reply(dev)
     dev._xlcan_last_op = op
     if read_timeout_ms is None:
@@ -183,9 +183,9 @@ def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
             log("WARN: Antwortpuffer voll (%d B)" % len(buf))
             return None
         try:
-            # Niemals exakt 64 B lesen: bei vollem Paket droht EOVERFLOW.
-            # Der volle Restbudget-Read darf mehrere Pakete zusammenfassen
-            # und endet sauber am Short-Packet (Treiber-v0.1l-Analogie).
+            # Never read exactly 64 bytes: a full packet risks EOVERFLOW.
+            # A read using the full remaining budget can coalesce multiple packets
+            # and end cleanly at the short packet (driver v0.1l analogy).
             chunk = bytes(dev.read(EP_IN, REPLY_CAP - len(buf),
                                    read_timeout_ms))
         except usb.core.USBError as e:
@@ -224,7 +224,7 @@ def _send_op_once(dev, op, payload, *, read_timeout_ms=None,
 
 
 def _v020_pump(dev):
-    """Pro Device genau eine Request-/ACK-Sequenz fuer OP 0x21."""
+    """Exactly one request/ACK sequence per device for OP 0x21."""
     pump = getattr(dev, "_xlcan_v020_pump", None)
     if pump is not None:
         return pump
@@ -324,16 +324,16 @@ def _send_op21(dev, read_timeout_ms):
 
 
 def _v020_finish_rx(dev, deliver=None):
-    """Vor finalem 0x46/Ident: consumern und bis bestätigtem n=0 drainen."""
-    # Auch ein Lauf ohne vorherigen RX-Poll muss einen etwaigen FW-Stage
-    # aus einer frueheren Session durch einen echten n=0-Reply ausschliessen.
+    """Before the final 0x46/Ident: consume records and drain until n=0 is confirmed."""
+    # Even a run without a prior RX poll must use a genuine n=0 reply
+    # to rule out any FW stage left over from an earlier session.
     pump = _v020_pump(dev)
     if deliver is None:
         deliver = _log_delivered_records
     if getattr(dev, "_xlcan_desync", False):
         if not _drain_in(dev):
             return False
-        pump.abort()  # Quarantaene abgeschlossen, aber niemals ACK nachholen
+        pump.abort()  # Quarantine complete, but never send a late ACK
         dev._xlcan_desync = False
     try:
         pump.drain_until_empty(timeout_ms=v020.DEFAULT_TIMEOUT_MS,
@@ -347,7 +347,7 @@ def _v020_finish_rx(dev, deliver=None):
 
 def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
             reply_budget_s=None):
-    """Generic Ops mit einem Retry; OP21 separat als idempotenter Peek+ACK."""
+    """Generic ops with one retry; OP21 uses separate idempotent Peek+ACK."""
     _reset_last_reply(dev)
     if getattr(dev, "_xlcan_desync", False):
         log("WARN: Transport desynchronisiert — Drain vor neuem Kommando")
@@ -355,7 +355,7 @@ def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
             return None
         pump = getattr(dev, "_xlcan_v020_pump", None)
         if pump is not None:
-            pump.abort()  # nur Host-Korrelation nach Quarantaene loeschen
+            pump.abort()  # clear only host correlation after quarantine
         dev._xlcan_desync = False
 
     if op == 0x21:
@@ -392,16 +392,16 @@ def send_op(dev, op, payload=b"", *, read_timeout_ms=None,
 
 
 def _is_idle_rx(dev, r):
-    """v0.20: Leerer Ring ist ein gueltiger n=0-Reply, niemals got=0.
+    """v0.20: An empty ring is a valid n=0 reply, never got=0.
 
-    Die Funktion bleibt fuer Aufrufer-Kompatibilitaet, klassifiziert aber
-    keinen Timeout mehr als Idle. Idle wird am Reply mit n==0 erkannt.
+    The function remains for caller compatibility, but no longer
+    classifies a timeout as idle. Idle is detected from a reply with n==0.
     """
     return False
 
 
 def tx_payload_from_slcan(line):
-    """t/T/r/R-Notation in den festen 16-B-op-0x23-Payload umwandeln."""
+    """Convert t/T/r/R notation to the fixed 16-byte op-0x23 payload."""
     text = line.strip()
     if not text or text[0] not in "tTrR":
         raise ValueError("erwartet t/T/r/R mit hexadezimaler CAN-ID")
@@ -437,7 +437,7 @@ def tx_payload_from_slcan(line):
 
 
 def read_tx_trace(dev, ch=0):
-    """Optionalen op-0x48-Snapshot lesen; alte FW darf ihn verweigern."""
+    """Read the optional op-0x48 snapshot; old firmware may refuse it."""
     r = send_op(dev, 0x48, bytes([ch]))
     if r is None or len(r) < 16 + 16:
         return None
@@ -480,7 +480,7 @@ def _is_flood_write(dev, error):
 
 
 def _reply_layout_ok(dev, op, r, payload_len):
-    """Header und exakte Gesamtlaenge fuer die neuen Diagnoseops pruefen."""
+    """Check the header and exact total length for the new diagnostic ops."""
     if r is None:
         return False
     valid = len(r) == 16 + payload_len
@@ -494,7 +494,7 @@ def _reply_layout_ok(dev, op, r, payload_len):
 
 
 def log_tctx(dev, ms=None):
-    """0x47-Transportfenster ausgeben; Fehler nur diagnostisch melden."""
+    """Print the 0x47 transport window; report errors for diagnostics only."""
     prefix = "" if ms is None else "FW ms=%d: " % ms
     try:
         r = send_op(dev, 0x47)
@@ -527,7 +527,7 @@ def log_tctx(dev, ms=None):
 
 
 def measure_p50(dev, n=200, ms=None):
-    """0x50 vermessen (u16-N); got zaehlt nur zuordenbare 0x50-Bytes."""
+    """Measure op 0x50 (u16 N); got counts only bytes attributable to 0x50."""
     prefix = "" if ms is None else "FW ms=%d: " % ms
     expected = 16 + n
     rc = 0
@@ -562,10 +562,10 @@ def measure_p50(dev, n=200, ms=None):
 
 def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
             flood_watch=False):
-    """RX-Monitor mit Idle-Erkennung; optional dichte ms-Flut-Timeline."""
-    delivered = 0                 # Frames, die wir aus 0x21 geholt haben
+    """RX monitor with idle detection; optional dense ms flood timeline."""
+    delivered = 0                 # Frames we retrieved from 0x21
     delivered_at_diag = 0
-    fw_rx = None                  # 0x46-rx_count-Baseline
+    fw_rx = None                  # 0x46 rx_count baseline
     lost_total = 0
     polls = empty = timeouts = 0
     idle_polls = 0
@@ -612,7 +612,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
         while time.monotonic() < end:
             now = time.monotonic()
 
-            # Diagnosezyklus: normal 1 s, flood-watch alle 20 ms.
+            # Diagnostic cycle: normally 1 s, every 20 ms in flood-watch mode.
             if now >= next_diag:
                 next_diag = now + (0.020 if flood_watch else 1.0)
                 r = send_op(dev, 0x46, b"\0")
@@ -656,7 +656,7 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
                         next_tctx = tctx_now + 0.500
                         log_tctx(dev, ms_now())
 
-            # Periodischer TX (nur mit Orakel!)
+            # Periodic TX (oracle only!)
             if tx_payload and now >= next_tx:
                 next_tx = now + tx_every
                 r = send_op(dev, 0x23, tx_payload)
@@ -668,8 +668,8 @@ def monitor(dev, seconds, poll_ms, tx_payload=None, tx_every=0.0,
                         % r[16])
                     log_tx_trace(dev)
 
-            # RX-Poll: n=0 ist eine gueltige Leer-Antwort; got=0 nach
-            # bounded Retry ist ein Transport-Timeout und kein Idle.
+            # RX poll: n=0 is a valid empty reply; got=0 after a
+            # bounded retry is a transport timeout, not idle.
             rx_now = time.monotonic()
             if not flood_watch or rx_now >= next_rx:
                 if flood_watch:
@@ -751,7 +751,7 @@ def main():
     dev = attach()
     urteil = []
 
-    # 0x33 Ident
+    # 0x33 ident
     r = send_op(dev, 0x33)
     if r is None:
         log("URTEIL: ROT — op 0x33 ohne Antwort (Transport tot?)")
@@ -765,7 +765,7 @@ def main():
             (ident, EXPECTED_IDENT))
         sys.exit(3)
 
-    # 0x25 Konfig (optional)
+    # 0x25 configuration (optional)
     if args.bitrate:
         flags = 1 if args.listen_only else 0
         r = send_op(dev, 0x25, struct.pack("<IIB", args.bitrate, flags, 0))
@@ -783,7 +783,7 @@ def main():
         if not alive:
             sys.exit(3)
 
-    # 0x24 Error-Counter-Reset (optional), danach 0x46-Kontrolle
+    # 0x24 error counter reset (optional), then 0x46 check
     if args.clear_counters:
         ch = args.channel
         r = send_op(dev, 0x24, bytes([ch]))
@@ -801,7 +801,7 @@ def main():
         if not ok:
             sys.exit(3)
 
-    # 0x23 TX (optional — Orakel-Disziplin!)
+    # 0x23 TX (optional — oracle discipline!)
     if tx_payload is not None:
         r = send_op(dev, 0x23, tx_payload)
         if r is None or len(r) < 17:
@@ -816,7 +816,7 @@ def main():
             if st == 0:
                 log_tx_trace(dev)
 
-    # 0x21 RX-Poll (optional)
+    # 0x21 RX poll (optional)
     if args.rx:
         for i in range(args.rx):
             r = send_op(dev, 0x21)
@@ -840,7 +840,7 @@ def main():
             ack_rx(dev, r)
         urteil.append("0x21 GRUEN" if r is not None else "0x21 ROT")
 
-    # Monitor-Modus: Dauerbetrieb (die Treiber-Schleife in Python)
+    # Monitor mode: continuous operation (the driver loop in Python)
     if args.monitor:
         if args.tx_every and not args.tx:
             log("FEHLER: --tx-every braucht --tx (Orakel-Disziplin)")
@@ -858,11 +858,11 @@ def main():
             log("HINWEIS: %d Frames im FW-Ring verloren — beim Treiber "
                 "waere das rx_dropped (fast_poll_ms senken hilft)" % lost)
 
-    # Vor finalem 0x46 muss der letzte Peek mit n=0 bestaetigt sein.
+    # Before the final 0x46, the last peek must be confirmed with n=0.
     rx_clean = _v020_finish_rx(dev)
     if not rx_clean:
         urteil.append("0x21 Abschluss-Drain ROT")
-    # 0x46 Diagnose (nicht nach Flut-Tod oder offenem/unsauberem Stage)
+    # 0x46 diagnostics (not after flood death or with an open/unclean stage)
     r = (None if (not rx_clean or
                   getattr(dev, "_xlcan_flood_dead_ms", None) is not None)
          else send_op(dev, 0x46, b"\0"))

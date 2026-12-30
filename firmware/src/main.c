@@ -5,13 +5,16 @@
 #include "cancase/board_hal.h"
 #include "cancase/candriver.h"
 #include "cancase/led.h"
+#ifndef CANCASE_NO_SELFTEST
+#include "cancase/selftest.h"
+#endif
 #include "cancase/op_dispatch.h"
 
-/* Identity string: fwloader.py greift dieses Literal im Image ab, um
- * "unsere" FW zu erkennen (alive_reload / native reload). Spaeter soll
- * der runtime-0x33-Dialog damit antworten (OEM antwortet b'\x90...READ_MEM_REQ...'). */
-/* Build-selbstbeschreibender Ident (2026-12-18): Version + Selftest-Zustand
- * sind am 0x33-Reply direkt unterscheidbar. */
+/* Identity string: fwloader.py extracts this literal from the image to
+ * recognize "our" FW (alive_reload / native reload). Later the runtime-0x33
+ * dialog should answer with it (OEM answers b'\x90...READ_MEM_REQ...'). */
+/* Self-describing build identity (2026-12-18): version + selftest state
+ * are directly distinguishable in the 0x33 reply. */
 #ifdef CANCASE_NO_SELFTEST
 const char fw_ident[] __attribute__((used)) =
     "openfw cancase-openfw v0.21";
@@ -29,12 +32,12 @@ typedef struct {
     uint16_t    elapsed;
 } task_t;
 
-#define CANCASE_RX_MAX_PER_PASS 8u  /* Frames je Kanal und Superloop-Pass */
+#define CANCASE_RX_MAX_PER_PASS 8u  /* frames per channel and superloop pass */
 
 static can_frame_t g_rx[2];
 static void task_can_rx(void) {
-    /* can_poll_frame() ist fuer OFF-Kanaele bereits ohne SJA-Zugriff
-     * gesperrt. CH1 wird somit erst nach Host-0x25(ch=1) aktiv. */
+    /* can_poll_frame() is already blocked for OFF channels without SJA access.
+     * CH1 therefore becomes active only after host 0x25 (ch=1). */
     for (unsigned ch = 0; ch < 2; ch++) {
         for (unsigned i = 0;
              i < CANCASE_RX_MAX_PER_PASS &&
@@ -47,16 +50,16 @@ static void task_can_health(void) {
     for (unsigned ch = 0; ch < 2; ch++) {
         can_status_t st;
 
-        /* Erst RAM pruefen: fuer nie initialisierte Kanaele darf weder
-         * Health noch Bus-Off-Policy einen Hardware-Zugriff ausloesen. */
+        /* Check RAM first: for never-initialized channels, neither
+         * health nor bus-off policy may trigger a hardware access. */
         can_get_status_ram((can_channel_t)ch, &st);
         if (st.state == CAN_ST_OFF)
             continue;
         can_get_status((can_channel_t)ch, &st);
         if (st.state == CAN_ST_OPERATIONAL && (st.sr & 0x80) &&
             can_busoff_get_policy((can_channel_t)ch) == CAN_BUSOFF_AUTO) {
-            /* AUTO (11.3): auch das Recovery-Ergebnis muss in 0x46[2]
-             * sichtbar bleiben, insbesondere das eigene Post-Check -2. */
+            /* AUTO (11.3): the recovery result must also remain visible in 0x46[2],
+             * particularly the -2 from the post-check itself. */
             int rc = can_busoff_recovery((can_channel_t)ch);
             usb_backend_diag_set_can_init_ch((can_channel_t)ch, rc);
         }
@@ -78,22 +81,6 @@ static void task_usb_can(void) {
 #endif
 static void task_heartbeat(void) { hal_heartbeat_tick(); }
 
-/* SELFTEST TX (first hardware runs, 9.53): cyclic std frame 0x100 DLC 8,
- * data 55 aa 55 aa 55 aa 55 aa, one frame per ~250 ms (333 lticks at
- * 1330/s). Observable by the stick/oracle on the bus WITHOUT any USB
- * transport, exercising the full proven TX path (SJA + engine + e6).
- * Disable via -DCANCASE_NO_SELFTEST once slcan end-to-end works. */
-#ifndef CANCASE_NO_SELFTEST
-static void task_selftest_tx(void) {
-    static uint16_t presc;
-    can_frame_t f = { .id = 0x100, .dlc = 8, .extended = false, .rtr = false };
-    static const uint8_t pat[8] = { 0x55,0xAA,0x55,0xAA,0x55,0xAA,0x55,0xAA };
-    for (int i = 0; i < 8; i++) f.data[i] = pat[i];
-    if (++presc < 333) return;
-    presc = 0;
-    can_send_frame(CAN_CH0, &f);
-}
-#endif
 static void task_ltick(void)  { hal_ltick_step(); }
 
 static task_t tasks[] = {
@@ -111,11 +98,11 @@ static task_t tasks[] = {
 #endif
 };
 
-/* v1.07 MIN-LOOP DISCRIMINATOR: bring-up-image-identischer Idle:
- * kein hal_init, keine CAN-Init, keine Tasks — nur BC_RECV mit
- * spin(2000)-Pause (~3 kHz) wie der Bring-up-Loop. GRUEN => der Trigger
- * sitzt in hal_init/can_init/Einzel-Tasks; dann Stufe 2: + hal_init,
- * Stufe 3: + Tasks einzeln. */
+/* v1.07 MIN-LOOP DISCRIMINATOR: idle identical to the bring-up image:
+ * no hal_init, no CAN init, no tasks — only BC_RECV with
+ * spin(2000) pause (~3 kHz) like the bring-up loop. GREEN => the trigger
+ * is in hal_init/can_init/individual tasks; then stage 2: + hal_init,
+ * stage 3: + tasks individually. */
 #ifndef CANCASE_IDLE_MIN
 #define CANCASE_IDLE_MIN 0
 #endif
@@ -125,11 +112,11 @@ int main(void)
 {
     hal_bootinfo_t boot;
 #if CANCASE_IDLE_MIN
-    /* bring-up-identischer Idle: kein hal_init, keine CAN-Init, und —
-     * v1.07-Fund — KEIN EINZIGER Write an 0xFFFF8000+ (das ist der
-     * AT91X40 SYSTEM TIMER, kein Watchdog! Die Bring-up-FW hat ihn
-     * explizit NIE beschrieben: "werden von uns NIE beschrieben").
-     * Unser hal_wdt_disarm/arm_kick schrieb ST_CR/ST_PIMR kaputt. */
+    /* Idle identical to bring-up: no hal_init, no CAN init, and —
+     * v1.07 finding — NOT A SINGLE write to 0xFFFF8000+ (this is the
+     * AT91X40 SYSTEM TIMER, not a watchdog! The bring-up FW
+     * explicitly NEVER wrote to it: "never written by us").
+     * Our hal_wdt_disarm/arm_kick corrupted ST_CR/ST_PIMR. */
     usb_backend_slcan.init();
     for (;;) {
         usb_backend_slcan.poll();
@@ -143,7 +130,7 @@ int main(void)
     hal_status_t hal_rc = hal_init(&boot);   /* reads WD state BEFORE anything */
     usb_backend_diag_set_init((int)hal_rc, boot.restore_err);
 
-    /* v1.06 open item: log boot.watchdog_was_armed (bootcode leaves the WD
+    /* v1.06 open item: log boot.watchdog_was_armed (boot code leaves the WD
      * DISARMED, proven 9.50). We arm ONCE, AFTER init, see below. */
     (void)boot;
 
@@ -162,11 +149,11 @@ int main(void)
     /* ARM THE WD AFTER INIT (9.54, learned on hardware): the WD timeout
      * (CMR=0x3700) is shorter than the channel bring-up (>60 ms of proven
      * busy waits in the doorbell dances), so arming first = guaranteed WD
-     * reset during init (measured: bootcode answered after the first boot).
+     * reset during init (measured: boot code answered after the first boot).
      * Arming here guards exactly the superloop; hangs during init stay
-     * silent (no WD), hangs in the loop reset to the bootcode. */
+     * silent (no WD), hangs in the loop reset to the boot code. */
     /* v1.07 WD-DISCRIMINATOR: hal_wdt_kick writes the 16-B key 0xC071,
-     * the bring-up/Original used the 32-B 0xA5000001 restart write. If the
+     * the original bring-up firmware used the 32-B 0xA5000001 restart write. If the
      * 16-B key is invalid, the WD resets us after CMR=0x3700 regardless of
      * loop health — matching every unexplained 5-17 s wedge. DISARM the WD
      * here (CANCASE_WDT_DISARM=1) to test: if all wedges vanish, the kick
