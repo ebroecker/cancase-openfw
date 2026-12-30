@@ -69,8 +69,8 @@ $(BUILD)/firmware.elf: $(OBJS) $(LDSCRIPT)
 $(BUILD)/firmware.bin: $(BUILD)/firmware.elf
 	$(OBJCOPY) -O binary $< $@
 
-# host unit tests: candriver (also via pio native) + slcan (make only,
-# two separate binaries because each test file carries its own main)
+# host unit tests: candriver (also via pio native) + binary protocol
+# (two separate binaries because each test file carries its own main)
 test:
 	@mkdir -p $(BUILD)
 	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -DHOST_TESTS \
@@ -80,9 +80,9 @@ test:
 	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -Itest -DHOST_TESTS \
 	    src/candriver_core.c src/candriver_tx.c src/candriver_status.c src/led.c src/usb_transport.c src/op_dispatch.c \
     src/diag_legacy.c test/hal_stubs.c test/usb_transport_host.c \
-	    test/test_slcan.c \
-	    -o $(BUILD)/test_slcan
-	$(BUILD)/test_slcan
+	    test/test_binary_protocol.c \
+	    -o $(BUILD)/test_binary_protocol
+	$(BUILD)/test_binary_protocol
 	gcc -std=c11 -Wall -Wextra -Iinclude -Isrc -Itest -DHOST_TESTS \
 	    src/usb_transport.c test/usb_transport_host.c \
 	    test/test_usb_transport.c \

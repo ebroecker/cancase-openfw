@@ -169,11 +169,11 @@ hal_status_t hal_aic_sja_clear(unsigned c) {
     return HAL_OK;
 }
 
-/* usb_backend_slcan.c references the identity string from main.c; the
- * host tests never link main.c, so provide it here. */
+/* op_dispatch.c references the identity string from main.c; the host tests
+ * never link main.c, so provide it here. */
 #include <stddef.h>
 const char fw_ident[] __attribute__((used)) = "vibe-openfw host-test";
 
-/* test_slcan links usb_backend_slcan.c, whose op-0x44 handler
+/* test_binary_protocol links op_dispatch.c, whose op-0x44 handler
  * references hal_init_step (host tests never invoke the op). */
 hal_status_t hal_init_step(unsigned step) { (void)step; return HAL_OK; }

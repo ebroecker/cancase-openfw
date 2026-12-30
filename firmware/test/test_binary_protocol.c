@@ -17,7 +17,7 @@ static int failures;
 #ifdef HOST_TESTS
 static void t_bin_tx(void)
 {
-    uint8_t p[SLCAN_BIN_TX_PAYLOAD_LEN] = {0};
+    uint8_t p[OP23_BIN_TX_PAYLOAD_LEN] = {0};
     static const uint8_t expected[8] = {
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77
     };
@@ -29,7 +29,7 @@ static void t_bin_tx(void)
     memcpy(&p[8], expected, sizeof expected);
     memset(&f, 0, sizeof f);
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
-          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+          (int)OP23_BIN_TX_PAYLOAD_LEN);
     CHECK(!f.extended && !f.rtr && f.dlc == 8 && f.id == 0x123);
     CHECK(memcmp(f.data, expected, sizeof expected) == 0);
 
@@ -39,7 +39,7 @@ static void t_bin_tx(void)
     memcpy(&p[8], expected, sizeof expected);
     memset(&f, 0, sizeof f);
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
-          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+          (int)OP23_BIN_TX_PAYLOAD_LEN);
     CHECK(!f.extended && !f.rtr && f.dlc == 0 && f.id == 0x7FF);
     CHECK(memcmp(f.data, expected, sizeof expected) == 0);
 
@@ -49,11 +49,11 @@ static void t_bin_tx(void)
     p[4] = 0xDE; p[5] = 0xBC; p[6] = 0x1A;  /* 0x1ABCDE LE */
     memset(&f, 0, sizeof f);
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
-          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+          (int)OP23_BIN_TX_PAYLOAD_LEN);
     CHECK(f.extended && f.rtr && f.dlc == 0 && f.id == 0x1ABCDE);
 
     /* Invalid lengths and DLC are rejected with -3. */
-    CHECK(slcan_parse_bin_tx(p, SLCAN_BIN_TX_PAYLOAD_LEN - 1u, &f) == -3);
+    CHECK(slcan_parse_bin_tx(p, OP23_BIN_TX_PAYLOAD_LEN - 1u, &f) == -3);
     p[2] = 9;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 
@@ -61,7 +61,7 @@ static void t_bin_tx(void)
     memset(p, 0, sizeof p);
     p[3] = 1;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) ==
-          (int)SLCAN_BIN_TX_PAYLOAD_LEN);
+          (int)OP23_BIN_TX_PAYLOAD_LEN);
     p[3] = 2;
     CHECK(slcan_parse_bin_tx(p, sizeof p, &f) == -3);
 

@@ -32,7 +32,7 @@ int slcan_diag_channel(const uint8_t *payload, uint32_t pl2);
 /* op 0x23: fixed 16 B, byte 3 = channel 0/1, id u32 LE from byte 4,
  * data[8] from byte 8. Returns 16 bytes consumed or -3 for invalid
  * payload. */
-#define SLCAN_BIN_TX_PAYLOAD_LEN 16u
+#define OP23_BIN_TX_PAYLOAD_LEN 16u
 int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f);
 
 #endif /* CANCASE_OP_DISPATCH_INTERNAL_H */

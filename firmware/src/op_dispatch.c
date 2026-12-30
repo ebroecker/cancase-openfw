@@ -183,7 +183,7 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
 {
     uint32_t id;
 
-    if (!payload || !f || pl2 < SLCAN_BIN_TX_PAYLOAD_LEN)
+    if (!payload || !f || pl2 < OP23_BIN_TX_PAYLOAD_LEN)
         return -3;
     if (payload[0] > 1u || payload[1] > 1u ||
         payload[3] > (uint8_t)CAN_CH1 || payload[2] > 8u)
@@ -202,7 +202,7 @@ int slcan_parse_bin_tx(const uint8_t *payload, uint32_t pl2, can_frame_t *f)
     for (int i = 0; i < 8; i++)
         f->data[i] = payload[8 + i];
     f->ltick = hal_ltick();
-    return (int)SLCAN_BIN_TX_PAYLOAD_LEN;
+    return (int)OP23_BIN_TX_PAYLOAD_LEN;
 }
 
 /* ---- backend vtable ------------------------------------------------------ */
