@@ -97,7 +97,6 @@ used `fakeroot` only to satisfy its UID check and `--no-depmod`; no module
 was installed into `/lib/modules`, no productive DKMS entry was changed,
 and no module was loaded. Compilation passed; the automatic signing step
 reported permission denied for the productive MOK path and was not bypassed.
-See `phase-d-verification.md`.
 
 ## Option B — without DKMS
 

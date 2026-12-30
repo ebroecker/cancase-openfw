@@ -46,7 +46,6 @@ PIN_RELPATHS = (
     "kernel/xlcan/test/hardware/xlcan_probe.py",
     "tests/diagnostic/test_xlcan_v020_probe.py",
     ORACLE_SCRIPT_REL,
-    "docs/v0.20-preregistration.md",
 )
 ORACLE_INTERVAL = 0.005
 TAIL_SECONDS = 2.0

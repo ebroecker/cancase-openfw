@@ -123,4 +123,4 @@ new pin and reacceptance.
 The header-only cleanup passed all three firmware host suites and two
 isolated release builds. Both images matched the repository binary with
 `cmp`; MD5, SHA-256, ELF sizes, identity and diagnostic-symbol exclusions
-are recorded in `firmware-build.md` and `phase-d-verification.md`.
+are recorded in `firmware-build.md`.

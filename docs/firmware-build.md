@@ -132,10 +132,3 @@ standalone `fwloader.py` and kernel firmware-loading paths in
 `usage-xlcan.md`. Those documented paths load RAM. A separate flash path has
 been proven historically, but it is outside this build/release procedure;
 no flash command is provided here.
-
-## Phase-D reproduction record
-
-Two final isolated builds in `/tmp/cancase-phase-d-final-repro.ZWZCjj/build1`
-and `build2` produced the expected MD5/SHA-256 and matched the tracked BIN with
-`cmp`. Symbol, undefined-symbol and identity checks passed. Full command and
-platform dry-run limits are recorded in `phase-d-verification.md`.

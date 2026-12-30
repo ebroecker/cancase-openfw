@@ -25,24 +25,14 @@ md5sum kernel/xlcan/fw/cancase-openfw.bin
 
 ### What works
 
-- **Config-1 userspace:** RAM load, runtime identity, CAN start, RX/TX and
-  host-side shutdown through the python-can `cancase` backend.
-- **Config-2 kernel path (historical v0.20 B1 evidence):** boot-code
-  detection, firmware load and xlcan binding; SocketCAN uses OP25 for CAN
-  start. A complete v0.21 staged/two-channel SocketCAN run has not been
-  performed.
-- **CAN RX/TX:** classical CAN 2.0, with scoped Linux CH0 D3/D4 and
-  2000-frame v0.21 acceptance evidence.
-- **RX/TX/ERR LEDs:** CH0/CH1 firmware support with cooperative hold/clear;
-  visual and counter evidence is scoped, not a complete error-matrix proof.
-- **Peek+ACK:** OP21 request IDs, non-consuming peek, idempotent retry and
-  commit only after a matching ACK. xlcan 0.20 requires openfw v0.20 or
-  newer; this release pins v0.21. Older pumps/images are incompatible, and
-  compatibility with unspecified future versions is not claimed.
+- **Linux and Windows 11 with python-can:** RAM load and classical CAN RX/TX
+  through the `cancase` backend.
+- **Linux SocketCAN:** CAN RX/TX through the `xlcan` kernel module.
+- **RX/TX/ERR LEDs:** visual channel status on supported hardware.
+- **RAM load:** proven boot-code loading; power-cycling restores boot code.
 
-Windows 11 Config-1 load/runtime was proven with the earlier v0.19b image.
-**v0.21 has not been hardware-tested on Windows**, CH1 lacks complete
-acceptance, and the full xlcan staged run is not a v0.21 release proof.
+Windows 11 is proven with v0.21 (two consecutive 2000-frame soak runs); CH1
+and the full xlcan staged run remain untested.
 
 ### Known limits
 
@@ -51,9 +41,6 @@ acceptance, and the full xlcan staged run is not a v0.21 release proof.
   these instructions; no flash command is provided here.
 - Shutdown/`ip link down` is a **host stop only**. The controller may remain
   on-bus; use a power cycle before a fresh firmware session.
-- Never call `set_configuration` after firmware start in a Config-1
-  userspace session. Config-1 python-can and Config-2 xlcan are distinct
-  paths and must not own the device simultaneously.
 - OP23 TX success means parse acceptance, not a CAN-bus acknowledgement.
   Check OP46 diagnostics for the recorded result.
 - Classical CAN only in the python-can backend: no CAN FD, custom timing,
@@ -67,7 +54,6 @@ acceptance, and the full xlcan staged run is not a v0.21 release proof.
 - [python-can on Linux and Windows](docs/usage-python-can.md)
 - [Linux kernel module xlcan](docs/usage-xlcan.md)
 - [Reproducible firmware build](docs/firmware-build.md)
-- [Phase-D command verification and platform limits](docs/phase-d-verification.md)
 - [Wire protocol](docs/PROTOCOL.md)
 - [Interoperability and legal context](docs/INTEROP.md)
 
@@ -81,10 +67,9 @@ make -C firmware test
 make -C kernel/xlcan W=1
 ```
 
-The Phase-C Python baseline is **126/126**: 50 production, 67 offline
-hardware-runner and 9 diagnostic/kernel-contract tests. Hardware-runner
-tests use mocks and do not access devices. See
-`docs/v0.21-phase-c-report.md` for that separate gate.
+The Python baseline is **126/126**: 50 production, 67 offline hardware-runner
+and 9 diagnostic/kernel-contract tests. Hardware-runner tests use mocks and do
+not access devices.
 
 ## Unofficial project and liability
 

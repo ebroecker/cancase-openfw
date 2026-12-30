@@ -116,10 +116,9 @@ generic framing.
   a parseable firmware version >= 0.20 after the identity-prefix check.
 
 ### op 0x20 — REMOVED in FW v0.8
-- The ASCII slcan TX handler and its parser/formatter were removed in
+- The legacy ASCII TX handler and its parser/formatter were removed in
   firmware v0.8. New hosts must use op 0x23 binary TX.
-- The historical op-0x20 wire format is retained in section 6 for readers
-  of older captures and documentation.
+- The historical op-0x20 wire format is available in git history.
 
 ### op 0x23 — binary TX
 - Command payload: exactly 16 B; with the existing 8-byte command header
@@ -358,21 +357,4 @@ Password-free, RAM-only (flash ops 0x15/0x13 unused). Flash risk: none.
 
 ## 6. History (before FW v0.8)
 
-- **op 0x20 ASCII slcan TX (removed in v0.8):** payload was an ASCII line
-  of 1..32 bytes without a line ending: `t` + 3 hex ID digits + 1 hex DLC
-  + 2*DLC hex data digits for standard frames; `T` used 8 ID digits for
-  extended frames; `r`/`R` were the RTR variants without data. Reply
-  payload was 1 status byte (`0` = parsed, `2` = reject), sent before the
-  deferred CAN transmission. Op 0x23 is its binary successor.
-- **TX fallback:** op 0x23 was introduced in FW v0.6 and gained the channel
-  byte in v0.7. xlcan v0.5..v0.8 selected it by firmware version and used
-  op 0x20 for older firmware. xlcan v0.9 has no ASCII fallback.
-- **op 0x22 (configuration through v0.13, reserved since v0.14):** the
-  original payload was 8 B; a missing ninth byte defaulted to CH0. The
-  channel byte was added in v0.7. Bus-off policy bit 1 was added in v0.3;
-  loopback/triple-sampling bits 2/3 in v0.5. FW v0.14 moved this command
-  to op 0x25 and reserved op 0x22 for non-host use.
-- **op 0x46:** payloads were 26 B in v0.2, 28 B in v0.3 (TXERR/RXERR), and
-  42 B from v0.4 (ECC/ALC and error counters). A channel request byte was
-  added in v0.7; older hosts used plen = 0 for CH0. xlcan v0.8 and earlier
-  used feature and reply-length gates for these variants.
+The detailed pre-v0.8 wire-format history is retained in git history.

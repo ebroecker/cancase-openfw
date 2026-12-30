@@ -40,7 +40,6 @@ PIN_RELPATHS = (
     "tests/hardware/test_v021_hardware.py",
     "tests/production/test_v020_peek_ack.py",
     "kernel/xlcan/test/hardware/xlcan_oracle.py",
-    "docs/v0.21-normal-led-preregistration.md",
 )
 
 

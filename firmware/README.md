@@ -59,8 +59,8 @@ timestamped hold; persistent error sources inhibit ERR clear and idle tasks
 perform no LED MMIO. Wire formats, OP handlers, SJA/USB pacing and frame
 `ltick` are unchanged. Host tests, ASan/UBSan and repeated identical release
 builds pass. The original scoped CH0/Linux python-can hardware acceptance is
-complete; see `../docs/v0.21-final-report.md`. CH1, the full kernel staged
-validation, Windows, deployment and commit/release steps remain separate.
+complete. CH1 and the full xlcan staged run remain untested; superseded
+acceptance reports are available in git history.
 
 Firmware v0.20 changes OP 0x21 to Peek+ACK with monotonic request IDs. A
 single staging slot re-emits identical records until the matching ACK; the

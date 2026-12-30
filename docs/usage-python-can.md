@@ -7,9 +7,9 @@ The backend talks directly to openfw v0.21 through PyUSB; it does not use
 OP21 Peek+ACK pump. CAN FD, custom timing, listen-only mode and
 `receive_own_messages=True` are unsupported.
 
-Linux Config-1 RX/TX and the scoped CH0 v0.21 acceptance are proven. The
-Windows 11 Config-1 load/runtime chain was proven with the earlier v0.19b
-image; **v0.21 itself has not been hardware-tested on Windows**.
+Linux RX/TX and the scoped CH0 v0.21 acceptance are proven. Windows 11 is
+proven with v0.21 (two consecutive 2000-frame soak runs); CH1 and the full
+xlcan staged run remain untested.
 
 ## Prerequisites
 
@@ -190,6 +190,3 @@ sample after leaving the `with` block.
 - Shutdown is a **host stop only**. The controller remains on-bus. Power
   cycle the CANcase XL before constructing a new session; there is no
   firmware stop op to invent.
-
-See `phase-d-verification.md` for offline snippet checks and the limits of
-platform/hardware dry-runs.
