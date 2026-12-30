@@ -1,146 +1,108 @@
 # cancase-openfw
 
-An open-source software stack for the **CANcase XL** (Vector Informatik,
-USB VID 0x1248/PID 0x1001): a host library, a free standard firmware,
-and a Linux kernel module. The CANcase XL is a well-established CAN
-measurement device; there is no vendor Linux support for it. This
-project closes that gap with independently developed, freely licensed
-software.
+Open firmware and host software for the **CANcase XL**, USB **VID `0x1248` /
+PID `0x1001`**. The repository contains an independent firmware
+implementation, a python-can backend, a firmware loader and the Linux
+SocketCAN module `xlcan`.
 
+## Status
+
+The current pinned firmware is **openfw v0.21**:
+
+```text
+Image:  kernel/xlcan/fw/cancase-openfw.bin
+Size:   37368 bytes
+MD5:    a85793d985639ef1bd4e0265b54ea366
+SHA256: dfb3af1e216d3deb3012e680d3bcdb2c9ca1ed63cb26715c8b6b5b325a58ca63
 ```
-cancase-openfw/
-├── lib/       host library (Python): fwloader + examples
-├── firmware/  openfw — free standard firmware (RAM-resident)
-├── kernel/    xlcan — SocketCAN kernel module (netdevs can0/can1)
-└── docs/      protocol and architecture documentation
-```
 
-## Components
-
-### 1. lib/ — your own software on the CANcase XL
-
-`lib/python/fwloader.py` is the host library: it talks to the device's
-boot code and loads arbitrary firmware images into RAM (password-free,
-RAM-only, no flash writes — replug always restores the factory state).
-Examples:
+Verify the tracked image:
 
 ```bash
-sudo pip3 install pyusb          # only dependency
-cd lib/examples
-sudo python3 identify.py                       # who is running in the device?
-sudo python3 load_and_start.py                 # load + start openfw
-sudo python3 ../python/fwloader.py my_image.bin   # any image
+sha256sum -c kernel/xlcan/fw/cancase-openfw.bin.sha256
+md5sum kernel/xlcan/fw/cancase-openfw.bin
 ```
 
-### 2. python-can backend `cancase`
+### What works
 
-`lib/python/cancase_interface.py` provides a direct python-can `BusABC`
-backend using the openfw v0.21 config-1 loader and Peek+ACK transport. It
-requires **python-can** and **PyUSB/libusb**; no kernel driver is used.
-Linux uses usbdevfs through libusb. On Windows, install PyUSB with its
-libusb-1.0 backend and bind the CANcase XL to **WinUSB with Zadig**. The
-Windows path uses the same adapter; **v0.21 has not been hardware-tested on
-Windows**. Earlier v0.19b evidence does not validate this image.
+- **Config-1 userspace:** RAM load, runtime identity, CAN start, RX/TX and
+  host-side shutdown through the python-can `cancase` backend.
+- **Config-2 kernel path (historical v0.20 B1 evidence):** boot-code
+  detection, firmware load and xlcan binding; SocketCAN uses OP25 for CAN
+  start. A complete v0.21 staged/two-channel SocketCAN run has not been
+  performed.
+- **CAN RX/TX:** classical CAN 2.0, with scoped Linux CH0 D3/D4 and
+  2000-frame v0.21 acceptance evidence.
+- **RX/TX/ERR LEDs:** CH0/CH1 firmware support with cooperative hold/clear;
+  visual and counter evidence is scoped, not a complete error-matrix proof.
+- **Peek+ACK:** OP21 request IDs, non-consuming peek, idempotent retry and
+  commit only after a matching ACK. xlcan 0.20 requires openfw v0.20 or
+  newer; this release pins v0.21. Older pumps/images are incompatible, and
+  compatibility with unspecified future versions is not claimed.
 
-```bash
-python3 -m pip install python-can pyusb
-export PYTHONPATH="$PWD/lib/python${PYTHONPATH:+:$PYTHONPATH}"
-```
+Windows 11 Config-1 load/runtime was proven with the earlier v0.19b image.
+**v0.21 has not been hardware-tested on Windows**, CH1 lacks complete
+acceptance, and the full xlcan staged run is not a v0.21 release proof.
 
-```python
-import can
-import cancase_interface  # registers interface="cancase"
+### Known limits
 
-with can.Bus(interface="cancase", channel=0, bitrate=500000,
-             image="/absolute/path/to/cancase-openfw.bin",
-             ignore_config=True) as bus:
-    msg = bus.recv(timeout=1.0)  # None on timeout
-    if msg is not None:
-        print(msg)
-
-    bus.send(can.Message(
-        arbitration_id=0x123, data=b"\xDE\xAD\xBE\xEF", dlc=4,
-        is_extended_id=False))
-```
-
-If `image` is omitted, the pinned image at
-`kernel/xlcan/fw/cancase-openfw.bin` is used. Its MD5 must equal
-`a85793d985639ef1bd4e0265b54ea366`; other images are rejected. Start with a
-fresh power cycle in boot config 1. An active kernel driver is an error:
-unload `xlcan` first. The backend never calls `set_configuration()` and never
-detaches a driver.
-
-Limits and semantics:
-
-- Classic CAN 2.0 only; CAN FD, custom timing, listen-only and
-  `receive_own_messages=True` are unsupported. Filters are software filters.
-- `recv(timeout)` uses idle OP21 polling. Exhausted `got=0` retries are
-  idempotent, quarantined and counted separately from transport errors.
-- OP23 `send()` confirms **parse acceptance**, not a CAN bus acknowledgement.
-  Actual TX result is available through OP46 diagnostics.
-- Normal `shutdown()` drains OP21 through confirmed `n=0`, then reads OP46
-  and finishes with OP33 ident. Unread messages remain available in
-  `bus.late_messages`; transport failures close in quarantine instead.
-- Shutdown is a **host stop only**. The controller stays on-bus until the
-  CANcase is power-cycled. Use a new bus instance after a fresh power cycle.
-
-### 3. firmware/ — openfw, the standard application
-
-A free CAN firmware based on the SJA1000 (binary bulk backend), built with
-arm-none-eabi-gcc. It implements a binary bulk command protocol
-(ops 0x21/0x25/0x23/0x33/0x46) and runs RAM-resident — details:
-`docs/PROTOCOL.md`. Firmware v0.21 adds the proven CH0/CH1 RX/TX/ERR LEDs
-with a 75 ms cooperative clear hold; wire protocol and USB/CAN pacing are
-unchanged. The scoped CH0/Linux python-can acceptance and its limits are
-documented in `docs/v0.21-final-report.md`.
-
-```bash
-cd firmware
-make clean
-make CFLAGS_EXTRA=-DCANCASE_NO_SELFTEST   # normal v0.21 image, NO probe flags
-md5sum build/firmware.bin
-```
-
-Do not use `probe-build` or `build-probe-ALT-nicht-flashen/` for v0.21
-acceptance; those are old diagnostic artifacts.
-
-### 4. kernel/xlcan — SocketCAN driver
-
-Linux kernel module that uses openfw **v0.20 or newer** and provides `can0`
-and `can1` as regular SocketCAN interfaces. It automatically loads the firmware
-from `/lib/firmware/cancase-openfw.bin` when the device is plugged in.
-Manual: `kernel/xlcan/README.md`.
-
-```bash
-cd kernel/xlcan && make && sudo insmod xlcan.ko
-sudo ip link set can0 type can bitrate 500000 && sudo ip link set can0 up
-candump can0
-```
+- The documented loaders are **RAM-only**. Power-cycling restores boot code.
+  A separate flash path has been proven historically, but it is outside
+  these instructions; no flash command is provided here.
+- Shutdown/`ip link down` is a **host stop only**. The controller may remain
+  on-bus; use a power cycle before a fresh firmware session.
+- Never call `set_configuration` after firmware start in a Config-1
+  userspace session. Config-1 python-can and Config-2 xlcan are distinct
+  paths and must not own the device simultaneously.
+- OP23 TX success means parse acceptance, not a CAN-bus acknowledgement.
+  Check OP46 diagnostics for the recorded result.
+- Classical CAN only in the python-can backend: no CAN FD, custom timing,
+  listen-only mode or `receive_own_messages=True`.
+- The RX ring has 16 slots (15 usable). Sustained overload can still lose
+  records; Peek+ACK protects staged records but does not enlarge the ring.
 
 ## Documentation
 
-- `docs/PROTOCOL.md` — USB/command protocol (proven facts)
-- `docs/ARCHITECTURE.md` — stack design
-- `docs/INTEROP.md` — interoperability and legal context
+- [Firmware architecture and dependency rules](docs/firmware-architecture.md)
+- [python-can on Linux and Windows](docs/usage-python-can.md)
+- [Linux kernel module xlcan](docs/usage-xlcan.md)
+- [Reproducible firmware build](docs/firmware-build.md)
+- [Phase-D command verification and platform limits](docs/phase-d-verification.md)
+- [Wire protocol](docs/PROTOCOL.md)
+- [Interoperability and legal context](docs/INTEROP.md)
 
-## License
+## Offline tests
 
-MIT for `lib/` and `firmware/`, GPL-2.0 for `kernel/xlcan/`
-(see `LICENSES/`).
+From the repository root:
 
-## Trademarks
+```bash
+python3 -m unittest discover -s tests -t .
+make -C firmware test
+make -C kernel/xlcan W=1
+```
 
-CANcase XL is a product of Vector Informatik GmbH. "CANcase XL",
-"Vector" and any Vector product names are trademarks or registered
-trademarks of Vector Informatik GmbH. This project is an independent,
-community effort, not affiliated with, endorsed by or supported by
-Vector Informatik GmbH. The trademark names are used solely to refer
-to the hardware this software works with (nominative use).
+The Phase-C Python baseline is **126/126**: 50 production, 67 offline
+hardware-runner and 9 diagnostic/kernel-contract tests. Hardware-runner
+tests use mocks and do not access devices. See
+`docs/v0.21-phase-c-report.md` for that separate gate.
 
-## Repository
+## Unofficial project and liability
+
+This is an **unofficial, independent community project**. It is **not a
+Vector product**, is not affiliated with or endorsed by Vector Informatik,
+and does not include Vector firmware or documentation. CANcase XL and
+Vector are trademarks of their respective owner.
+
+Use the software at your own risk. Incorrect USB configuration, firmware,
+bitrate, wiring or termination can disrupt a CAN bus or damage equipment.
+Verify a known-safe setup and keep a recovery path. The authors provide no
+warranty and accept no liability for damage, bus disruption or data loss.
+See `docs/INTEROP.md` for the project's interoperability context; this is
+not legal advice.
+
+## License and repository
+
+MIT for `lib/` and `firmware/`; GPL-2.0 for `kernel/xlcan/` (see
+`LICENSES/`).
 
 <https://github.com/ebroecker/cancase-openfw>
-
-```
-git clone https://github.com/ebroecker/cancase-openfw.git
-```
